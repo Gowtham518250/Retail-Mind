@@ -19,6 +19,65 @@ Base.metadata.create_all(bind=engine)
 client = TestClient(api)
 
 
+
+def test_unregistered_customer_email_does_not_receive_reset_otp_and_response_is_generic(monkeypatch):
+    import uuid
+
+    from db import sessionLocal
+    from models import CustomerPasswordResetOtp, OnlineCustomerAuth
+    from security import hash_password
+
+    registered_email = f"registered-customer-{uuid.uuid4().hex}@example.com"
+    unknown_email = f"unknown-customer-{uuid.uuid4().hex}@example.com"
+
+    db = sessionLocal()
+    customer = OnlineCustomerAuth(
+        user_name="Registered Customer Reset Test",
+        email=registered_email,
+        phone=f"9{uuid.uuid4().int % 10**9:09d}",
+        password=hash_password("OldPassword123!"),
+        is_active=True,
+    )
+    db.add(customer)
+    db.commit()
+    db.refresh(customer)
+    customer_id = customer.id
+    db.close()
+
+    sent_messages = []
+
+    def fake_send_email(**kwargs):
+        sent_messages.append(kwargs)
+        return True
+
+    monkeypatch.setattr(EmailNotificationService, "send_email", fake_send_email)
+
+    try:
+        registered = client.post(
+            "/store/customer/request-password-reset-otp",
+            json={"email": registered_email.upper()},
+        )
+        unknown = client.post(
+            "/store/customer/request-password-reset-otp",
+            json={"email": unknown_email},
+        )
+
+        assert registered.status_code == unknown.status_code == 200
+        assert registered.json() == unknown.json()
+        assert "otp" in registered.json()["message"].lower()
+        assert len(sent_messages) == 1
+        assert sent_messages[0]["recipient_email"] == registered_email
+    finally:
+        cleanup = sessionLocal()
+        cleanup.query(CustomerPasswordResetOtp).filter(
+            CustomerPasswordResetOtp.customer_id == customer_id
+        ).delete(synchronize_session=False)
+        cleanup.query(OnlineCustomerAuth).filter(
+            OnlineCustomerAuth.id == customer_id
+        ).delete(synchronize_session=False)
+        cleanup.commit()
+        cleanup.close()
+
 def test_customer_otp_reset_end_to_end(monkeypatch):
     db = sessionLocal()
     db.query(OnlineCustomerAuth).filter(
