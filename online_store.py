@@ -781,40 +781,29 @@ def request_customer_password_reset_otp(
     db: Session = Depends(get_db),
     _rl: None = Depends(check_rate_limit),
 ):
-    """Generate and email a backend-owned OTP for an online customer."""
-    normalized_email = data.email.strip().lower()
+    """Send a reset OTP only to an active customer account with this email.
 
-    # Match normalized input against normalized stored data. This handles
-    # existing accounts whose email was stored with different casing or
-    # accidental leading/trailing spaces before registration was normalized.
+    The public response is intentionally identical for existing and unknown
+    accounts so this endpoint cannot be used to enumerate registered emails.
+    """
+    normalized_email = data.email.strip().lower()
+    generic_response = _customer_reset_generic_message()
+
     user = db.query(OnlineCustomerAuth).filter(
         func.lower(func.trim(OnlineCustomerAuth.email)) == normalized_email
     ).with_for_update().first()
 
-    # Keep enumeration-resistant response behavior, but do not make the
-    # frontend believe an OTP was sent when this customer has no matching
-    # account/email. The caller can keep the same generic wording while using
-    # success=false to avoid advancing to OTP verification.
-    if not user or not user.is_active or not user.email or not EmailNotificationService:
-        return {
-            "success": False,
-            "email_sent": False,
-            **_customer_reset_generic_message(),
-        }
+    if not user or not user.is_active or not (user.email or "").strip():
+        return generic_response
 
-    # Enforce an account-level issuance budget in addition to the IP limiter.
-    # The customer row lock serializes parallel requests for the same account.
+    # The customer row lock serializes parallel requests for this account.
     now = datetime.utcnow()
     recent_otp_count = db.query(CustomerPasswordResetOtp).filter(
         CustomerPasswordResetOtp.customer_id == user.id,
         CustomerPasswordResetOtp.created_at >= now - timedelta(minutes=10),
     ).count()
     if recent_otp_count >= 3:
-        return {
-            "success": False,
-            "email_sent": False,
-            **_customer_reset_generic_message(),
-        }
+        return generic_response
 
     existing = db.query(CustomerPasswordResetOtp).filter(
         CustomerPasswordResetOtp.customer_id == user.id,
@@ -849,35 +838,21 @@ def request_customer_password_reset_otp(
         )
         if not sent:
             db.rollback()
-            logger.error(
-                "Customer password reset OTP delivery failed for customer_id=%s email=%s",
+            logger.warning(
+                "Customer password-reset OTP delivery was not confirmed for customer_id=%s",
                 user.id,
-                user.email,
             )
-            raise HTTPException(
-                status_code=503,
-                detail="Password reset email could not be delivered. Please try again later.",
-            )
+            return generic_response
 
         db.commit()
-        return {
-            "success": True,
-            "email_sent": True,
-            **_customer_reset_generic_message(),
-        }
-    except HTTPException:
-        db.rollback()
-        raise
+        return generic_response
     except Exception:
         db.rollback()
         logger.exception(
-            "Customer password reset OTP request failed for customer_id=%s",
+            "Customer password-reset OTP request failed for customer_id=%s",
             user.id,
         )
-        raise HTTPException(
-            status_code=503,
-            detail="Password reset email could not be delivered. Please try again later.",
-        )
+        return generic_response
 
 
 @router.post("/customer/verify-password-reset-otp")
