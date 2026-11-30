@@ -793,7 +793,12 @@ def request_customer_password_reset_otp(
         func.lower(func.trim(OnlineCustomerAuth.email)) == normalized_email
     ).with_for_update().first()
 
-    if not user or not user.is_active or not (user.email or "").strip():
+    if (
+        not user
+        or not user.is_active
+        or not (user.email or "").strip()
+        or not EmailNotificationService
+    ):
         return generic_response
 
     # The customer row lock serializes parallel requests for this account.
@@ -825,12 +830,11 @@ def request_customer_password_reset_otp(
     )
     db.add(challenge)
 
-    subject, body = EmailNotificationService.send_otp_template(
-        otp,
-        "Customer Password Reset",
-    )
-
     try:
+        subject, body = EmailNotificationService.send_otp_template(
+            otp,
+            "Customer Password Reset",
+        )
         sent = EmailNotificationService.send_email(
             recipient_email=user.email,
             subject=subject,
