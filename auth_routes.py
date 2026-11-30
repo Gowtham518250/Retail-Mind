@@ -609,7 +609,7 @@ def request_password_reset_otp(
     if not email or len(email) > 255:
         return generic_response
 
-    user = db.query(User).filter(User.email.ilike(email)).first()
+    user = db.query(User).filter(func.lower(func.trim(User.email)) == email).first()
 
     # Return exactly the same public response for unknown accounts, send-limit
     # hits, and delivery failures to avoid turning this endpoint into an
@@ -640,7 +640,7 @@ def request_password_reset_otp(
             "Password Reset",
         )
         success = EmailNotificationService.send_email(
-            recipient_email=email,
+            recipient_email=user.email,
             subject=subject,
             body=body,
         )
