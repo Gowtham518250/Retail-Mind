@@ -43,3 +43,13 @@ def test_existing_single_feature_access_endpoint_remains_available():
     source = inspect.getsource(check_feature_access)
     assert "get_shop_entitlements(" in source
     assert "feature_is_allowed(entitlement, feature_code)" in source
+
+
+
+def test_ai_quota_middleware_uses_allowlisted_business_daily_limit():
+    source = inspect.getsource(__import__(
+        "subscription_quota_middleware"
+    ).SubscriptionAIQuotaMiddleware.dispatch)
+    assert "get_business_default_entitlement(db, shop_id)" in source
+    assert 'limit = int(business_default["daily_ai_query_limit"])' in source
+    assert "FROM rm_shop_subscriptions s" in source

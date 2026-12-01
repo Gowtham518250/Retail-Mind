@@ -3,13 +3,62 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+import os
+
 from db import get_db
 from security import owner_only
 
 router = APIRouter()
 
 
+def get_business_default_entitlement(db: Session, shop_id: int) -> dict | None:
+    """Return a configured, account-specific Business grant without creating a paid mandate.
+
+    The allowlist is configured with RETAIL_MIND_BUSINESS_DEFAULT_EMAILS as a
+    comma-separated list. An exact normalized owner-email match is required.
+    The live Business plan row remains the source of its features and AI quota.
+    """
+    configured_emails = {
+        value.strip().casefold()
+        for value in os.getenv("RETAIL_MIND_BUSINESS_DEFAULT_EMAILS", "").split(",")
+        if value.strip()
+    }
+    if not configured_emails:
+        return None
+
+    row = db.execute(text("""
+        SELECT lower(trim(u.email)) AS owner_email,
+               p.plan_code, p.name AS plan_name, p.features,
+               p.daily_ai_query_limit
+        FROM user_details u
+        LEFT JOIN rm_subscription_plans p
+          ON p.plan_code = 'BUSINESS' AND p.is_active = TRUE
+        WHERE u.id = :shop
+        LIMIT 1
+    """), {"shop": shop_id}).mappings().first()
+
+    if not row or str(row["owner_email"] or "").strip().casefold() not in configured_emails:
+        return None
+    if str(row["plan_code"] or "").upper() != "BUSINESS":
+        # Fail closed if the Business catalog row is missing/inactive.
+        return None
+
+    raw_features = row["features"] or {}
+    return {
+        "plan_code": "BUSINESS",
+        "plan_name": row["plan_name"] or "Business",
+        "status": "ACTIVE",
+        "features": {str(key): value is True for key, value in raw_features.items()},
+        "daily_ai_query_limit": int(row["daily_ai_query_limit"] or 0),
+        "default_grant": True,
+    }
+
+
 def get_shop_entitlements(db: Session, shop_id: int) -> dict:
+    default_entitlement = get_business_default_entitlement(db, shop_id)
+    if default_entitlement:
+        return default_entitlement
+
     # In the current schema, subscription shop_id references user_details.id.
     row = db.execute(text("""
         SELECT p.plan_code, p.name AS plan_name, p.features,
