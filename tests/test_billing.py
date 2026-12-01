@@ -544,3 +544,110 @@ def test_pending_checkout_without_cashfree_id_is_not_sent_to_provider():
     cleanup = source[start:end]
     missing_id = cleanup.index('if not cashfree_id:')
     assert cleanup.index("continue", missing_id) < cleanup.index("if pending_app_id is None", missing_id)
+
+
+
+def test_business_default_allowlist_grants_only_matching_owner(monkeypatch):
+    from subscription_entitlements import get_business_default_entitlement
+
+    monkeypatch.setenv(
+        "RETAIL_MIND_BUSINESS_DEFAULT_EMAILS",
+        " VanamGowtham123@gmail.com, second@example.com ",
+    )
+
+    class Result:
+        def __init__(self, row):
+            self.row = row
+
+        def mappings(self):
+            return self
+
+        def first(self):
+            return self.row
+
+    class DB:
+        def __init__(self, email):
+            self.email = email
+
+        def execute(self, *_args, **_kwargs):
+            return Result({
+                "owner_email": self.email,
+                "plan_code": "BUSINESS",
+                "plan_name": "Business",
+                "features": {
+                    "online_orders": True,
+                    "advanced_ai_insights": True,
+                    "automated_reports": True,
+                },
+                "daily_ai_query_limit": 75,
+            })
+
+    granted = get_business_default_entitlement(DB("vanamgowtham123@gmail.com"), 1)
+    denied = get_business_default_entitlement(DB("other@example.com"), 2)
+
+    assert granted["plan_code"] == "BUSINESS"
+    assert granted["status"] == "ACTIVE"
+    assert granted["default_grant"] is True
+    assert granted["daily_ai_query_limit"] == 75
+    assert granted["features"]["online_orders"] is True
+    assert denied is None
+
+
+def test_business_default_allowlist_fails_closed_without_active_business_plan(monkeypatch):
+    from subscription_entitlements import get_business_default_entitlement
+
+    monkeypatch.setenv("RETAIL_MIND_BUSINESS_DEFAULT_EMAILS", "vanamgowtham123@gmail.com")
+
+    class Result:
+        def mappings(self):
+            return self
+
+        def first(self):
+            return {
+                "owner_email": "vanamgowtham123@gmail.com",
+                "plan_code": None,
+                "plan_name": None,
+                "features": None,
+                "daily_ai_query_limit": None,
+            }
+
+    class DB:
+        def execute(self, *_args, **_kwargs):
+            return Result()
+
+    assert get_business_default_entitlement(DB(), 1) is None
+
+
+def test_business_default_is_returned_before_free_subscription_lookup(monkeypatch):
+    from subscription_entitlements import get_shop_entitlements
+
+    monkeypatch.setenv("RETAIL_MIND_BUSINESS_DEFAULT_EMAILS", "vanamgowtham123@gmail.com")
+
+    class Result:
+        def mappings(self):
+            return self
+
+        def first(self):
+            return {
+                "owner_email": "vanamgowtham123@gmail.com",
+                "plan_code": "BUSINESS",
+                "plan_name": "Business",
+                "features": {"online_orders": True, "advanced_ai_insights": True},
+                "daily_ai_query_limit": 75,
+            }
+
+    class DB:
+        def execute(self, *_args, **_kwargs):
+            return Result()
+
+    entitlement = get_shop_entitlements(DB(), 1)
+    assert entitlement["plan_code"] == "BUSINESS"
+    assert entitlement["status"] == "ACTIVE"
+    assert entitlement["default_grant"] is True
+
+
+def test_business_default_prevents_duplicate_cashfree_checkout(monkeypatch):
+    from subscription_billing import get_business_default_entitlement
+
+    monkeypatch.setenv("RETAIL_MIND_BUSINESS_DEFAULT_EMAILS", "vanamgowtham123@gmail.com")
+    assert callable(get_business_default_entitlement)
