@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 from db import get_db
 from models import User, ShopProfile
 from security import owner_only
+from subscription_entitlements import get_business_default_entitlement, get_shop_entitlements
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -432,38 +433,43 @@ def get_ai_usage(db: Session = Depends(get_db), owner: dict = Depends(owner_only
     shop_id = _shop_id(owner)
     from zoneinfo import ZoneInfo
     today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
-    subscription = db.execute(text("""
-        SELECT s.status, s.current_period_end, s.grace_period_end, p.plan_code, p.name, p.daily_ai_query_limit
-        FROM rm_shop_subscriptions s JOIN rm_subscription_plans p ON p.plan_code=s.plan_code
-        WHERE s.shop_id=:shop_id
-          AND (s.status='ACTIVE' AND (s.current_period_end IS NULL OR s.current_period_end >= NOW())
-            OR s.status='GRACE_PERIOD' AND s.current_period_end IS NOT NULL AND s.grace_period_end >= NOW())
-        ORDER BY s.created_at DESC LIMIT 1
-    """), {"shop_id": shop_id}).mappings().first()
-    plan_code = subscription["plan_code"] if subscription else "FREE"
-    plan_name = subscription["name"] if subscription else "Free Starter"
-    limit = int(subscription["daily_ai_query_limit"]) if subscription else 0
+    entitlement = get_shop_entitlements(db, shop_id)
+    plan_code = entitlement["plan_code"]
+    plan_name = entitlement["plan_name"]
+    limit = int(entitlement["daily_ai_query_limit"])
     usage = db.execute(text("SELECT used_count FROM rm_ai_daily_usage WHERE shop_id=:shop AND usage_date=:day"), {"shop": shop_id, "day": today}).first()
     used = int(usage[0]) if usage else 0
-    return {"plan_code": plan_code, "plan_name": plan_name, "subscription_status": subscription["status"] if subscription else "FREE", "usage": {"daily_limit": limit, "used": used, "remaining": max(0, limit-used), "resets_at": datetime.combine(today + timedelta(days=1), datetime.min.time()).replace(tzinfo=ZoneInfo("Asia/Kolkata")).isoformat()}}
+    return {"plan_code": plan_code, "plan_name": plan_name, "subscription_status": entitlement["status"], "default_grant": bool(entitlement.get("default_grant", False)), "usage": {"daily_limit": limit, "used": used, "remaining": max(0, limit-used), "resets_at": datetime.combine(today + timedelta(days=1), datetime.min.time()).replace(tzinfo=ZoneInfo("Asia/Kolkata")).isoformat()}}
 
 @router.get("/api/billing/entitlements")
 def get_entitlements(db: Session = Depends(get_db), owner: dict = Depends(owner_only)):
-    shop_id = _shop_id(owner)
-    sub = db.execute(text("""
-        SELECT p.plan_code,p.features,p.daily_ai_query_limit,s.status
-        FROM rm_shop_subscriptions s JOIN rm_subscription_plans p ON p.plan_code=s.plan_code
-        WHERE s.shop_id=:shop AND s.status IN ('ACTIVE','GRACE_PERIOD')
-          AND (s.current_period_end IS NULL OR s.current_period_end>=NOW() OR s.grace_period_end>=NOW())
-        ORDER BY s.created_at DESC LIMIT 1
-    """), {"shop": shop_id}).mappings().first()
-    if not sub:
-        return {"plan_code": "FREE", "features": {"sales": True, "khata": True, "attendance": True, "basic_inventory": True}, "daily_ai_query_limit": 0}
-    return {"plan_code": sub["plan_code"], "features": sub["features"], "daily_ai_query_limit": int(sub["daily_ai_query_limit"]), "status": sub["status"]}
+    entitlement = get_shop_entitlements(db, _shop_id(owner))
+    return {
+        "plan_code": entitlement["plan_code"],
+        "features": entitlement["features"],
+        "daily_ai_query_limit": entitlement["daily_ai_query_limit"],
+        "status": entitlement["status"],
+        "default_grant": bool(entitlement.get("default_grant", False)),
+    }
 
 @router.get("/api/billing/subscriptions/current")
 def get_current_subscription(db: Session = Depends(get_db), owner: dict = Depends(owner_only)):
     shop_id = _shop_id(owner)
+    default_entitlement = get_business_default_entitlement(db, shop_id)
+    if default_entitlement:
+        return {
+            "plan_code": "BUSINESS",
+            "plan_name": default_entitlement["plan_name"],
+            "status": "ACTIVE",
+            "billing_interval": "DEFAULT",
+            "amount_paise": 0,
+            "daily_ai_query_limit": default_entitlement["daily_ai_query_limit"],
+            "default_grant": True,
+            "current_period_start": None,
+            "current_period_end": None,
+            "cancel_at_period_end": False,
+            "subscription_session_id": None,
+        }
     row = db.execute(text("""
         SELECT s.*, p.name AS plan_name, p.daily_ai_query_limit
         FROM rm_shop_subscriptions s JOIN rm_subscription_plans p ON p.plan_code=s.plan_code
@@ -485,6 +491,23 @@ async def create_subscription(body: CreateSubscriptionBody, db: Session = Depend
     amount = int(plan["monthly_amount_paise"] if body.billing_interval == "MONTHLY" else plan["yearly_amount_paise"])
     if amount <= 0:
         raise HTTPException(status_code=400, detail="This plan cannot be billed.")
+    default_entitlement = get_business_default_entitlement(db, shop_id)
+    if default_entitlement:
+        if code == "BUSINESS":
+            return {
+                "success": True,
+                "plan_changed": False,
+                "requires_checkout": False,
+                "plan_code": "BUSINESS",
+                "status": "ACTIVE",
+                "default_grant": True,
+                "message": "Business access is already enabled for this owner. No payment or recurring mandate is required.",
+            }
+        raise HTTPException(status_code=409, detail={
+            "code": "BUSINESS_DEFAULT_GRANT_ACTIVE",
+            "current_plan": "BUSINESS",
+            "message": "Business access is already enabled for this owner. No lower-tier checkout is required.",
+        })
     # Serialize checkout creation per shop to prevent duplicate Cashfree mandates.
     db.execute(text("SELECT pg_advisory_xact_lock(:shop_lock)"), {"shop_lock": shop_id})
 
