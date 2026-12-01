@@ -646,8 +646,45 @@ def test_business_default_is_returned_before_free_subscription_lookup(monkeypatc
     assert entitlement["default_grant"] is True
 
 
-def test_business_default_prevents_duplicate_cashfree_checkout(monkeypatch):
-    from subscription_billing import get_business_default_entitlement
+def test_business_default_skips_cashfree_checkout_for_business_plan(monkeypatch):
+    import asyncio
+    import subscription_billing
+    from subscription_billing import CreateSubscriptionBody
 
-    monkeypatch.setenv("RETAIL_MIND_BUSINESS_DEFAULT_EMAILS", "vanamgowtham123@gmail.com")
-    assert callable(get_business_default_entitlement)
+    monkeypatch.setattr(
+        subscription_billing,
+        "get_business_default_entitlement",
+        lambda _db, _shop_id: {
+            "plan_code": "BUSINESS",
+            "plan_name": "Business",
+            "status": "ACTIVE",
+            "features": {"online_orders": True},
+            "daily_ai_query_limit": 75,
+            "default_grant": True,
+        },
+    )
+
+    class Result:
+        def mappings(self):
+            return self
+
+        def first(self):
+            return {
+                "monthly_amount_paise": 39900,
+                "yearly_amount_paise": 399900,
+            }
+
+    class DB:
+        def execute(self, *_args, **_kwargs):
+            return Result()
+
+    result = asyncio.run(subscription_billing.create_subscription(
+        CreateSubscriptionBody(plan_code="BUSINESS"),
+        DB(),
+        {"user_id": 1},
+    ))
+
+    assert result["success"] is True
+    assert result["plan_code"] == "BUSINESS"
+    assert result["default_grant"] is True
+    assert result["requires_checkout"] is False
