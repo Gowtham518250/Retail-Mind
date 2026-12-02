@@ -750,7 +750,7 @@ def test_migration_startup_retries_transient_postgres_ssl_handshake(monkeypatch)
 
     assert engine.connect_calls == 3
     assert engine.dispose_calls == 2
-    assert sleeps == [1, 2]
+    assert sleeps == [2, 4]
     assert len(upgrade_calls) == 1
     assert upgrade_calls[0][1] == "head"
 
