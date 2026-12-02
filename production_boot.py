@@ -502,16 +502,41 @@ def _start_attendance_auto_checkout():
     thread.start()
     print("[ATTENDANCE] lock-coordinated auto-checkout worker started", flush=True)
 
-def _run_database_migrations() -> None:
-    """Apply all versioned schema migrations before startup patches query tables.
+def _is_retryable_database_connect_error(exc: Exception) -> bool:
+    """Return True only for transient connection-establishment failures."""
+    original = getattr(exc, "orig", None)
+    sqlstate = getattr(original, "pgcode", None)
+    if isinstance(sqlstate, str) and sqlstate.startswith("08"):
+        return True
 
-    Render services can have a dashboard-configured start command that bypasses
-    render.yaml. Running Alembic here guarantees a fresh database is initialized
-    even when the service starts with `python production_boot.py` directly.
-    Migration execution is idempotent once the database is at the current head.
+    message = str(original or exc).casefold()
+    transient_markers = (
+        "ssl connection has been closed unexpectedly",
+        "server closed the connection unexpectedly",
+        "connection timed out",
+        "connection refused",
+        "connection reset by peer",
+        "could not connect to server",
+        "temporary failure in name resolution",
+        "could not translate host name",
+        "network is unreachable",
+    )
+    return any(marker in message for marker in transient_markers)
+
+
+def _run_database_migrations() -> None:
+    """Apply versioned migrations after confirming PostgreSQL is reachable.
+
+    A short preflight retries only transient connection-establishment failures.
+    The migration itself is executed once, so a failure during a migration is
+    never blindly replayed against a potentially partially changed schema.
     """
     from alembic import command
     from alembic.config import Config
+    from sqlalchemy import text
+    from sqlalchemy.exc import OperationalError
+
+    from db import engine
 
     root = Path(__file__).resolve().parent
     config_path = root / "alembic.ini"
@@ -520,6 +545,28 @@ def _run_database_migrations() -> None:
         raise RuntimeError(
             "Database migrations cannot run: alembic.ini or the alembic directory is missing."
         )
+
+    max_attempts = 4
+    for attempt in range(1, max_attempts + 1):
+        try:
+            # Warm the same SQLAlchemy engine Alembic uses. This catches TLS /
+            # network failures before the migration runner starts.
+            with engine.connect() as connection:
+                connection.execute(text("SELECT 1"))
+            break
+        except OperationalError as exc:
+            if not _is_retryable_database_connect_error(exc) or attempt == max_attempts:
+                raise
+
+            # Discard any stale pooled connection before the next handshake.
+            engine.dispose()
+            delay_seconds = min(2 ** attempt, 8)
+            print(
+                "[DB] PostgreSQL connection preflight failed transiently "
+                f"(attempt {attempt}/{max_attempts}); retrying in {delay_seconds}s.",
+                flush=True,
+            )
+            time_module.sleep(delay_seconds)
 
     config = Config(str(config_path))
     config.set_main_option("script_location", str(migrations_path))
