@@ -4,26 +4,38 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 import os
+import logging
 
 from db import get_db
 from security import owner_only
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 def get_business_default_entitlement(db: Session, shop_id: int) -> dict | None:
     """Return a configured, account-specific Business grant without creating a paid mandate.
 
-    The allowlist is configured with RETAIL_MIND_BUSINESS_DEFAULT_EMAILS as a
-    comma-separated list. An exact normalized owner-email match is required.
-    The live Business plan row remains the source of its features and AI quota.
+    Configure either RETAIL_MIND_BUSINESS_DEFAULT_EMAILS (comma-separated exact
+    owner emails) or RETAIL_MIND_BUSINESS_DEFAULT_OWNER_IDS (comma-separated
+    positive user_details IDs). The active Business catalog row remains the
+    source of features and AI quota; the grant never applies to other owners.
     """
     configured_emails = {
         value.strip().casefold()
         for value in os.getenv("RETAIL_MIND_BUSINESS_DEFAULT_EMAILS", "").split(",")
         if value.strip()
     }
-    if not configured_emails:
+    configured_owner_ids = set()
+    for value in os.getenv("RETAIL_MIND_BUSINESS_DEFAULT_OWNER_IDS", "").split(","):
+        try:
+            owner_id = int(value.strip())
+        except (TypeError, ValueError):
+            continue
+        if owner_id > 0:
+            configured_owner_ids.add(owner_id)
+
+    if not configured_emails and not configured_owner_ids:
         return None
 
     row = db.execute(text("""
@@ -37,11 +49,27 @@ def get_business_default_entitlement(db: Session, shop_id: int) -> dict | None:
         LIMIT 1
     """), {"shop": shop_id}).mappings().first()
 
-    if not row or str(row["owner_email"] or "").strip().casefold() not in configured_emails:
+    if not row:
         return None
+
+    email_matches = str(row["owner_email"] or "").strip().casefold() in configured_emails
+    owner_id_matches = int(shop_id) in configured_owner_ids
+    if not (email_matches or owner_id_matches):
+        return None
+
     if str(row["plan_code"] or "").upper() != "BUSINESS":
         # Fail closed if the Business catalog row is missing/inactive.
+        logger.error(
+            "BUSINESS_DEFAULT_GRANT_BLOCKED shop_id=%s reason=active_business_plan_missing",
+            shop_id,
+        )
         return None
+
+    logger.info(
+        "BUSINESS_DEFAULT_GRANT_APPLIED shop_id=%s matched_by=%s",
+        shop_id,
+        "owner_id" if owner_id_matches else "email",
+    )
 
     raw_features = row["features"] or {}
     return {
