@@ -801,3 +801,68 @@ def test_migration_connection_error_classifier_rejects_non_connection_errors():
 
     assert _is_retryable_database_connect_error(transient) is True
     assert _is_retryable_database_connect_error(permanent) is False
+
+
+
+def test_business_default_owner_id_allowlist_grants_only_configured_owner(monkeypatch):
+    from subscription_entitlements import get_business_default_entitlement
+
+    monkeypatch.setenv("RETAIL_MIND_BUSINESS_DEFAULT_EMAILS", "")
+    monkeypatch.setenv("RETAIL_MIND_BUSINESS_DEFAULT_OWNER_IDS", "1, invalid, 0")
+
+    class Result:
+        def __init__(self, row):
+            self.row = row
+
+        def mappings(self):
+            return self
+
+        def first(self):
+            return self.row
+
+    class DB:
+        def execute(self, *_args, **_kwargs):
+            return Result({
+                # Deliberately differs from the configured email: the owner ID
+                # is the explicit, account-specific allowlist key in this test.
+                "owner_email": "different-account@example.com",
+                "plan_code": "BUSINESS",
+                "plan_name": "Business",
+                "features": {"online_orders": True},
+                "daily_ai_query_limit": 75,
+            })
+
+    granted = get_business_default_entitlement(DB(), 1)
+    denied = get_business_default_entitlement(DB(), 2)
+
+    assert granted["plan_code"] == "BUSINESS"
+    assert granted["status"] == "ACTIVE"
+    assert granted["default_grant"] is True
+    assert granted["features"]["online_orders"] is True
+    assert denied is None
+
+
+def test_business_default_owner_id_allowlist_still_requires_active_business_plan(monkeypatch):
+    from subscription_entitlements import get_business_default_entitlement
+
+    monkeypatch.setenv("RETAIL_MIND_BUSINESS_DEFAULT_EMAILS", "")
+    monkeypatch.setenv("RETAIL_MIND_BUSINESS_DEFAULT_OWNER_IDS", "1")
+
+    class Result:
+        def mappings(self):
+            return self
+
+        def first(self):
+            return {
+                "owner_email": "different-account@example.com",
+                "plan_code": None,
+                "plan_name": None,
+                "features": None,
+                "daily_ai_query_limit": None,
+            }
+
+    class DB:
+        def execute(self, *_args, **_kwargs):
+            return Result()
+
+    assert get_business_default_entitlement(DB(), 1) is None
