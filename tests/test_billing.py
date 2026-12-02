@@ -688,3 +688,116 @@ def test_business_default_skips_cashfree_checkout_for_business_plan(monkeypatch)
     assert result["plan_code"] == "BUSINESS"
     assert result["default_grant"] is True
     assert result["requires_checkout"] is False
+
+
+
+def test_migration_startup_retries_transient_postgres_ssl_handshake(monkeypatch):
+    import alembic.command
+    import alembic.config
+    import db
+    import production_boot
+    from sqlalchemy.exc import OperationalError
+
+    sleeps = []
+    upgrade_calls = []
+
+    class FakeConnection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, statement):
+            assert str(statement) == "SELECT 1"
+
+    class FakeEngine:
+        def __init__(self):
+            self.connect_calls = 0
+            self.dispose_calls = 0
+
+        def connect(self):
+            self.connect_calls += 1
+            if self.connect_calls < 3:
+                raise OperationalError(
+                    "connect",
+                    {},
+                    Exception("SSL connection has been closed unexpectedly"),
+                )
+            return FakeConnection()
+
+        def dispose(self):
+            self.dispose_calls += 1
+
+    class FakeConfig:
+        def __init__(self, _path):
+            self.options = {}
+
+        def set_main_option(self, key, value):
+            self.options[key] = value
+
+    engine = FakeEngine()
+    monkeypatch.setattr(db, "engine", engine)
+    monkeypatch.setattr(alembic.config, "Config", FakeConfig)
+    monkeypatch.setattr(
+        alembic.command,
+        "upgrade",
+        lambda config, revision: upgrade_calls.append((config, revision)),
+    )
+    monkeypatch.setattr(production_boot.time_module, "sleep", sleeps.append)
+
+    production_boot._run_database_migrations()
+
+    assert engine.connect_calls == 3
+    assert engine.dispose_calls == 2
+    assert sleeps == [1, 2]
+    assert len(upgrade_calls) == 1
+    assert upgrade_calls[0][1] == "head"
+
+
+def test_migration_startup_does_not_retry_nontransient_database_errors(monkeypatch):
+    import db
+    import production_boot
+    from sqlalchemy.exc import OperationalError
+
+    class FakeEngine:
+        def __init__(self):
+            self.connect_calls = 0
+
+        def connect(self):
+            self.connect_calls += 1
+            raise OperationalError(
+                "connect",
+                {},
+                Exception("password authentication failed for user"),
+            )
+
+        def dispose(self):
+            raise AssertionError("Non-transient errors must not trigger pool disposal")
+
+    engine = FakeEngine()
+    monkeypatch.setattr(db, "engine", engine)
+
+    with pytest.raises(OperationalError, match="password authentication failed"):
+        production_boot._run_database_migrations()
+
+    assert engine.connect_calls == 1
+
+
+def test_migration_connection_error_classifier_rejects_non_connection_errors():
+    from production_boot import _is_retryable_database_connect_error
+    from sqlalchemy.exc import OperationalError
+
+    transient = OperationalError(
+        "connect",
+        {},
+        Exception("SSL connection has been closed unexpectedly"),
+    )
+    permanent = OperationalError(
+        "connect",
+        {},
+        Exception("password authentication failed"),
+    )
+
+    assert _is_retryable_database_connect_error(transient) is True
+    assert _is_retryable_database_connect_error(permanent) is False
