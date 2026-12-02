@@ -560,7 +560,7 @@ def _run_database_migrations() -> None:
 
             # Discard any stale pooled connection before the next handshake.
             engine.dispose()
-            delay_seconds = min(2 ** (attempt - 1), 8)
+            delay_seconds = min(2 ** attempt, 8)
             print(
                 "[DB] PostgreSQL connection preflight failed transiently "
                 f"(attempt {attempt}/{max_attempts}); retrying in {delay_seconds}s.",
