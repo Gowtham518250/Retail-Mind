@@ -318,3 +318,103 @@ def test_screenshot_voice_translation_does_not_turn_ghee_into_ghee_based():
     assert _extract_product_sales_search_terms(
         "show all sales of my ghee based product selling price"
     ) == ["ghee"]
+
+
+def test_telugu_product_name_is_preserved_and_quantity_units_are_not_search_terms():
+    from query_retrival import _extract_product_sales_search_terms, _fast_product_sales_history_query
+
+    query = "How many kilograms of మటన్ have been sold in total?"
+    assert _extract_product_sales_search_terms(query) == ["మటన్"]
+
+    db = _FakeDb([[
+        _ghee_history_row(
+            product_name="మటన్",
+            product_unit="kg",
+            total_quantity_sold=24,
+        )
+    ]])
+    result = _fast_product_sales_history_query(
+        query,
+        db,
+        user_id=7,
+        date_scope=_scope(),
+    )
+
+    assert result is not None
+    assert result["product_search_terms"] == ["మటన్"]
+    assert db.calls[0][1]["product_term_0"] == "%మటన్%"
+    assert "kilograms" not in db.calls[0][0].lower()
+    assert result["results"][0]["product_name"] == "మటన్"
+
+
+def test_product_sales_search_strips_english_mass_units_and_filler_words():
+    from query_retrival import _extract_product_sales_search_terms
+
+    assert _extract_product_sales_search_terms(
+        "How many kilograms of mutton have been sold in total?"
+    ) == ["mutton"]
+
+
+def test_groq_rate_limit_falls_back_to_next_configured_model(monkeypatch):
+    import query_retrival
+
+    monkeypatch.setenv(
+        "GROQ_FALLBACK_MODELS",
+        "openai/gpt-oss-120b,openai/gpt-oss-20b",
+    )
+    calls = []
+    expected_completion = object()
+
+    class FakeRateLimitError(Exception):
+        status_code = 429
+        code = "rate_limit_exceeded"
+
+    def fake_create(**kwargs):
+        calls.append(kwargs["model"])
+        if len(calls) == 1:
+            raise FakeRateLimitError("input_tokens_per_minute exceeded")
+        return expected_completion
+
+    monkeypatch.setattr(
+        query_retrival.client.chat.completions,
+        "create",
+        fake_create,
+    )
+
+    completion = query_retrival._groq_chat_completion_with_fallback(
+        "qwen/qwen3.8-27b",
+        "test_translation",
+        messages=[{"role": "user", "content": "hello"}],
+        temperature=0.0,
+    )
+
+    assert completion is expected_completion
+    assert calls == ["qwen/qwen3.8-27b", "openai/gpt-oss-120b"]
+
+
+def test_groq_fallback_does_not_retry_non_retryable_request_errors(monkeypatch):
+    import query_retrival
+
+    monkeypatch.setenv("GROQ_FALLBACK_MODELS", "openai/gpt-oss-120b")
+    calls = []
+
+    def fake_create(**kwargs):
+        calls.append(kwargs["model"])
+        raise ValueError("invalid request payload")
+
+    monkeypatch.setattr(
+        query_retrival.client.chat.completions,
+        "create",
+        fake_create,
+    )
+
+    import pytest
+
+    with pytest.raises(ValueError, match="invalid request payload"):
+        query_retrival._groq_chat_completion_with_fallback(
+            "qwen/qwen3.8-27b",
+            "test_translation",
+            messages=[{"role": "user", "content": "hello"}],
+        )
+
+    assert calls == ["qwen/qwen3.8-27b"]
