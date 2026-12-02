@@ -485,12 +485,10 @@ async def create_subscription(body: CreateSubscriptionBody, db: Session = Depend
     code = body.plan_code.strip().upper()
     if code not in {"BASIC", "PRO", "BUSINESS"}:
         raise HTTPException(status_code=400, detail="Choose a paid Retail Mind plan.")
-    plan = db.execute(text("SELECT * FROM rm_subscription_plans WHERE plan_code=:code AND is_active=TRUE"), {"code": code}).mappings().first()
-    if not plan:
-        raise HTTPException(status_code=404, detail="Plan not found.")
-    amount = int(plan["monthly_amount_paise"] if body.billing_interval == "MONTHLY" else plan["yearly_amount_paise"])
-    if amount <= 0:
-        raise HTTPException(status_code=400, detail="This plan cannot be billed.")
+
+    # Resolve an explicitly granted Business entitlement BEFORE looking up
+    # the paid catalog row. A default grant must never fall through to Cashfree
+    # simply because the paid Business plan is disabled or has no checkout price.
     default_entitlement = get_business_default_entitlement(db, shop_id)
     if default_entitlement:
         if code == "BUSINESS":
@@ -508,6 +506,13 @@ async def create_subscription(body: CreateSubscriptionBody, db: Session = Depend
             "current_plan": "BUSINESS",
             "message": "Business access is already enabled for this owner. No lower-tier checkout is required.",
         })
+
+    plan = db.execute(text("SELECT * FROM rm_subscription_plans WHERE plan_code=:code AND is_active=TRUE"), {"code": code}).mappings().first()
+    if not plan:
+        raise HTTPException(status_code=404, detail="Plan not found.")
+    amount = int(plan["monthly_amount_paise"] if body.billing_interval == "MONTHLY" else plan["yearly_amount_paise"])
+    if amount <= 0:
+        raise HTTPException(status_code=400, detail="This plan cannot be billed.")
     # Serialize checkout creation per shop to prevent duplicate Cashfree mandates.
     db.execute(text("SELECT pg_advisory_xact_lock(:shop_lock)"), {"shop_lock": shop_id})
 
