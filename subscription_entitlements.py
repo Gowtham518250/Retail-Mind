@@ -36,15 +36,23 @@ def get_business_default_entitlement(db: Session, shop_id: int) -> dict | None:
             configured_owner_ids.add(owner_id)
 
     if not configured_emails and not configured_owner_ids:
+        logger.warning(
+            "BUSINESS_DEFAULT_GRANT_NOT_CONFIGURED shop_id=%s",
+            shop_id,
+        )
         return None
 
+    # Do not filter the catalog row by is_active here. An explicitly allowlisted
+    # owner grant is independent of whether new paid Business checkouts are
+    # currently offered. The catalog row still supplies the plan's features
+    # and quota, and a missing row still fails closed.
     row = db.execute(text("""
         SELECT lower(trim(u.email)) AS owner_email,
                p.plan_code, p.name AS plan_name, p.features,
-               p.daily_ai_query_limit
+               p.daily_ai_query_limit, p.is_active AS business_plan_active
         FROM user_details u
         LEFT JOIN rm_subscription_plans p
-          ON p.plan_code = 'BUSINESS' AND p.is_active = TRUE
+          ON p.plan_code = 'BUSINESS'
         WHERE u.id = :shop
         LIMIT 1
     """), {"shop": shop_id}).mappings().first()
@@ -54,21 +62,30 @@ def get_business_default_entitlement(db: Session, shop_id: int) -> dict | None:
 
     email_matches = str(row["owner_email"] or "").strip().casefold() in configured_emails
     owner_id_matches = int(shop_id) in configured_owner_ids
+    logger.info(
+        "BUSINESS_DEFAULT_GRANT_CHECK shop_id=%s email_match=%s owner_id_match=%s "
+        "business_plan_found=%s business_plan_active=%s",
+        shop_id,
+        email_matches,
+        owner_id_matches,
+        str(row["plan_code"] or "").upper() == "BUSINESS",
+        bool(row.get("business_plan_active", False)),
+    )
     if not (email_matches or owner_id_matches):
         return None
 
     if str(row["plan_code"] or "").upper() != "BUSINESS":
-        # Fail closed if the Business catalog row is missing/inactive.
         logger.error(
-            "BUSINESS_DEFAULT_GRANT_BLOCKED shop_id=%s reason=active_business_plan_missing",
+            "BUSINESS_DEFAULT_GRANT_BLOCKED shop_id=%s reason=business_plan_row_missing",
             shop_id,
         )
         return None
 
     logger.info(
-        "BUSINESS_DEFAULT_GRANT_APPLIED shop_id=%s matched_by=%s",
+        "BUSINESS_DEFAULT_GRANT_APPLIED shop_id=%s matched_by=%s catalog_active=%s",
         shop_id,
         "owner_id" if owner_id_matches else "email",
+        bool(row.get("business_plan_active", False)),
     )
 
     raw_features = row["features"] or {}
