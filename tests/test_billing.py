@@ -866,3 +866,78 @@ def test_business_default_owner_id_allowlist_still_requires_active_business_plan
             return Result()
 
     assert get_business_default_entitlement(DB(), 1) is None
+
+
+
+def test_business_default_owner_id_grant_works_when_paid_catalog_plan_is_inactive(monkeypatch):
+    from subscription_entitlements import get_business_default_entitlement
+
+    monkeypatch.setenv("RETAIL_MIND_BUSINESS_DEFAULT_EMAILS", "")
+    monkeypatch.setenv("RETAIL_MIND_BUSINESS_DEFAULT_OWNER_IDS", "1")
+
+    class Result:
+        def mappings(self):
+            return self
+
+        def first(self):
+            return {
+                "owner_email": "owner@example.com",
+                "plan_code": "BUSINESS",
+                "plan_name": "Business",
+                "features": {"online_orders": True},
+                "daily_ai_query_limit": 75,
+                "business_plan_active": False,
+            }
+
+    class DB:
+        def execute(self, statement, params):
+            assert "p.plan_code = 'BUSINESS'" in str(statement)
+            assert "p.is_active = TRUE" not in str(statement)
+            assert params["shop"] == 1
+            return Result()
+
+    entitlement = get_business_default_entitlement(DB(), 1)
+    assert entitlement["plan_code"] == "BUSINESS"
+    assert entitlement["status"] == "ACTIVE"
+    assert entitlement["default_grant"] is True
+    assert entitlement["features"]["online_orders"] is True
+
+
+def test_business_default_checkout_bypasses_paid_catalog_and_cashfree(monkeypatch):
+    import asyncio
+    import subscription_billing
+    from subscription_billing import CreateSubscriptionBody
+
+    monkeypatch.setattr(
+        subscription_billing,
+        "get_business_default_entitlement",
+        lambda _db, _shop_id: {
+            "plan_code": "BUSINESS",
+            "plan_name": "Business",
+            "status": "ACTIVE",
+            "features": {"online_orders": True},
+            "daily_ai_query_limit": 75,
+            "default_grant": True,
+        },
+    )
+
+    class DB:
+        def __init__(self):
+            self.execute_calls = 0
+
+        def execute(self, *_args, **_kwargs):
+            self.execute_calls += 1
+            raise AssertionError("Default Business grant must bypass paid catalog and checkout.")
+
+    db = DB()
+    result = asyncio.run(subscription_billing.create_subscription(
+        CreateSubscriptionBody(plan_code="BUSINESS"),
+        db,
+        {"user_id": 1},
+    ))
+
+    assert result["success"] is True
+    assert result["plan_code"] == "BUSINESS"
+    assert result["default_grant"] is True
+    assert result["requires_checkout"] is False
+    assert db.execute_calls == 0
