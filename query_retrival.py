@@ -1606,7 +1606,16 @@ def _extract_product_sales_search_terms(query: str) -> list[str]:
     # Preserve Unicode product names as well as Latin text. Some shops store
     # names in Telugu or another local script, so ASCII-only tokenization drops
     # the very entity that the invoice/catalogue lookup needs to match.
-    tokens = re.findall(r"[^\W_]+", normalized, flags=re.UNICODE)
+    tokens = []
+    current_token = []
+    for character in normalized:
+        if character.isalnum() or unicodedata.category(character).startswith("M"):
+            current_token.append(character)
+        elif current_token:
+            tokens.append("".join(current_token))
+            current_token = []
+    if current_token:
+        tokens.append("".join(current_token))
     terms = []
     for token in tokens:
         if token in _PRODUCT_SALES_QUERY_STOPWORDS:
@@ -1846,7 +1855,7 @@ def _fast_product_sales_history_query(
                 if truncated else
                 f"\nShowing all {total_rows} matching sale lines."
             )
-            + "\nEach row contains the price actually charged on that sale; the current catalogue price is shown separately."
+            + "\nEach row contains the actual price charged on that sale; the current catalogue price is shown separately."
         )
         return {
             "answer": answer,
