@@ -1503,6 +1503,13 @@ _PRODUCT_SALES_QUERY_STOPWORDS = {
     "current", "latest", "unit", "rate", "per", "revenue", "turnover",
     "amount", "total", "quantity", "quantities", "qty", "units", "number",
     "count", "today", "yesterday", "daily", "weekly", "monthly", "yearly",
+    # Conversational verbs and measurement units are not product identifiers.
+    # Without these, "sales did I make" and "kilograms of <product>" become
+    # accidental product searches before the aggregate KPI planner can run.
+    "make", "makes", "made", "making", "earn", "earns", "earned", "earning",
+    "generate", "generated", "generating",
+    "kilogram", "kilograms", "kg", "kgs", "kilo", "kilos",
+    "gram", "grams", "gm", "gms",
     "week", "month", "months", "year", "years", "last", "past", "previous",
     "recent", "recently", "between", "since", "during", "this", "these",
     "those", "there", "here", "own", "overall", "raw", "table", "rows",
@@ -1537,11 +1544,33 @@ def _extract_product_sales_search_terms(query: str) -> list[str]:
     return terms[:8]
 
 
+def _product_sales_search_terms(
+    query: str,
+    resolved_product_names: list[str] | None = None,
+) -> list[str]:
+    """Prefer exact authenticated catalogue entities over lossy translated tokens.
+
+    Indic product names may be preserved in the source utterance even when the
+    English translation contains a mixture of English units and Indic script.
+    Exact entity grounding supplies the canonical catalogue name; SQL still
+    binds it as a parameter and remains tenant-scoped.
+    """
+    canonical_names = [
+        re.sub(r"\\s+", " ", str(name or "")).strip()
+        for name in (resolved_product_names or [])
+        if str(name or "").strip()
+    ]
+    if canonical_names:
+        return list(dict.fromkeys(canonical_names))[:8]
+    return _extract_product_sales_search_terms(query)
+
+
 def _fast_product_sales_history_query(
     query: str,
     db: Session,
     user_id: int,
     date_scope: dict | None = None,
+    resolved_product_names: list[str] | None = None,
 ):
     """Return one product's catalogue price and transaction-level sales history.
 
@@ -1571,7 +1600,10 @@ def _fast_product_sales_history_query(
     ):
         return None
 
-    product_terms = _extract_product_sales_search_terms(normalized)
+    product_terms = _product_sales_search_terms(
+        normalized,
+        resolved_product_names=resolved_product_names,
+    )
     if not product_terms:
         return None
 
@@ -4477,8 +4509,17 @@ async def ask_query(
     # A product-specific sales/history question needs invoice rows, prices
     # charged, quantities, and invoice dates. It must run before generic
     # product-list/aggregate handlers and before Text-to-SQL can select legacy sales.
+    resolved_product_names = [
+        item["name"]
+        for item in resolved_shop_entities
+        if item.get("type") == "product" and item.get("name")
+    ]
     product_sales_history_result = _fast_product_sales_history_query(
-        query, db, user_id, date_scope
+        query,
+        db,
+        user_id,
+        date_scope,
+        resolved_product_names=resolved_product_names,
     )
     if product_sales_history_result is not None:
         print(
