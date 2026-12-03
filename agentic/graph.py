@@ -466,6 +466,14 @@ def _route_after_tools(state: AgentState) -> str:
     return "call_model"
 
 
+def _is_retryable_provider_error(exc: Exception) -> bool:
+    """Retry an alternate model only for transient provider/network failures."""
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int):
+        return status_code in {408, 409, 425, 429} or status_code >= 500
+    return type(exc).__name__ in {"APIConnectionError", "APITimeoutError", "TimeoutError", "ConnectionError"}
+
+
 async def _call_model(state: AgentState) -> dict[str, Any]:
     api_key = (os.getenv("GROQ_API_KEY") or "").strip()
     if not api_key:
@@ -502,17 +510,23 @@ async def _call_model(state: AgentState) -> dict[str, Any]:
         try:
             response = await request_model(model)
         except Exception as primary_exc:
-            # A model-specific 429 can occur even while another supported model
-            # remains available. Retry once on the configured fallback; do not
-            # loop or fall back for authentication, validation or request errors.
-            primary_status = getattr(primary_exc, "status_code", None)
-            if primary_status != 429 or not fallback_model or fallback_model == model:
+            # Retry only transient failures. Do not mask authentication, invalid
+            # model, validation or other non-retryable client errors.
+            if (
+                not _is_retryable_provider_error(primary_exc)
+                or not fallback_model
+                or fallback_model == model
+            ):
                 raise
 
             import logging
+            primary_status = getattr(primary_exc, "status_code", None)
+            primary_request_id = str(getattr(primary_exc, "request_id", "") or "")[:120] or None
             logging.getLogger(__name__).warning(
-                "Retail Mind agent model rate limited; trying fallback model=%s",
-                fallback_model,
+                "Retail Mind agent primary model transient failure; trying fallback "
+                "primary_model=%s fallback_model=%s exception=%s status_code=%s request_id=%s",
+                model, fallback_model, type(primary_exc).__name__,
+                primary_status, primary_request_id,
             )
             try:
                 response = await request_model(fallback_model)
