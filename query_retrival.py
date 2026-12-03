@@ -693,6 +693,7 @@ _KPI_PLAN_ALLOWED_WORDS = frozenset(
     sale sales sold sell selling revenue turnover business shop shops shop's store stores
     expense expenses spent spending item items unit units quantity quantities
     make makes made making earn earns earned earning had have has having got generate generated
+    kilogram kilograms kg kgs kilo kilos gram grams gms
     come came happen happened
     rupee rupees rs inr
     today todays today's yesterday yesterdays yesterday's day days week weeks month months
@@ -1503,6 +1504,8 @@ _PRODUCT_SALES_QUERY_STOPWORDS = {
     "current", "latest", "unit", "rate", "per", "revenue", "turnover",
     "amount", "total", "quantity", "quantities", "qty", "units", "number",
     "count", "today", "yesterday", "daily", "weekly", "monthly", "yearly",
+    "make", "makes", "made", "making", "kilogram", "kilograms", "kg", "kgs",
+    "kilo", "kilos", "gram", "grams", "gms",
     "week", "month", "months", "year", "years", "last", "past", "previous",
     "recent", "recently", "between", "since", "during", "this", "these",
     "those", "there", "here", "own", "overall", "raw", "table", "rows",
