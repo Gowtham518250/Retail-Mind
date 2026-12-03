@@ -102,12 +102,39 @@ class AgentSettingsUpdate(BaseModel):
     actions_enabled: Optional[bool] = None
 
 
-def _platform_agent_config() -> dict:
-    master_enabled = os.getenv("RETAIL_MIND_AGENT_ENABLED", "false").strip().lower() in {
+def _platform_agent_config(db: Session, shop_id: int) -> dict:
+    """Resolve platform availability globally or for an explicitly allowlisted owner.
+
+    The owner allowlists are deliberately separate from subscription entitlements:
+    a paid plan alone must never turn on a platform-managed AI provider.
+    """
+    globally_enabled = os.getenv("RETAIL_MIND_AGENT_ENABLED", "false").strip().lower() in {
         "1", "true", "yes", "on"
     }
+    allowed_owner_ids = {
+        value.strip()
+        for value in os.getenv("RETAIL_MIND_AGENT_ENABLED_OWNER_IDS", "").split(",")
+        if value.strip()
+    }
+    allowed_owner_emails = {
+        value.strip().casefold()
+        for value in os.getenv("RETAIL_MIND_AGENT_ENABLED_OWNER_EMAILS", "").split(",")
+        if value.strip()
+    }
+
+    owner_email = db.execute(text("""
+        SELECT lower(trim(email)) AS email
+        FROM user_details
+        WHERE id = :shop_id
+        LIMIT 1
+    """), {"shop_id": shop_id}).scalar()
+    owner_allowlisted = (
+        str(shop_id) in allowed_owner_ids
+        or str(owner_email or "").strip().casefold() in allowed_owner_emails
+    )
     return {
-        "master_enabled": master_enabled,
+        "master_enabled": bool(globally_enabled or owner_allowlisted),
+        "owner_allowlisted": bool(owner_allowlisted),
         "groq_configured": bool((os.getenv("GROQ_API_KEY") or "").strip()),
         "sarvam_configured": bool((os.getenv("SARVAM_API_KEY") or "").strip()),
     }
@@ -135,7 +162,7 @@ def _read_agent_preferences(db: Session, shop_id: int) -> dict:
 def _build_agent_control_snapshot(db: Session, shop_id: int) -> dict:
     entitlement = get_shop_entitlements(db, shop_id)
     preferences = _read_agent_preferences(db, shop_id)
-    platform = _platform_agent_config()
+    platform = _platform_agent_config(db, shop_id)
     access = resolve_agent_access(
         platform_enabled=platform["master_enabled"],
         groq_configured=platform["groq_configured"],
