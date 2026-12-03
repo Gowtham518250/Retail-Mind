@@ -1514,6 +1514,16 @@ _PRODUCT_SALES_QUERY_STOPWORDS = {
     "based", "name", "named", "called", "productname",
     "highest", "most", "maximum", "max", "greatest", "top", "best", "largest",
     "lowest", "least", "minimum", "min",
+    # Verb forms in natural sales questions are not product names:
+    # "How many sales did I make today?" must reach the aggregate KPI handler.
+    "make", "makes", "made", "making", "earn", "earns", "earned", "earning",
+    "get", "gets", "got", "getting", "generate", "generated", "generating",
+    # Measurement units describe quantity, not the product being searched:
+    # "How many kilograms of mutton were sold?" should filter on mutton only.
+    "kg", "kgs", "kilo", "kilos", "kilogram", "kilograms",
+    "gram", "grams", "gm", "gms", "litre", "litres", "liter", "liters",
+    "ml", "millilitre", "millilitres", "milliliter", "milliliters",
+    "piece", "pieces", "pack", "packs",
     "january", "february", "march", "april", "may", "june", "july", "august",
     "september", "october", "november", "december",
 }
