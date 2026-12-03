@@ -44,7 +44,7 @@ from models import AIQueryHistory, Attendance, Worker
 
 BASE_DIR = Path(__file__).resolve().parent
 
-QUERY_ENGINE_VERSION = "2026-11-25-universal-entity-grounding-v14"
+QUERY_ENGINE_VERSION = "2026-12-03-query-accuracy-v15"
 
 BUSINESS_TZ = ZoneInfo("Asia/Kolkata")
 
@@ -1560,9 +1560,34 @@ def _product_sales_search_terms(
         for name in (resolved_product_names or [])
         if str(name or "").strip()
     ]
+    canonical_names = list(dict.fromkeys(canonical_names))
+    # This handler applies one product filter. Combining multiple independently
+    # grounded products with AND would silently require one sale line to match
+    # every product name, while OR would silently merge distinct products.
+    # Let the general planner handle multi-product questions instead.
+    if len(canonical_names) > 1:
+        return []
     if canonical_names:
-        return list(dict.fromkeys(canonical_names))[:8]
+        return canonical_names
     return _extract_product_sales_search_terms(query)
+
+
+def _is_product_quantity_aggregate_query(query: str) -> bool:
+    """Identify product-filtered quantity questions that want one answer, not a history table."""
+    normalized = re.sub(r"\s+", " ", str(query or "").casefold()).strip()
+    quantity_cue = bool(re.search(
+        r"\b(?:quantity|quantities|qty|units?|items?|pieces?|pcs|kilograms?|kilogrammes?|kilos?|kgs?|grams?|gms?)\b",
+        normalized,
+    ))
+    asks_amount = bool(re.search(
+        r"\b(?:how\s+many|total|sum|amount|number\s+of|count)\b",
+        normalized,
+    ))
+    asks_history = bool(re.search(
+        r"\b(?:history|histories|transactions?|records?|details?|list|show\s+all|selling\s+price|unit\s+price|price\s+charged)\b",
+        normalized,
+    ))
+    return quantity_cue and asks_amount and not asks_history
 
 
 def _fast_product_sales_history_query(
@@ -1787,6 +1812,39 @@ def _fast_product_sales_history_query(
             default=len(results),
         )
         truncated = total_rows > len(results)
+        quantity_aggregate = _is_product_quantity_aggregate_query(normalized)
+        if quantity_aggregate:
+            units = {str(item["product_unit"] or "units").casefold() for item in summaries.values()}
+            if len(summaries) == 1:
+                item = next(iter(summaries.values()))
+                answer = (
+                    f"You sold {item['total_quantity_sold']:g} {item['product_unit']} "
+                    f"of {item['product_name']} {scope_text}."
+                )
+            elif len(units) == 1:
+                unit = next(iter(summaries.values()))["product_unit"]
+                quantity = sum(item["total_quantity_sold"] for item in summaries.values())
+                names = ", ".join(item["product_name"] for item in summaries.values())
+                answer = f"You sold {quantity:g} {unit} across matching products ({names}) {scope_text}."
+            else:
+                breakdown = "; ".join(
+                    f"{item['product_name']}: {item['total_quantity_sold']:g} {item['product_unit']}"
+                    for item in summaries.values()
+                )
+                answer = (
+                    "The matching products use different units, so I have not combined them: "
+                    + breakdown + "."
+                )
+            return {
+                "answer": answer,
+                "generated_sql": "DIRECT_QUERY: product-filtered quantity aggregate from invoice lines (legacy sales fallback)\n" + sql,
+                "generated_model_response": answer,
+                "results": list(summaries.values()),
+                "summary": list(summaries.values()),
+                "has_more": False,
+                "product_search_terms": product_terms,
+            }
+
         answer = (
             "Product sales history " + scope_text + ":\n"
             + "\n".join(summary_lines)
