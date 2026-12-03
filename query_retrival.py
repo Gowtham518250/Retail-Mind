@@ -1604,7 +1604,7 @@ def _fast_product_sales_history_query(
     """
     normalized = re.sub(r"\s+", " ", (query or "").casefold()).strip()
     has_sales_intent = bool(
-        re.search(r"\b(sales?|sold|transactions?|turnover)\b", normalized)
+        re.search(r"\b(sales?|sold|sell|selling|transactions?|turnover)\b", normalized)
     )
     if not has_sales_intent:
         return None
