@@ -121,3 +121,16 @@ def test_multi_product_entity_match_is_not_forced_into_single_product_handler():
         "Show rice and wheat sales",
         resolved_product_names=["Rice", "Wheat"],
     ) == []
+
+
+def test_natural_sell_verb_routes_to_product_quantity_answer():
+    question = "How many kg of rice did I sell today?"
+    assert _is_product_quantity_aggregate_query(question)
+
+    db = _Db([_row(name="Rice", unit="kg", quantity=9, revenue=450)])
+    result = _fast_product_sales_history_query(
+        question, db, user_id=7, date_scope=_scope()
+    )
+
+    assert result is not None
+    assert result["answer"] == "You sold 9 kg of Rice today."
