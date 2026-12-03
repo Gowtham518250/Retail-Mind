@@ -789,11 +789,11 @@ def _make_deterministic_query_plan(query: str, date_scope: dict | None = None) -
         r"comparison|compare|versus|trend|breakdown|details|list|top|lowest|highest|"
         r"growth|forecast|refund|refunds|return|returns|pending|unpaid|paid)\b"
     )
-    wants_sales = bool(re.search(r"\b(sale|sales|sold|revenue|turnover)\b", normalized))
+    wants_sales = bool(re.search(r"\b(sale|sales|sold|sell|selling|revenue|turnover)\b", normalized))
     wants_expenses = bool(re.search(r"\b(expense|expenses|spent|spending)\b", normalized))
     unit_sales_cue = bool(
-        re.search(r"\b(items?|units?|quantities|quantity)\b.{0,45}\b(sold|sales?)\b", normalized)
-        or re.search(r"\b(sold|sales?)\b.{0,45}\b(items?|units?|quantities|quantity)\b", normalized)
+        re.search(r"\b(items?|units?|quantities|quantity|kilograms?|kilos?|kgs?|grams?|gms?)\b.{0,60}\b(sold|sales?|sell|selling)\b", normalized)
+        or re.search(r"\b(sold|sales?|sell|selling)\b.{0,60}\b(items?|units?|quantities|quantity|kilograms?|kilos?|kgs?|grams?|gms?)\b", normalized)
     )
     aggregate_cue = re.search(
         r"\b(total|sum|how much|amount|value|revenue|turnover|how many|"
@@ -1275,8 +1275,8 @@ def _fast_business_query(
         tx_date_filter = ""
 
     wants_units = bool(
-        re.search(r"\b(items?|units?)\b", normalized)
-        and re.search(r"\b(sold|sales?)\b", normalized)
+        re.search(r"\b(items?|units?|quantities|quantity|kilograms?|kilos?|kgs?|grams?|gms?)\b", normalized)
+        and re.search(r"\b(sold|sales?|sell|selling)\b", normalized)
     )
     wants_count = bool(
         re.search(r"\b(how many|number of|count)\b.*\bsales?\b", normalized)
