@@ -134,3 +134,54 @@ def test_natural_sell_verb_routes_to_product_quantity_answer():
 
     assert result is not None
     assert result["answer"] == "You sold 9 kg of Rice today."
+
+
+
+def test_shop_wide_how_many_items_did_i_sell_today_uses_fast_kpi_sql():
+    from query_retrival import (
+        _can_use_fast_business_query,
+        _fast_business_query,
+        _make_deterministic_query_plan,
+    )
+
+    question = "How many items did I sell today?"
+    scope = {
+        "kind": "exact",
+        "start_date": date(2026, 12, 3),
+        "end_date": date(2026, 12, 3),
+        "label": "today",
+    }
+
+    plan = _make_deterministic_query_plan(question, scope)
+    assert plan["intent"] == "aggregate"
+    assert plan["metric"] == "units_sold"
+    assert _can_use_fast_business_query(question, scope)
+
+    class _OneMappings:
+        def one(self):
+            return {"total_units_sold": 27}
+
+    class _OneResult:
+        def mappings(self):
+            return _OneMappings()
+
+    class _AggregateDb:
+        def __init__(self):
+            self.calls = []
+
+        def execute(self, sql, params):
+            self.calls.append((str(sql), dict(params)))
+            return _OneResult()
+
+    db = _AggregateDb()
+    result = _fast_business_query(question, db, user_id=19, date_scope=scope)
+
+    assert result is not None
+    assert result["results"] == [{"total_units_sold": 27.0}]
+    assert result["answer"] == "You sold 27 item(s) today."
+    sql, params = db.calls[0]
+    assert "i.user_id = :user_id" in sql
+    assert "i.invoice_date = :business_date" in sql
+    assert "i.status NOT IN ('CANCELLED','DRAFT')" in sql
+    assert params["user_id"] == 19
+    assert params["business_date"] == date(2026, 12, 3)
