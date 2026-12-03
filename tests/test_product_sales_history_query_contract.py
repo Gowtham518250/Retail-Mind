@@ -9,6 +9,11 @@ class _FakeMappings:
     def all(self):
         return self._rows
 
+    def one(self):
+        if not self._rows:
+            raise AssertionError("Expected one KPI result row")
+        return self._rows[0]
+
 
 class _FakeResult:
     def __init__(self, rows):
@@ -318,3 +323,55 @@ def test_screenshot_voice_translation_does_not_turn_ghee_into_ghee_based():
     assert _extract_product_sales_search_terms(
         "show all sales of my ghee based product selling price"
     ) == ["ghee"]
+
+
+def test_generic_sales_count_question_is_not_treated_as_a_product_name():
+    from query_retrival import (
+        _can_use_fast_business_query,
+        _extract_product_sales_search_terms,
+        _fast_product_sales_history_query,
+        _make_deterministic_query_plan,
+    )
+
+    query = "How many sales did I make today?"
+    assert _extract_product_sales_search_terms(query) == []
+    assert _fast_product_sales_history_query(query, _FakeDb([[]]), user_id=7) is None
+    scope = {
+        "kind": "exact",
+        "start_date": date(2026, 12, 3),
+        "end_date": date(2026, 12, 3),
+        "label": "today",
+    }
+    plan = _make_deterministic_query_plan(query, scope)
+    assert plan["intent"] == "aggregate"
+    assert plan["metric"] == "sales_count"
+    assert _can_use_fast_business_query(query, scope)
+
+
+def test_weight_quantity_question_uses_units_sold_kpi_not_product_search():
+    from query_retrival import (
+        _can_use_fast_business_query,
+        _extract_product_sales_search_terms,
+        _fast_business_query,
+        _fast_product_sales_history_query,
+        _make_deterministic_query_plan,
+    )
+
+    query = "How many kilograms did I sell today?"
+    assert _extract_product_sales_search_terms(query) == []
+    assert _fast_product_sales_history_query(query, _FakeDb([[]]), user_id=7) is None
+    scope = {
+        "kind": "exact",
+        "start_date": date(2026, 12, 3),
+        "end_date": date(2026, 12, 3),
+        "label": "today",
+    }
+    plan = _make_deterministic_query_plan(query, scope)
+    assert plan["intent"] == "aggregate"
+    assert plan["metric"] == "units_sold"
+    assert _can_use_fast_business_query(query, scope)
+
+    db = _FakeDb([{"total_units_sold": 12.5}])
+    result = _fast_business_query(query, db, user_id=7, date_scope=scope)
+    assert result["results"] == [{"total_units_sold": 12.5}]
+    assert "SUM(ili.quantity)" in db.calls[0][0]
