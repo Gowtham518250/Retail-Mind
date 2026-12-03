@@ -1556,7 +1556,7 @@ def _product_sales_search_terms(
     binds it as a parameter and remains tenant-scoped.
     """
     canonical_names = [
-        re.sub(r"\\s+", " ", str(name or "")).strip()
+        re.sub(r"\s+", " ", str(name or "")).strip()
         for name in (resolved_product_names or [])
         if str(name or "").strip()
     ]
