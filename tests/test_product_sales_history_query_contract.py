@@ -9,6 +9,11 @@ class _FakeMappings:
     def all(self):
         return self._rows
 
+    def one(self):
+        if not self._rows:
+            raise AssertionError("Expected one KPI result row")
+        return self._rows[0]
+
 
 class _FakeResult:
     def __init__(self, rows):
