@@ -14,9 +14,11 @@ from langgraph.graph import END
 from agentic.graph import (
     build_agent_graph, available_tool_definitions,
     _format_pending_action_answer, _route_after_tools, _forced_action_tool,
+    _fast_action_dispatch, _execute_tools, _translate_tool_clarification,
 )
 from agentic.registry import list_capabilities
-from agentic.service import _action_hash
+from fastapi import HTTPException
+from agentic.service import _action_hash, run_chat_turn, get_conversation_messages
 from agentic.tools import (
     CustomerSearchArgs,
     InventorySearchArgs,
@@ -261,41 +263,64 @@ def test_name_and_amount_khata_request_forces_scoped_khata_preview():
     assert _forced_action_tool(state) == "prepare_khata_ledger_movement"
 
 
-def test_bill_preview_keeps_spoken_price_and_never_tracks_stock(monkeypatch):
+def test_bill_preview_links_inventory_but_keeps_negotiated_selling_price(monkeypatch):
     import inventory as inventory_module
 
     captured = {}
+    product = SimpleNamespace(
+        id=7,
+        user_id=42,
+        is_active=True,
+        product_name="rice",
+        sku="RICE-01",
+        unit="kg",
+        unit_price=50,
+        current_stock=5,
+    )
 
     async def fake_parse(request, *, user_id, db):
         captured["request"] = request
         captured["user_id"] = user_id
         return {
+            # The parser may flag the whole reply because its confidence field
+            # was omitted, despite all sale facts being grounded in speech.
             "success": True,
-            "needs_clarification": False,
+            "needs_clarification": True,
+            "clarification_question": "Please repeat the rice quantity and price.",
             "items": [{
-                # A catalog link is deliberately ignored by the AI invoice path.
                 "product_id": 7,
                 "product_name": "rice",
                 "quantity": 1,
                 "unit_price": 200,
-                "needs_confirmation": False,
+                "needs_confirmation": True,
                 "price_missing": False,
                 "price_needs_confirmation": False,
+                "price_role_inferred": False,
+                "confidence_inferred": True,
+                "quantity_grounded": True,
+                "unit_grounded": True,
+                "ambiguous_candidates": [],
+                "price_warning": "The parser confidence field was missing; review the extracted item.",
             }],
         }
 
     class Query:
+        def __init__(self, value=None):
+            self.value = value
+
         def filter(self, *_args, **_kwargs):
             return self
 
         def first(self):
-            return None
+            return self.value
 
     class Db:
         def __init__(self):
             self.added = []
 
         def query(self, model):
+            if model is inventory_module.Product:
+                return Query(product)
             assert model is AgentPendingAction
             return Query()
 
@@ -321,13 +346,272 @@ def test_bill_preview_keeps_spoken_price_and_never_tracks_stock(monkeypatch):
     assert result["success"] is True
     assert captured["user_id"] == 42
     line = result["preview"]["items"][0]
-    assert line["product_id"] is None
-    assert line["stock_tracked"] is False
+    assert line["product_id"] == 7
+    assert line["stock_tracked"] is True
     assert line["unit_price"] == 200.0
+    assert line["catalog_unit_price"] == 50.0
+    assert line["selling_price_override"] is True
+    assert line["price_warning"] == "The parser confidence field was missing; review the extracted item."
+    assert line["confidence_inferred"] is True
+    assert line["stock_before"] == 5.0
+    assert line["stock_after_preview"] == 4.0
     assert line["line_total"] == 200.0
     assert result["preview"]["total_amount"] == 200.0
-    assert db.added[0].payload["line_items"][0]["stock_tracked"] is False
+    saved_line = db.added[0].payload["line_items"][0]
+    assert saved_line["product_id"] == 7
+    assert saved_line["stock_tracked"] is True
+    assert saved_line["unit_price"] == "200.00"
+    assert product.unit_price == 50
     assert "conversation_context" in captured["request"].model_fields_set or captured["request"].conversation_context is None
+
+
+def test_fast_bill_clarification_is_localized_without_replanning(monkeypatch):
+    import agentic.graph as graph_module
+    captured = {}
+
+    async def fake_dispatch(_name, _arguments, _context):
+        return {
+            "success": False,
+            "needs_clarification": True,
+            "message": "Please enter the selling price for rice.",
+        }
+
+    async def fake_translate(message, language_code):
+        captured["message"] = message
+        captured["language_code"] = language_code
+        return "దయచేసి బియ్యం అమ్మకపు ధరను నమోదు చేయండి."
+
+    monkeypatch.setattr(graph_module, "dispatch_tool", fake_dispatch)
+    monkeypatch.setattr(graph_module, "_translate_tool_clarification", fake_translate)
+    result = asyncio.run(_fast_action_dispatch({
+        "context": {"language_code": "te"},
+        "messages": [{"role": "system", "content": "system"}],
+        "tool_outputs": [],
+    }))
+
+    assert result["final_answer"] == "దయచేసి బియ్యం అమ్మకపు ధరను నమోదు చేయండి."
+    assert captured == {
+        "message": "Please enter the selling price for rice.",
+        "language_code": "te",
+    }
+    assert result["tool_rounds"] == 1
+
+
+def test_tool_clarification_uses_translation_only_for_selected_language(monkeypatch):
+    import agentic.graph as graph_module
+
+    captured = {}
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            captured["client_args"] = kwargs
+            self.chat = SimpleNamespace(
+                completions=SimpleNamespace(create=self.create_completion)
+            )
+
+        async def create_completion(self, **kwargs):
+            captured["request"] = kwargs
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content="బియ్యానికి సరైన అమ్మకపు ధరను నమోదు చేయండి. SKU RICE-01."
+                        )
+                    )
+                ]
+            )
+
+        async def close(self):
+            captured["closed"] = True
+
+    monkeypatch.setenv("GROQ_API_KEY", "test-translation-key")
+    monkeypatch.setattr(graph_module, "AsyncGroq", FakeClient)
+
+    message = "Please enter the selling price for rice. SKU RICE-01."
+    translated = asyncio.run(_translate_tool_clarification(message, "te"))
+
+    assert translated == "బియ్యానికి సరైన అమ్మకపు ధరను నమోదు చేయండి. SKU RICE-01."
+    assert captured["client_args"]["timeout"] == 12.0
+    assert captured["request"]["temperature"] == 0.0
+    assert captured["request"]["max_completion_tokens"] == 350
+    assert captured["request"]["stream"] is False
+    assert len(captured["request"]["messages"]) == 2
+    system_prompt = captured["request"]["messages"][0]["content"]
+    assert "Translate only" in system_prompt
+    assert "Preserve every product name, SKU, identifier, quantity, price" in system_prompt
+    assert "tools" not in captured["request"]
+    assert captured["closed"] is True
+
+
+def test_model_tool_clarification_is_localized_without_second_llm_pass(monkeypatch):
+    import agentic.graph as graph_module
+
+    async def fake_dispatch(_name, _arguments, _context):
+        return {
+            "success": False,
+            "needs_clarification": True,
+            "message": "Please tell me the selling price for rice.",
+        }
+
+    async def fake_translate(message, language_code):
+        assert message == "Please tell me the selling price for rice."
+        assert language_code == "te"
+        return "దయచేసి బియ్యం అమ్మకపు ధరను చెప్పండి."
+
+    monkeypatch.setattr(graph_module, "dispatch_tool", fake_dispatch)
+    monkeypatch.setattr(graph_module, "_translate_tool_clarification", fake_translate)
+    state = {
+        "messages": [{"role": "assistant", "content": ""}],
+        "context": {"language_code": "te"},
+        "tool_calls": [{
+            "id": "call-1",
+            "name": "prepare_bill_from_current_message",
+            "arguments": "{}",
+        }],
+        "tool_outputs": [],
+        "tool_rounds": 0,
+        "tool_definitions": available_tool_definitions(True),
+    }
+
+    result = asyncio.run(_execute_tools(state))
+    assert result["final_answer"] == "దయచేసి బియ్యం అమ్మకపు ధరను చెప్పండి."
+    assert _route_after_tools(result) == END
+
+
+def test_conversation_history_supports_older_message_pages():
+    conversation_id = "a4b47f00-94a6-40e6-8540-72c5db03f501"
+    captured = {}
+    exists_row = SimpleNamespace(id=conversation_id)
+    rows = [
+        SimpleNamespace(
+            id=message_id,
+            role="user" if message_id % 2 else "assistant",
+            content=f"message {message_id}",
+            created_at=None,
+        )
+        for message_id in range(300, 199, -1)
+    ]
+
+    class Query:
+        def __init__(self, is_conversation=False):
+            self.is_conversation = is_conversation
+
+        def filter(self, *_args, **_kwargs):
+            return self
+
+        def order_by(self, *_args, **_kwargs):
+            return self
+
+        def offset(self, value):
+            captured["offset"] = value
+            return self
+
+        def limit(self, value):
+            captured["limit"] = value
+            return self
+
+        def first(self):
+            return exists_row if self.is_conversation else None
+
+        def all(self):
+            return rows
+
+    class Db:
+        def query(self, model):
+            return Query(is_conversation=(model is AgentConversation.id))
+
+    result = get_conversation_messages(
+        Db(),
+        shop_id=42,
+        conversation_id=conversation_id,
+        limit=100,
+        offset=100,
+    )
+
+    assert captured == {"offset": 100, "limit": 101}
+    assert len(result["messages"]) == 100
+    assert result["messages"][0]["content"] == "message 201"
+    assert result["messages"][-1]["content"] == "message 300"
+    assert result["has_more"] is True
+    assert result["next_offset"] == 200
+
+
+def test_chat_user_message_is_saved_when_provider_fails(monkeypatch):
+    import agentic.service as service_module
+
+    monkeypatch.setenv("RETAIL_MIND_AGENT_ENABLED", "true")
+    monkeypatch.setenv("GROQ_API_KEY", "test-provider-key")
+    conversation = SimpleNamespace(
+        id="a4b47f00-94a6-40e6-8540-72c5db03f501",
+        user_id=42,
+        updated_at=None,
+    )
+
+    class Query:
+        def __init__(self, model):
+            self.model = model
+
+        def filter(self, *_args, **_kwargs):
+            return self
+
+        def order_by(self, *_args, **_kwargs):
+            return self
+
+        def limit(self, *_args, **_kwargs):
+            return self
+
+        def first(self):
+            return conversation if self.model is AgentConversation else None
+
+        def all(self):
+            return []
+
+    class Db:
+        def __init__(self):
+            self.added = []
+            self.commit_count = 0
+            self.rollback_count = 0
+
+        def query(self, model):
+            return Query(model)
+
+        def add(self, value):
+            self.added.append(value)
+
+        def commit(self):
+            self.commit_count += 1
+
+        def rollback(self):
+            self.rollback_count += 1
+
+    db = Db()
+
+    async def fail_provider(messages, context, *, allow_actions):
+        assert db.commit_count == 1
+        assert any(
+            isinstance(row, AgentMessage)
+            and row.role == "user"
+            and row.content == "Create a bill for rice at 200"
+            for row in db.added
+        )
+        raise HTTPException(status_code=503, detail="Provider unavailable")
+
+    monkeypatch.setattr(service_module, "invoke_agent", fail_provider)
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(run_chat_turn(
+            db,
+            shop_id=42,
+            message="Create a bill for rice at 200",
+            conversation_id=conversation.id,
+            language_code="en",
+        ))
+
+    assert error.value.status_code == 503
+    assert error.value.headers["X-Agent-Conversation-Id"] == conversation.id
+    assert [row.role for row in db.added if isinstance(row, AgentMessage)] == [
+        "user", "assistant"
+    ]
+    assert db.commit_count == 2
 
 
 def test_saved_bill_answer_uses_the_owner_selected_language():

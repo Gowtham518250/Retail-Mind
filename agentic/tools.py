@@ -1052,7 +1052,6 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
             and item.get("unit_grounded", True) is True
             and not item.get("unit_mismatch")
             and not item.get("ambiguous_candidates")
-            and not item.get("confidence_inferred")
             and not item.get("price_role_inferred")
             for item in parsed_items
         )
@@ -1065,14 +1064,28 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
             }
 
     shop_id = int(context["shop_id"])
-    # AI-created invoices are bill-only by default. The spoken item and price
-    # are invoice facts; catalog matching, master-price updates and inventory
-    # deductions are deliberately outside this workflow.
+    # Link only exact inventory matches verified against this shop. The
+    # owner-provided selling price is invoice-specific and never changes the
+    # product master. Stock is only deducted by the invoice path after approval.
     output_lines = []
     total = Decimal("0.00")
+    remaining_stock_by_product: dict[int, Decimal] = {}
 
     for item in parsed["items"][:30]:
-        if item.get("needs_confirmation") or item.get("price_missing") or item.get("price_needs_confirmation"):
+        # A missing model confidence field is not, by itself, a reason to
+        # ask the owner to repeat grounded facts. The parser has already checked
+        # the source transcript; this tool then independently tenant-validates
+        # the product match. Keep blocking on genuinely uncertain sale facts.
+        requires_owner_clarification = bool(
+            item.get("price_missing")
+            or item.get("price_needs_confirmation")
+            or item.get("price_role_inferred")
+            or item.get("unit_mismatch")
+            or item.get("quantity_grounded") is False
+            or item.get("unit_grounded") is False
+            or item.get("ambiguous_candidates")
+        )
+        if requires_owner_clarification:
             return {
                 "success": False,
                 "needs_clarification": True,
@@ -1090,10 +1103,91 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
         if unit_price <= 0 or unit_price > Decimal("10000000"):
             return {"success": False, "needs_clarification": True, "message": f"Please enter a valid selling price for {item.get('product_name') or 'this item'}."}
 
-        # Never resolve or attach a catalog product for an AI bill. This is
-        # intentional even when a catalog product with the same name exists:
-        # the cashier may sell at a negotiated price without mutating stock.
+        # Resolve only a parser-grounded product ID inside this authenticated
+        # shop. The parser performs catalogue matching; this second lookup is
+        # the tenant boundary and rejects stale, inactive or cross-shop IDs.
         product = None
+        raw_product_id = item.get("product_id")
+        if raw_product_id is not None:
+            try:
+                parsed_product_id = int(raw_product_id)
+            except (TypeError, ValueError, OverflowError):
+                parsed_product_id = 0
+            if parsed_product_id > 0:
+                product = db.query(Product).filter(
+                    Product.id == parsed_product_id,
+                    Product.user_id == shop_id,
+                    Product.is_active.is_(True),
+                ).first()
+
+        # Older parser results may have no ID. Only link an exact, unique
+        # catalogue-name/SKU match; do not fuzzy-link a custom item to stock.
+        if product is None:
+            spoken_name = str(
+                item.get("product_name_en") or item.get("product_name") or ""
+            ).strip()
+            if spoken_name:
+                candidates = (
+                    db.query(Product)
+                    .filter(
+                        Product.user_id == shop_id,
+                        Product.is_active.is_(True),
+                        or_(
+                            func.lower(func.trim(Product.product_name)) == spoken_name.casefold(),
+                            func.lower(func.trim(Product.sku)) == spoken_name.casefold(),
+                        ),
+                    )
+                    .limit(2)
+                    .all()
+                )
+                if len(candidates) == 1:
+                    product = candidates[0]
+                elif len(candidates) > 1:
+                    return {
+                        "success": False,
+                        "needs_clarification": True,
+                        "message": (
+                            f"I found more than one inventory match for {spoken_name}. "
+                            "Please choose the exact product or SKU before I prepare this bill."
+                        ),
+                        "parser": parsed,
+                    }
+
+        stock_before = None
+        stock_after_preview = None
+        catalog_unit_price = None
+        if product is not None:
+            product_key = int(product.id)
+            stock_before = remaining_stock_by_product.get(
+                product_key, Decimal(str(product.current_stock or 0))
+            )
+            if not stock_before.is_finite() or stock_before < 0:
+                return {
+                    "success": False,
+                    "needs_clarification": True,
+                    "message": f"The recorded stock for {product.product_name} is invalid. Check inventory before billing.",
+                    "parser": parsed,
+                }
+            if quantity > stock_before:
+                available_text = format(stock_before.normalize(), "f")
+                requested_text = format(quantity.normalize(), "f")
+                return {
+                    "success": False,
+                    "needs_clarification": True,
+                    "message": (
+                        f"Only {available_text} {product.unit or 'units'} of "
+                        f"{product.product_name} remain for this bill, but the "
+                        f"requested quantity is {requested_text}. Refresh inventory "
+                        "or correct the quantity."
+                    ),
+                    "parser": parsed,
+                }
+            stock_after_preview = stock_before - quantity
+            remaining_stock_by_product[product_key] = stock_after_preview
+            catalog_unit_price = _money(product.unit_price or 0)
+
+        # The owner's spoken selling price always belongs to this invoice line.
+        # A negotiated price must never overwrite Product.unit_price.
         base_line = quantity * unit_price
         discount = Decimal("0.00")
         discount_reason = None
@@ -1103,17 +1197,28 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
         total += line_total
         output_lines.append(
             {
-                "product_id": None,
-                "stock_tracked": False,
-                "product_name": str(item.get("product_name") or "").strip()[:255],
+                "product_id": int(product.id) if product is not None else None,
+                "stock_tracked": product is not None,
+                "product_name": str(
+                    product.product_name if product is not None
+                    else (item.get("product_name") or item.get("product_name_en") or "")
+                ).strip()[:255],
                 "quantity": str(quantity.quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)),
                 "unit_price": str(unit_price),
+                "catalog_unit_price": (
+                    str(catalog_unit_price) if catalog_unit_price is not None else None
+                ),
+                "selling_price_override": bool(
+                    catalog_unit_price is not None and unit_price != catalog_unit_price
+                ),
+                "price_warning": str(item.get("price_warning") or "")[:300] or None,
+                "confidence_inferred": bool(item.get("confidence_inferred")),
                 "discount_amount": str(discount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
-                "discount_reason": None,
-                "discount_source": None,
+                "discount_reason": discount_reason,
+                "discount_source": discount_source,
                 "line_total": float(line_total),
-                "stock_before": None,
-                "stock_after_preview": None,
+                "stock_before": str(stock_before) if stock_before is not None else None,
+                "stock_after_preview": str(stock_after_preview) if stock_after_preview is not None else None,
             }
         )
 
@@ -1207,14 +1312,27 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
         "payment_status": "UNPAID",
         "items": [
             {
-                "product_id": None,
-                "stock_tracked": False,
+                "product_id": row["product_id"],
+                "stock_tracked": row["stock_tracked"],
                 "product_name": row["product_name"],
                 "quantity": float(row["quantity"]),
                 "unit_price": float(row["unit_price"]),
+                "catalog_unit_price": (
+                    float(row["catalog_unit_price"])
+                    if row["catalog_unit_price"] is not None else None
+                ),
+                "selling_price_override": row["selling_price_override"],
+                "price_warning": row["price_warning"],
+                "confidence_inferred": row["confidence_inferred"],
                 "discount_amount": float(row["discount_amount"]),
                 "line_total": row["line_total"],
-                "stock_after_preview": row["stock_after_preview"],
+                "stock_before": (
+                    float(row["stock_before"]) if row["stock_before"] is not None else None
+                ),
+                "stock_after_preview": (
+                    float(row["stock_after_preview"])
+                    if row["stock_after_preview"] is not None else None
+                ),
             }
             for row in output_lines
         ],
@@ -1258,7 +1376,7 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
         "status": "PENDING",
         "preview_hash": preview_hash,
         "preview": preview,
-        "message": "Bill preview prepared using the owner's stated selling prices. This AI bill is not linked to inventory and will not change product master prices or stock. Review and explicitly confirm this exact preview.",
+        "message": "Bill preview prepared using the owner's stated selling prices. Exact catalogue matches are linked to this shop's inventory; their stock changes only after owner confirmation. The product's master selling price is never changed. Unmatched items remain custom, untracked bill lines.",
     }
 
 

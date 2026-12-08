@@ -565,6 +565,7 @@ def agent_conversations(
 def agent_conversation_messages(
     conversation_id: str,
     limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0, le=100000),
     current_user: dict = Depends(owner_only),
     db: Session = Depends(get_db),
 ):
@@ -574,6 +575,7 @@ def agent_conversation_messages(
         shop_id=resolve_shop_id(current_user),
         conversation_id=conversation_id,
         limit=limit,
+        offset=offset,
     )
 
 
