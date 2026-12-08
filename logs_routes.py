@@ -31,11 +31,21 @@ logger = logging.getLogger(__name__)
 
 class ClientLogBatch(BaseModel):
     session_id: Optional[str] = Field(default=None, max_length=128)
-    user_id: Optional[str] = Field(default=None, max_length=64)
+    user_id: Optional[Any] = None
     app_version: Optional[str] = Field(default=None, max_length=64)
     platform: Optional[str] = Field(default=None, max_length=32)
     logs: Optional[list[Any]] = Field(default=None, max_length=50)
     timestamp: Optional[str] = Field(default=None, max_length=64)
+
+    @field_validator("user_id")
+    def validate_user_identifier(cls, value):
+        if value is None:
+            return value
+        if not isinstance(value, (str, int)) or isinstance(value, bool):
+            raise ValueError("user_id must be a string or integer.")
+        if len(str(value)) > 64:
+            raise ValueError("user_id must be at most 64 characters.")
+        return value
 
     @field_validator("logs")
     def validate_log_payload(cls, value):
