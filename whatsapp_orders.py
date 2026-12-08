@@ -73,7 +73,7 @@ def get_whatsapp_orders(
     current_user: dict = Depends(owner_only),
 ):
     """Get all WhatsApp orders for the shop (Pending Queue)."""
-    shop_id = current_user
+    shop_id = int(current_user["user_id"])
     
     q = db.query(WhatsappOrder).filter(WhatsappOrder.shop_id == shop_id)
     if status:
@@ -101,7 +101,7 @@ def update_whatsapp_order_status(
     current_user: dict = Depends(owner_only),
 ):
     """Update the status of a WhatsApp order."""
-    shop_id = current_user
+    shop_id = int(current_user["user_id"])
     
     order = db.query(WhatsappOrder).filter(
         WhatsappOrder.id == order_id,
