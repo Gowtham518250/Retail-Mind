@@ -15,7 +15,7 @@ from fastapi.responses import JSONResponse, Response
 
 from db import sessionLocal
 from models import OnlineOrder
-from security import SECRET_KEY, decode_token
+from security import SECRET_KEY, decode_token, _require_active_access_session
 
 _GUEST_ORDER_PATH = "/store/guest-order"
 _GUEST_TRACK_RE = re.compile(r"^/store/order/(\d+)/guest-track$")
@@ -36,8 +36,17 @@ def _authorized_owner_id(request: Request) -> Optional[int]:
         payload = decode_token(header.split(" ", 1)[1].strip())
         subject = int(payload.get("sub"))
         role = str(payload.get("role", "")).strip().upper()
-        if payload.get("type") == "refresh" or role != "OWNER" or subject <= 0:
+        if payload.get("type") not in (None, "access") or role != "OWNER" or subject <= 0:
             return None
+        # Validate tracked sessions before the middleware reads order state.
+        if payload.get("jti"):
+            db = sessionLocal()
+            try:
+                _require_active_access_session(
+                    db, header.split(" ", 1)[1].strip(), payload, subject, role
+                )
+            finally:
+                db.close()
         return subject
     except Exception:
         return None
