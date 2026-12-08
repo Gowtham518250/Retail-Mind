@@ -99,6 +99,13 @@ def test_owner_id_extractor_rejects_non_owner_and_refresh_tokens(monkeypatch):
     )
     assert middleware._authorized_owner_id(request) is None
 
+    monkeypatch.setattr(
+        middleware,
+        "decode_token",
+        lambda token: {"sub": "123", "role": "OWNER", "type": "realtime"},
+    )
+    assert middleware._authorized_owner_id(request) is None
+
 
 def test_hardened_registration_persists_account_profile_and_session_atomically():
     auth_source = source("auth_hardening_service.py")
