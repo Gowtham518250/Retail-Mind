@@ -608,6 +608,8 @@ def test_chat_user_message_is_saved_when_provider_fails(monkeypatch):
 
     assert error.value.status_code == 503
     assert error.value.headers["X-Agent-Conversation-Id"] == conversation.id
+    assert error.value.detail["conversation_id"] == conversation.id
+    assert error.value.detail["message"] == "Provider unavailable"
     assert [row.role for row in db.added if isinstance(row, AgentMessage)] == [
         "user", "assistant"
     ]
