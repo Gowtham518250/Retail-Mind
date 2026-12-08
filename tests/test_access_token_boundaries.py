@@ -74,6 +74,19 @@ def test_refresh_token_cannot_be_used_for_api_access(monkeypatch):
     assert role_error.value.status_code == 401
 
 
+def test_storefront_customer_token_cannot_enter_shop_id_endpoints(monkeypatch):
+    monkeypatch.setattr(
+        security,
+        "decode_token",
+        lambda token: {"sub": "42", "role": "CUSTOMER"},
+    )
+
+    with pytest.raises(HTTPException) as error:
+        security.get_current_user(_credentials())
+
+    assert error.value.status_code == 403
+
+
 def test_valid_access_identity_remains_accepted(monkeypatch):
     monkeypatch.setattr(
         security,
