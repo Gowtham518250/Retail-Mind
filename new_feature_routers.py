@@ -5,6 +5,9 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, Field
 from typing import Optional, List
 from uuid import uuid4
+import logging
+
+logger = logging.getLogger(__name__)
 
 # Core Database Access
 from db import get_db
