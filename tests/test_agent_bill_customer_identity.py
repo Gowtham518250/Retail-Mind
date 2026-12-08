@@ -18,6 +18,12 @@ class _Query:
     def filter(self, *_args, **_kwargs):
         return self
 
+    def limit(self, *_args, **_kwargs):
+        return self
+
+    def all(self):
+        return []
+
     def first(self):
         return self.result
 
