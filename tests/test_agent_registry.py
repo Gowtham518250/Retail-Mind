@@ -14,6 +14,7 @@ from langgraph.graph import END
 from agentic.graph import (
     build_agent_graph, available_tool_definitions,
     _format_pending_action_answer, _route_after_tools, _forced_action_tool,
+    _fast_action_dispatch,
 )
 from agentic.registry import list_capabilities
 from agentic.service import _action_hash
@@ -261,10 +262,20 @@ def test_name_and_amount_khata_request_forces_scoped_khata_preview():
     assert _forced_action_tool(state) == "prepare_khata_ledger_movement"
 
 
-def test_bill_preview_keeps_spoken_price_and_never_tracks_stock(monkeypatch):
+def test_bill_preview_links_inventory_but_keeps_negotiated_selling_price(monkeypatch):
     import inventory as inventory_module
 
     captured = {}
+    product = SimpleNamespace(
+        id=7,
+        user_id=42,
+        is_active=True,
+        product_name="rice",
+        sku="RICE-01",
+        unit="kg",
+        unit_price=50,
+        current_stock=5,
+    )
 
     async def fake_parse(request, *, user_id, db):
         captured["request"] = request
@@ -273,7 +284,6 @@ def test_bill_preview_keeps_spoken_price_and_never_tracks_stock(monkeypatch):
             "success": True,
             "needs_clarification": False,
             "items": [{
-                # A catalog link is deliberately ignored by the AI invoice path.
                 "product_id": 7,
                 "product_name": "rice",
                 "quantity": 1,
@@ -285,17 +295,22 @@ def test_bill_preview_keeps_spoken_price_and_never_tracks_stock(monkeypatch):
         }
 
     class Query:
+        def __init__(self, value=None):
+            self.value = value
+
         def filter(self, *_args, **_kwargs):
             return self
 
         def first(self):
-            return None
+            return self.value
 
     class Db:
         def __init__(self):
             self.added = []
 
         def query(self, model):
+            if model is inventory_module.Product:
+                return Query(product)
             assert model is AgentPendingAction
             return Query()
 
@@ -321,13 +336,42 @@ def test_bill_preview_keeps_spoken_price_and_never_tracks_stock(monkeypatch):
     assert result["success"] is True
     assert captured["user_id"] == 42
     line = result["preview"]["items"][0]
-    assert line["product_id"] is None
-    assert line["stock_tracked"] is False
+    assert line["product_id"] == 7
+    assert line["stock_tracked"] is True
     assert line["unit_price"] == 200.0
+    assert line["catalog_unit_price"] == 50.0
+    assert line["selling_price_override"] is True
+    assert line["stock_before"] == 5.0
+    assert line["stock_after_preview"] == 4.0
     assert line["line_total"] == 200.0
     assert result["preview"]["total_amount"] == 200.0
-    assert db.added[0].payload["line_items"][0]["stock_tracked"] is False
+    saved_line = db.added[0].payload["line_items"][0]
+    assert saved_line["product_id"] == 7
+    assert saved_line["stock_tracked"] is True
+    assert saved_line["unit_price"] == "200.00"
+    assert product.unit_price == 50
     assert "conversation_context" in captured["request"].model_fields_set or captured["request"].conversation_context is None
+
+
+def test_fast_bill_clarification_is_returned_directly_in_selected_language(monkeypatch):
+    import agentic.graph as graph_module
+
+    async def fake_dispatch(_name, _arguments, _context):
+        return {
+            "success": False,
+            "needs_clarification": True,
+            "message": "దయచేసి అమ్మే ధర చెప్పండి.",
+        }
+
+    monkeypatch.setattr(graph_module, "dispatch_tool", fake_dispatch)
+    result = asyncio.run(_fast_action_dispatch({
+        "context": {"language_code": "te"},
+        "messages": [{"role": "system", "content": "system"}],
+        "tool_outputs": [],
+    }))
+
+    assert result["final_answer"] == "దయచేసి అమ్మే ధర చెప్పండి."
+    assert result["tool_rounds"] == 1
 
 
 def test_saved_bill_answer_uses_the_owner_selected_language():
