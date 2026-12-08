@@ -188,7 +188,7 @@ async def subscription_feature_enforcement(request: Request, call_next):
 
         payload = decode_token(authorization.split(" ", 1)[1].strip())
         if (
-            payload.get("type") == "refresh"
+            payload.get("type") not in (None, "access")
             or str(payload.get("role", "")).upper() != "OWNER"
         ):
             return JSONResponse(

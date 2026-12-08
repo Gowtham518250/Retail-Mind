@@ -194,6 +194,8 @@ class OnlineCustomerAuth(Base):
     address = Column(Text, nullable=True)         # Added for delivery
     password = Column(String(100), nullable=False)
     is_active = Column(Boolean, default=True, nullable=False)
+    # Incremented on password reset to revoke existing customer access/realtime tickets.
+    auth_version = Column(Integer, nullable=False, default=1, server_default="1")
     created_at = Column(DateTime, default=datetime.utcnow)
 
 class OnlineOrderDeliveryOtp(Base):
@@ -1718,6 +1720,24 @@ class GiftCard(Base):
     expiry_date = Column(Date, nullable=True)
     is_active = Column(Boolean, default=True)
     status = Column(Enum(GiftCardStatus, name="gift_card_status"), default=GiftCardStatus.ACTIVE)
+
+class GiftCardRedemption(Base):
+    """Durable, idempotent gift-card redemption record."""
+    __tablename__ = "gift_card_redemptions"
+    __table_args__ = (
+        UniqueConstraint("shop_id", "idempotency_key", name="uq_gift_card_redemption_shop_key"),
+        Index("ix_gift_card_redemptions_gift_card_created", "gift_card_id", "created_at"),
+    )
+
+    id = Column(Integer, primary_key=True)
+    shop_id = Column(Integer, ForeignKey("user_details.id", ondelete="CASCADE"), nullable=False)
+    gift_card_id = Column(Integer, ForeignKey("gift_cards.id", ondelete="CASCADE"), nullable=False)
+    idempotency_key = Column(String(128), nullable=False)
+    amount = Column(Numeric(10, 2), nullable=False)
+    balance_before = Column(Numeric(10, 2), nullable=False)
+    balance_after = Column(Numeric(10, 2), nullable=False)
+    created_at = Column(DateTime, nullable=False, server_default=func.now())
+
 
 class BatchOperation(Base):
     """Track batch operations"""

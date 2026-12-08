@@ -61,9 +61,10 @@ def test_invalid_access_token_subject_is_rejected(monkeypatch, subject):
     assert error.value.status_code == 401
 
 
-def test_refresh_token_cannot_be_used_for_api_access(monkeypatch):
-    refresh_payload = {"sub": "42", "role": "OWNER", "type": "refresh"}
-    monkeypatch.setattr(security, "decode_token", lambda token: refresh_payload)
+@pytest.mark.parametrize("token_type", ["refresh", "realtime", "password_reset", "unknown"])
+def test_non_access_token_types_cannot_be_used_for_api_access(monkeypatch, token_type):
+    payload = {"sub": "42", "role": "OWNER", "type": token_type}
+    monkeypatch.setattr(security, "decode_token", lambda token: payload)
 
     with pytest.raises(HTTPException) as user_error:
         security.get_current_user(_credentials())

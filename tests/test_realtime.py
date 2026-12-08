@@ -21,13 +21,30 @@ def _connection(user_id: int, role: str, shop_id: int) -> _RealtimeConnection:
 
 
 def test_realtime_ticket_round_trip():
-    token = create_realtime_ticket(user_id=42, role=ROLE_CUSTOMER, shop_id=0)
+    token = create_realtime_ticket(
+        user_id=42, role=ROLE_CUSTOMER, shop_id=0, auth_version=2
+    )
     payload = _decode_realtime_ticket(token)
 
     assert payload["sub"] == "42"
     assert payload["role"] == ROLE_CUSTOMER
     assert payload["shop_id"] == 0
+    assert payload["auth_version"] == 2
     assert payload["type"] == "realtime"
+
+
+def test_owner_realtime_ticket_is_bound_to_tracked_session():
+    token = create_realtime_ticket(
+        user_id=7, role=ROLE_OWNER, shop_id=7, session_id=91
+    )
+    payload = _decode_realtime_ticket(token)
+    assert payload["session_id"] == 91
+
+
+def test_owner_realtime_ticket_without_session_is_rejected():
+    import pytest
+    with pytest.raises(ValueError):
+        create_realtime_ticket(user_id=7, role=ROLE_OWNER, shop_id=7)
 
 
 def test_owner_receives_only_own_shop_events():

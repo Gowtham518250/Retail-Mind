@@ -605,7 +605,7 @@ def register_customer(
     # to the same customer_id instead of being lost from order history.
     existing_phone = db.query(OnlineCustomerAuth).filter(
         OnlineCustomerAuth.phone == data.phone
-    ).first()
+    ).with_for_update().first()
 
     if existing_phone:
         if existing_phone.is_active:
@@ -635,9 +635,7 @@ def register_customer(
         except Exception as exc:
             logger.warning("Guest customer claim phone verification failed (%s)", type(exc).__name__)
             raise HTTPException(status_code=401, detail="Phone verification token is invalid or expired.")
-        verified_digits = "".join(ch for ch in decoded_phone if ch.isdigit())
-        registration_digits = "".join(ch for ch in str(data.phone) if ch.isdigit())
-        if len(registration_digits) < 10 or not verified_digits.endswith(registration_digits):
+        if not _guest_phone_matches_verified(data.phone, decoded_phone):
             raise HTTPException(
                 status_code=403,
                 detail="Verified phone number does not match the guest account.",
@@ -648,6 +646,9 @@ def register_customer(
         existing_phone.city = data.city
         existing_phone.address = data.address
         existing_phone.password = hash_password(data.password)
+        # A guest placeholder may have a previously issued token from an earlier
+        # account state. Bump the version before reactivating it.
+        existing_phone.auth_version = int(existing_phone.auth_version or 1) + 1
         existing_phone.is_active = True
         customer = existing_phone
     else:
@@ -658,7 +659,7 @@ def register_customer(
             city=data.city,
             address=data.address,
             password=hash_password(data.password),
-            is_active=data.is_active if data.is_active is not None else True,
+            is_active=True,
         )
         db.add(customer)
 
@@ -692,7 +693,11 @@ def register_customer(
     except Exception as e:
         logger.warning("Failed to send welcome email (%s)", type(e).__name__)
 
-    token = create_access_token({"sub": str(customer.id), "role": ROLE_CUSTOMER})
+    token = create_access_token({
+        "sub": str(customer.id),
+        "role": ROLE_CUSTOMER,
+        "auth_version": int(customer.auth_version or 1),
+    })
     return {
         "message": "Customer account created successfully.",
         "access_token": token,
@@ -731,7 +736,11 @@ def customer_login(
         raise HTTPException(status_code=401, detail="Invalid credentials.")
 
     record_login_success(ip)
-    token = create_access_token({"sub": str(user.id), "role": ROLE_CUSTOMER})
+    token = create_access_token({
+        "sub": str(user.id),
+        "role": ROLE_CUSTOMER,
+        "auth_version": int(user.auth_version or 1),
+    })
     return {
         "access_token": token,
         "token_type": "bearer",
@@ -996,6 +1005,7 @@ def reset_customer_password(
         raise HTTPException(status_code=400, detail="Customer account is unavailable.")
 
     user.password = hash_password(data.new_password)
+    user.auth_version = int(user.auth_version or 1) + 1
     challenge.used = True
 
     db.query(CustomerPasswordResetOtp).filter(
@@ -1410,10 +1420,12 @@ def browse_shop_products(
     db: Session = Depends(get_db)
 ):
     """Browse products for a specific online shop"""
-    try:
-        shop_id_int = int(''.join(filter(str.isdigit, shop_id))) if any(c.isdigit() for c in shop_id) else 1
-    except ValueError:
-        shop_id_int = 1
+    normalized_shop_id = str(shop_id).strip()
+    if not re.fullmatch(r"\d{1,10}", normalized_shop_id):
+        raise HTTPException(status_code=422, detail="Invalid shop ID.")
+    shop_id_int = int(normalized_shop_id)
+    if shop_id_int <= 0:
+        raise HTTPException(status_code=422, detail="Invalid shop ID.")
 
     # Marketplace visibility is opt-in: disabled shops are never exposed.
     profile = db.query(ShopProfile).filter(

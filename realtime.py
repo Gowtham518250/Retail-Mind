@@ -23,6 +23,9 @@ from typing import Any, Dict, Optional
 import redis
 import redis.asyncio as aioredis
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.concurrency import run_in_threadpool
+from db import sessionLocal
+from models import OnlineCustomerAuth, SessionToken, User
 import jwt
 from jwt import InvalidTokenError as JWTError
 
@@ -79,8 +82,14 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def create_realtime_ticket(user_id: int, role: str, shop_id: int) -> str:
-    """Create a short-lived JWT used only for opening a realtime socket."""
+def create_realtime_ticket(
+    user_id: int,
+    role: str,
+    shop_id: int,
+    session_id: Optional[int] = None,
+    auth_version: Optional[int] = None,
+) -> str:
+    """Create a short-lived socket ticket bound to a revocable auth session."""
     now = _utc_now()
     payload = {
         "sub": str(user_id),
@@ -90,6 +99,14 @@ def create_realtime_ticket(user_id: int, role: str, shop_id: int) -> str:
         "iat": now,
         "exp": now + timedelta(seconds=REALTIME_TICKET_TTL_SECONDS),
     }
+    if role == ROLE_OWNER:
+        if not session_id or int(session_id) <= 0:
+            raise ValueError("A tracked owner access session is required for realtime.")
+        payload["session_id"] = int(session_id)
+    elif role == ROLE_CUSTOMER:
+        if auth_version is None or int(auth_version) <= 0:
+            raise ValueError("A valid customer auth version is required for realtime.")
+        payload["auth_version"] = int(auth_version)
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
 
@@ -107,6 +124,13 @@ def _decode_realtime_ticket(ticket: str) -> Dict[str, Any]:
         ROLE_CUSTOMER,
     }:
         raise ValueError("Invalid realtime ticket claims")
+    try:
+        if payload["role"] == ROLE_OWNER and int(payload.get("session_id") or 0) <= 0:
+            raise ValueError("Tracked owner session is missing")
+        if payload["role"] == ROLE_CUSTOMER and int(payload.get("auth_version") or 0) <= 0:
+            raise ValueError("Customer auth version is missing")
+    except (TypeError, ValueError):
+        raise ValueError("Invalid realtime session claims")
 
     return payload
 
@@ -132,10 +156,24 @@ def issue_realtime_token(
         # The WebSocket layer still filters every event by customer_id.
         if shop_id < 0:
             raise HTTPException(status_code=400, detail="Invalid shop subscription.")
+        if current_user.get("auth_version") is None:
+            raise HTTPException(status_code=401, detail="Customer session cannot be validated.")
     else:
         raise HTTPException(status_code=403, detail="Realtime access is not enabled for this role.")
 
-    token = create_realtime_ticket(user_id=user_id, role=role, shop_id=shop_id)
+    session_id = current_user.get("session_id")
+    if role == ROLE_OWNER and not session_id:
+        raise HTTPException(
+            status_code=401,
+            detail="A tracked access session is required. Please sign in again.",
+        )
+    token = create_realtime_ticket(
+        user_id=user_id,
+        role=role,
+        shop_id=shop_id,
+        session_id=session_id,
+        auth_version=current_user.get("auth_version"),
+    )
 
     return {
         "token": token,
@@ -152,6 +190,8 @@ class _RealtimeConnection:
     user_id: int
     role: str
     shop_id: int
+    session_id: Optional[int] = None
+    auth_version: Optional[int] = None
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     async def send(self, payload: Dict[str, Any]) -> bool:
@@ -163,10 +203,105 @@ class _RealtimeConnection:
             return False
 
 
+def _active_realtime_principals(connections: list[_RealtimeConnection]):
+    """Batch-check local socket auth state without a database query per connection."""
+    owner_session_ids = sorted({
+        int(connection.session_id) for connection in connections
+        if connection.role == ROLE_OWNER and connection.session_id is not None
+    })
+    customer_ids = sorted({
+        int(connection.user_id) for connection in connections
+        if connection.role == ROLE_CUSTOMER
+    })
+    active_owner_sessions = set()
+    active_customer_versions = {}
+    db = sessionLocal()
+    try:
+        # Keep IN lists bounded when a worker owns many concurrent sockets.
+        for start in range(0, len(owner_session_ids), 5000):
+            chunk = owner_session_ids[start:start + 5000]
+            rows = (
+                db.query(SessionToken.id)
+                .join(User, User.id == SessionToken.user_id)
+                .filter(
+                    SessionToken.id.in_(chunk),
+                    SessionToken.is_active.is_(True),
+                    User.is_active.is_(True),
+                )
+                .all()
+            )
+            active_owner_sessions.update(int(row[0]) for row in rows)
+
+        for start in range(0, len(customer_ids), 5000):
+            chunk = customer_ids[start:start + 5000]
+            rows = db.query(
+                OnlineCustomerAuth.id,
+                OnlineCustomerAuth.auth_version,
+            ).filter(
+                OnlineCustomerAuth.id.in_(chunk),
+                OnlineCustomerAuth.is_active.is_(True),
+            ).all()
+            active_customer_versions.update({
+                int(row[0]): int(row[1] or 1) for row in rows
+            })
+        return active_owner_sessions, active_customer_versions
+    finally:
+        db.close()
+
+
 class _RealtimeManager:
     def __init__(self) -> None:
         self._connections: Dict[int, _RealtimeConnection] = {}
         self._lock = asyncio.Lock()
+        self._session_monitor_task: Optional[asyncio.Task[None]] = None
+
+    def start_session_monitor(self) -> None:
+        """Start one batched revocation monitor per worker."""
+        if self._session_monitor_task is None or self._session_monitor_task.done():
+            self._session_monitor_task = asyncio.create_task(
+                self._monitor_revoked_sessions(),
+                name="retail-mind-realtime-session-monitor",
+            )
+
+    async def _monitor_revoked_sessions(self) -> None:
+        while True:
+            await asyncio.sleep(10)
+            async with self._lock:
+                connections = list(self._connections.values())
+            if not connections:
+                continue
+            try:
+                active_owner_sessions, active_customer_versions = await run_in_threadpool(
+                    _active_realtime_principals, connections
+                )
+            except Exception:
+                # Fail closed if the authorization database is unavailable.
+                logger.exception("Realtime session revalidation failed; closing local sockets")
+                stale = connections
+            else:
+                stale = []
+                for connection in connections:
+                    if connection.role == ROLE_OWNER:
+                        is_active = connection.session_id in active_owner_sessions
+                    elif connection.role == ROLE_CUSTOMER:
+                        is_active = (
+                            connection.auth_version is not None
+                            and active_customer_versions.get(connection.user_id) == connection.auth_version
+                        )
+                    else:
+                        is_active = False
+                    if not is_active:
+                        stale.append(connection)
+
+            for connection in stale:
+                try:
+                    await connection.websocket.close(
+                        code=1008,
+                        reason="Realtime session has been revoked",
+                    )
+                except Exception:
+                    pass
+                await self.disconnect(connection.websocket)
 
     async def connect(self, connection: _RealtimeConnection) -> None:
         async with self._lock:
@@ -428,7 +563,10 @@ async def realtime_socket(
         user_id=user_id,
         role=role,
         shop_id=shop_id,
+        session_id=int(payload["session_id"]) if role == ROLE_OWNER else None,
+        auth_version=int(payload["auth_version"]) if role == ROLE_CUSTOMER else None,
     )
+    realtime_manager.start_session_monitor()
     await realtime_manager.connect(connection)
 
     await connection.send(

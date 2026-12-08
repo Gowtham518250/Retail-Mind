@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, Body, Request
 from sqlalchemy.orm import Session
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional
 import hmac
 
@@ -8,18 +8,22 @@ from db import get_db
 from session_service import SessionService
 from models import User
 from jwt_session_service import rotate_jwt_refresh_token
-from security import get_current_user
+from security import get_current_user, check_rate_limit
 
 router = APIRouter(prefix="/api/session", tags=["Session Management"])
 
 
 class RefreshRequest(BaseModel):
-    refresh_token: str
-    device_id: Optional[str] = "DefaultDevice"
+    refresh_token: str = Field(..., min_length=1, max_length=4096)
+    device_id: Optional[str] = Field("DefaultDevice", max_length=200)
 
 
 @router.post("/refresh")
-def refresh_token(req: RefreshRequest, db: Session = Depends(get_db)):
+def refresh_token(
+    req: RefreshRequest,
+    db: Session = Depends(get_db),
+    _rl: None = Depends(check_rate_limit),
+):
     """
     Refresh an access token without forcing a login.
 
