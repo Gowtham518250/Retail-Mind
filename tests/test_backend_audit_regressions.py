@@ -230,7 +230,7 @@ def test_customer_password_reset_revokes_old_access_token_versions():
 
 def test_realtime_ticket_is_session_bound_and_worker_revalidates_sessions():
     realtime = read_source("realtime.py")
-    assert '"session_id": int(session_id)' in realtime
-    assert '"auth_version": int(auth_version)' in realtime
+    assert 'payload["session_id"] = int(session_id)' in realtime
+    assert 'payload["auth_version"] = int(auth_version)' in realtime
     assert "_active_realtime_principals" in realtime
     assert "_monitor_revoked_sessions" in realtime
