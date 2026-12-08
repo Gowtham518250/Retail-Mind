@@ -61,6 +61,8 @@ def test_telemetry_has_rate_and_payload_limits():
     assert "Depends(check_rate_limit)" in text
     assert "max_length=50" in text
     assert "total_bytes > 64 * 1024" in text
+    assert "async for chunk in request.stream()" in text
+    assert "max_body_bytes = 64 * 1024" in text
 
 
 def test_ai_owner_context_extracts_integer_shop_id():
