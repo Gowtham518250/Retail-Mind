@@ -2682,34 +2682,57 @@ def _voice_billing_format_number(value: Decimal) -> str:
     return formatted.rstrip("0").rstrip(".") if "." in formatted else formatted
 
 
+_VOICE_BILLING_QUANTITY_UNIT_TOKENS = _VOICE_BILLING_ALIAS_SIZE_TOKENS - {
+    "rupee", "rupees", "rs", "inr", "price",
+}
+
+
+def _voice_billing_parse_scaled_amount(
+    tokens: list[str],
+    index: int,
+) -> Optional[tuple[Decimal, int]]:
+    """Parse a scaled spoken amount, including nested scales such as 2,500."""
+    if index + 1 >= len(tokens):
+        return None
+    amount = _voice_billing_number_value(tokens[index])
+    scale = _VOICE_BILLING_SCALE_WORDS.get(tokens[index + 1])
+    if amount is None or scale is None or not (Decimal("1") <= amount <= Decimal("99")):
+        return None
+
+    total = amount * Decimal(scale)
+    consumed = 2
+    remainder_index = index + 2
+    if remainder_index < len(tokens) and tokens[remainder_index] in _VOICE_BILLING_NUMBER_CONNECTORS:
+        remainder_index += 1
+    if remainder_index >= len(tokens):
+        return total, consumed
+
+    nested = _voice_billing_parse_scaled_amount(tokens, remainder_index)
+    if nested is not None and nested[0] < Decimal(scale):
+        return total + nested[0], remainder_index - index + nested[1]
+
+    remainder = _voice_billing_number_value(tokens[remainder_index])
+    if remainder is not None and Decimal("1") <= remainder < Decimal(scale):
+        next_token = tokens[remainder_index + 1] if remainder_index + 1 < len(tokens) else ""
+        # Do not absorb the next bill line's small quantity into this item's price.
+        if not (remainder < Decimal("10") and next_token in _VOICE_BILLING_QUANTITY_UNIT_TOKENS):
+            return total + remainder, remainder_index - index + 1
+    return total, consumed
+
+
 def _voice_billing_normalize_spoken_scales(value: str) -> str:
-    """Deterministically collapse phrases like '3 vandalu' into '300'."""
+    """Collapse spoken hundreds/thousands without merging the next line's quantity."""
     tokens = _voice_billing_correct_telugu_asr_variants(value).split()
     output: list[str] = []
     index = 0
     while index < len(tokens):
-        current = tokens[index]
-        if index + 1 < len(tokens):
-            amount = _voice_billing_number_value(current)
-            scale = _VOICE_BILLING_SCALE_WORDS.get(tokens[index + 1])
-            if amount is not None and scale is not None and Decimal("1") <= amount <= Decimal("99"):
-                total = amount * Decimal(scale)
-                consumed = 2
-                remainder_index = index + 2
-                if (
-                    remainder_index < len(tokens)
-                    and tokens[remainder_index] in _VOICE_BILLING_NUMBER_CONNECTORS
-                ):
-                    remainder_index += 1
-                if remainder_index < len(tokens):
-                    remainder = _voice_billing_number_value(tokens[remainder_index])
-                    if remainder is not None and Decimal("1") <= remainder < Decimal(scale):
-                        total += remainder
-                        consumed = remainder_index - index + 1
-                output.append(_voice_billing_format_number(total))
-                index += consumed
-                continue
-        output.append(current)
+        parsed = _voice_billing_parse_scaled_amount(tokens, index)
+        if parsed is not None:
+            total, consumed = parsed
+            output.append(_voice_billing_format_number(total))
+            index += consumed
+            continue
+        output.append(tokens[index])
         index += 1
     return " ".join(output)
 

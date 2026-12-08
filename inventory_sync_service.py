@@ -11,7 +11,7 @@ from sqlalchemy import and_, func, desc
 from pydantic import BaseModel, Field
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from uuid import uuid4
 import logging
 
@@ -24,6 +24,27 @@ from audit_logging import AuditAction, AuditService
 
 router = APIRouter(prefix="/api/inventory-sync", tags=["inventory sync"])
 logger = logging.getLogger(__name__)
+
+
+_STOCK_QUANTUM = Decimal("0.001")
+
+
+def _stock_decimal(value: Any) -> Decimal:
+    """Validate and normalize stock to the database's three-decimal precision.
+
+    Invalid client values must never be silently interpreted as zero.
+    """
+    if value is None or value == "":
+        return Decimal("0.000")
+    try:
+        parsed = Decimal(str(value))
+        if not parsed.is_finite():
+            raise InvalidOperation
+        return parsed.quantize(_STOCK_QUANTUM, rounding=ROUND_HALF_UP)
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValueError("Stock values must be finite numeric values.")
+
+
 
 
 # ==================== PYDANTIC MODELS ====================
@@ -537,7 +558,15 @@ def reconcile_inventory(
             product_id = local_item.get('id') or local_item.get('product_id')
             if not product_id:
                 continue
-            
+            try:
+                product_id = int(product_id)
+                if product_id <= 0:
+                    raise ValueError
+            except (TypeError, ValueError):
+                raise ValueError("Product IDs in local inventory must be positive integers.")
+
+            local_stock = _stock_decimal(local_item.get("current_stock", 0))
+
             # Get backend truth
             backend_product = db.query(Product).filter(
                 Product.id == product_id,
@@ -549,23 +578,22 @@ def reconcile_inventory(
                     "product_id": product_id,
                     "product_name": local_item.get('product_name', 'Unknown'),
                     "issue": "Product not found in backend",
-                    "local_stock": local_item.get('current_stock', 0),
+                    "local_stock": float(local_stock),
                     "backend_stock": None,
                     "action": "DELETE_LOCAL"
                 })
                 continue
             
-            local_stock = local_item.get('current_stock', 0)
-            backend_stock = backend_product.current_stock
-            
+            backend_stock = _stock_decimal(backend_product.current_stock)
+
             if local_stock != backend_stock:
                 discrepancies.append({
                     "product_id": product_id,
                     "product_name": backend_product.product_name,
                     "issue": "Stock mismatch",
-                    "local_stock": local_stock,
-                    "backend_stock": backend_stock,
-                    "difference": backend_stock - local_stock,
+                    "local_stock": float(local_stock),
+                    "backend_stock": float(backend_stock),
+                    "difference": float(backend_stock - local_stock),
                     "action": "USE_BACKEND_VALUE"
                 })
                 fixes_applied += 1
@@ -576,10 +604,12 @@ def reconcile_inventory(
             fixes_applied=fixes_applied,
             details=discrepancies
         )
-        
-    except Exception as e:
-        logger.error(f"Inventory reconciliation failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Reconciliation failed: {str(e)}")
+
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except Exception:
+        logger.exception("Inventory reconciliation failed")
+        raise HTTPException(status_code=500, detail="Reconciliation failed")
 
 
 @router.get("/current-stock/{product_id}")

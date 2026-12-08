@@ -9,6 +9,7 @@ from sqlalchemy import and_, func, desc
 from pydantic import BaseModel, Field
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import logging
 
 from db import get_db
@@ -17,6 +18,27 @@ from security import get_current_user as check_current_user
 
 router = APIRouter(prefix="/api/inventory-reconcile", tags=["inventory reconciliation"])
 logger = logging.getLogger(__name__)
+
+
+_STOCK_QUANTUM = Decimal("0.001")
+
+
+def _stock_decimal(value: Any) -> Decimal:
+    """Validate and normalize stock to the database's three-decimal precision.
+
+    Invalid client values must never be silently interpreted as zero.
+    """
+    if value is None or value == "":
+        return Decimal("0.000")
+    try:
+        parsed = Decimal(str(value))
+        if not parsed.is_finite():
+            raise InvalidOperation
+        return parsed.quantize(_STOCK_QUANTUM, rounding=ROUND_HALF_UP)
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValueError("Stock values must be finite numeric values.")
+
+
 
 
 # ==================== PYDANTIC MODELS ====================
@@ -35,7 +57,7 @@ class ReconciliationReport(BaseModel):
 class StockCorrectionRequest(BaseModel):
     """Request to manually correct stock"""
     product_id: int
-    correct_stock: int = Field(..., ge=0)
+    correct_stock: Decimal = Field(..., ge=0, max_digits=12, decimal_places=3)
     reason: str
 
 
@@ -70,16 +92,22 @@ def full_inventory_reconciliation(
             product_id = local_item.get('id') or local_item.get('product_id')
             if not product_id:
                 continue
-            
-            local_stock = local_item.get('current_stock', 0)
-            
+            try:
+                product_id = int(product_id)
+                if product_id <= 0:
+                    raise ValueError
+            except (TypeError, ValueError):
+                raise ValueError("Product IDs in local inventory must be positive integers.")
+
+            local_stock = _stock_decimal(local_item.get("current_stock", 0))
+
             if product_id not in backend_dict:
                 # Product exists locally but not in backend
                 discrepancies.append({
                     "product_id": product_id,
                     "product_name": local_item.get('product_name', 'Unknown'),
                     "issue": "ORPHAN_LOCAL_RECORD",
-                    "local_stock": local_stock,
+                    "local_stock": float(local_stock),
                     "backend_stock": None,
                     "action": "DELETE_LOCAL",
                     "severity": "MEDIUM"
@@ -87,8 +115,8 @@ def full_inventory_reconciliation(
                 continue
             
             backend_product = backend_dict[product_id]
-            backend_stock = backend_product.current_stock
-            
+            backend_stock = _stock_decimal(backend_product.current_stock)
+
             if local_stock != backend_stock:
                 # Stock mismatch detected
                 difference = backend_stock - local_stock
@@ -98,9 +126,9 @@ def full_inventory_reconciliation(
                     "product_id": product_id,
                     "product_name": backend_product.product_name,
                     "issue": "STOCK_MISMATCH",
-                    "local_stock": local_stock,
-                    "backend_stock": backend_stock,
-                    "difference": difference,
+                    "local_stock": float(local_stock),
+                    "backend_stock": float(backend_stock),
+                    "difference": float(difference),
                     "action": "USE_BACKEND_VALUE",
                     "severity": severity,
                     "last_movement": _get_last_movement_info(db, product_id)
@@ -123,14 +151,20 @@ def full_inventory_reconciliation(
                 "product_name": backend_product.product_name,
                 "issue": "MISSING_LOCAL_RECORD",
                 "local_stock": None,
-                "backend_stock": backend_product.current_stock,
+                "backend_stock": float(_stock_decimal(backend_product.current_stock)),
                 "action": "ADD_TO_LOCAL",
                 "severity": "LOW"
             })
         
         # Calculate backend stock summary
-        total_backend_stock = sum(p.current_stock for p in backend_products)
-        total_backend_value = sum(float(p.current_stock * p.unit_price) for p in backend_products)
+        total_backend_stock = sum(
+            (_stock_decimal(p.current_stock) for p in backend_products),
+            Decimal("0.000"),
+        )
+        total_backend_value = sum(
+            float(_stock_decimal(p.current_stock) * Decimal(str(p.unit_price or 0)))
+            for p in backend_products
+        )
         
         return ReconciliationReport(
             user_id=user_id,
@@ -141,16 +175,23 @@ def full_inventory_reconciliation(
             discrepancies=discrepancies,
             backend_stock_summary={
                 "total_products": len(backend_products),
-                "total_stock_units": total_backend_stock,
+                "total_stock_units": float(total_backend_stock),
                 "total_stock_value": total_backend_value,
-                "low_stock_count": sum(1 for p in backend_products if p.current_stock <= p.min_stock),
-                "out_of_stock_count": sum(1 for p in backend_products if p.current_stock == 0)
+                "low_stock_count": sum(
+                    1 for p in backend_products
+                    if _stock_decimal(p.current_stock) <= _stock_decimal(p.min_stock)
+                ),
+                "out_of_stock_count": sum(
+                    1 for p in backend_products if _stock_decimal(p.current_stock) == 0
+                )
             }
         )
         
-    except Exception as e:
-        logger.error(f"Full reconciliation failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Reconciliation failed: {str(e)}")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except Exception:
+        logger.exception("Full inventory reconciliation failed")
+        raise HTTPException(status_code=500, detail="Reconciliation failed")
 
 
 @router.post("/correct-stock")

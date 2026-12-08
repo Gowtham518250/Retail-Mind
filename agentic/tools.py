@@ -30,6 +30,7 @@ from models import (
     Customer,
     FlashSale,
     Invoice,
+    InvoiceLineItem,
     PaymentStatus,
     OnlineOrder,
     Payment,
@@ -58,6 +59,12 @@ class CustomerSearchArgs(ToolArgs):
 class SalesSummaryArgs(ToolArgs):
     start_date: Optional[date] = None
     end_date: Optional[date] = None
+
+
+class ReorderSuggestionsArgs(ToolArgs):
+    lookback_days: int = Field(default=30, ge=7, le=90)
+    cover_days: int = Field(default=14, ge=3, le=60)
+    limit: int = Field(default=10, ge=1, le=25)
 
 
 class QueryBusinessDataArgs(ToolArgs):
@@ -148,6 +155,22 @@ TOOL_DEFINITIONS = [
                 "properties": {
                     "start_date": {"type": "string", "format": "date"},
                     "end_date": {"type": "string", "format": "date"},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_reorder_suggestions",
+            "description": "Read-only restock advisor. Ranks active products that are out of stock, low on stock, or likely to run out soon using this shop's recent invoice sales. Provides suggested quantity and estimated purchase cost; it never changes stock or creates a purchase order.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "lookback_days": {"type": "integer", "minimum": 7, "maximum": 90},
+                    "cover_days": {"type": "integer", "minimum": 3, "maximum": 60},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 25},
                 },
                 "additionalProperties": False,
             },
@@ -560,6 +583,155 @@ def _sales_summary(db: Session, shop_id: int, args: SalesSummaryArgs) -> dict:
         "received_amount": float(received),
         "outstanding_amount": float(max(Decimal("0"), billed - received)),
         "definition": "Billed amount uses qualifying invoices; received amount is their paid_amount. Cancelled and draft invoices are excluded.",
+    }
+
+
+_STOCK_QUANTUM = Decimal("0.001")
+_URGENCY_RANK = {"OUT_OF_STOCK": 0, "CRITICAL": 1, "LOW": 2}
+
+
+def _rank_reorder_candidates(
+    products: list[dict],
+    sold_quantity: dict[int, Decimal],
+    *,
+    lookback_days: int,
+    cover_days: int,
+    limit: int,
+) -> list[dict]:
+    """Pure ranking logic: which products need replenishment and how urgently."""
+    ranked = []
+    for item in products:
+        stock = Decimal(str(item.get("current_stock") or 0))
+        minimum = Decimal(str(item.get("min_stock") or 0))
+        sold = max(Decimal("0"), Decimal(str(sold_quantity.get(item["product_id"], 0) or 0)))
+        daily_rate = sold / Decimal(lookback_days)
+        days_left = stock / daily_rate if daily_rate > 0 and stock > 0 else None
+
+        if stock <= 0:
+            urgency = "OUT_OF_STOCK"
+        elif days_left is not None and days_left <= 3:
+            urgency = "CRITICAL"
+        elif stock <= minimum or (days_left is not None and days_left <= cover_days):
+            urgency = "LOW"
+        else:
+            continue
+
+        target = max(minimum, daily_rate * Decimal(cover_days))
+        suggested = max(Decimal("0"), target - stock).quantize(
+            _STOCK_QUANTUM, rounding=ROUND_HALF_UP
+        )
+        if suggested <= 0:
+            continue
+
+        purchase_price = item.get("purchase_price")
+        estimated_cost = None
+        if purchase_price is not None:
+            cost = Decimal(str(purchase_price))
+            # Product.purchase_price defaults to zero for legacy/unknown cost;
+            # don't present that sentinel as a real ₹0 purchase estimate.
+            if cost.is_finite() and cost > 0:
+                estimated_cost = float(
+                    (suggested * cost).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                )
+
+        ranked.append({
+            "product_id": int(item["product_id"]),
+            "name": str(item.get("name") or "")[:100],
+            "unit": str(item.get("unit") or "pcs")[:20],
+            "urgency": urgency,
+            "current_stock": float(stock),
+            "min_stock": float(minimum),
+            "sold_last_period": float(sold),
+            "daily_sales_rate": float(daily_rate.quantize(_STOCK_QUANTUM, rounding=ROUND_HALF_UP)),
+            "days_of_stock_left": (
+                None if days_left is None
+                else float(days_left.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
+            ),
+            "suggested_reorder_quantity": float(suggested),
+            "estimated_cost": estimated_cost,
+        })
+
+    ranked.sort(key=lambda row: (
+        _URGENCY_RANK[row["urgency"]],
+        row["days_of_stock_left"] if row["days_of_stock_left"] is not None else float("inf"),
+        row["name"].casefold(),
+    ))
+    return ranked[:limit]
+
+
+def _reorder_suggestions(db: Session, shop_id: int, args: ReorderSuggestionsArgs) -> dict:
+    """Calculate shop-only reorder advice from invoice line quantities."""
+    today = datetime.now(IST).date()
+    start_day = today - timedelta(days=args.lookback_days - 1)
+
+    sold_rows = (
+        db.query(
+            InvoiceLineItem.product_id,
+            func.coalesce(func.sum(InvoiceLineItem.quantity), 0),
+        )
+        .join(Invoice, Invoice.id == InvoiceLineItem.invoice_id)
+        .filter(
+            Invoice.user_id == shop_id,
+            Invoice.invoice_date >= start_day,
+            Invoice.invoice_date <= today,
+            or_(
+                Invoice.status.is_(None),
+                Invoice.status.notin_([InvoiceStatus.CANCELLED, InvoiceStatus.DRAFT]),
+            ),
+            InvoiceLineItem.product_id.isnot(None),
+        )
+        .group_by(InvoiceLineItem.product_id)
+        .all()
+    )
+    sold = {
+        int(product_id): max(Decimal("0"), Decimal(str(quantity or 0)))
+        for product_id, quantity in sold_rows
+    }
+
+    products = (
+        db.query(Product)
+        .filter(Product.user_id == shop_id, Product.is_active.is_(True))
+        .all()
+    )
+    candidates = _rank_reorder_candidates(
+        [
+            {
+                "product_id": int(product.id),
+                "name": product.product_name,
+                "unit": product.unit,
+                "current_stock": product.current_stock,
+                "min_stock": product.min_stock,
+                "purchase_price": product.purchase_price,
+            }
+            for product in products
+        ],
+        sold,
+        lookback_days=args.lookback_days,
+        cover_days=args.cover_days,
+        limit=args.limit,
+    )
+    total_cost = sum(
+        (Decimal(str(row["estimated_cost"])) for row in candidates
+         if row["estimated_cost"] is not None),
+        Decimal("0.00"),
+    )
+    return {
+        "period": {
+            "start": start_day.isoformat(),
+            "end": today.isoformat(),
+            "lookback_days": args.lookback_days,
+        },
+        "cover_days": args.cover_days,
+        "count": len(candidates),
+        "suggestions": candidates,
+        "estimated_total_cost": float(total_cost.quantize(Decimal("0.01"))),
+        "definition": (
+            "Daily rate is net invoiced quantity per day over the look-back window. "
+            "Cancelled and draft invoices are excluded. Suggestions top stock up to "
+            "the greater of minimum stock or the requested days of recent demand. "
+            "Total estimated cost includes only products with a configured positive purchase price. "
+            "Read-only: no purchase order or stock change is created."
+        ),
     }
 
 
@@ -1307,6 +1479,8 @@ async def dispatch_tool(tool_name: str, raw_arguments: str, context: dict) -> di
             result = _customer_search(db, shop_id, CustomerSearchArgs.model_validate(args))
         elif tool_name == "get_sales_summary":
             result = _sales_summary(db, shop_id, SalesSummaryArgs.model_validate(args))
+        elif tool_name == "get_reorder_suggestions":
+            result = _reorder_suggestions(db, shop_id, ReorderSuggestionsArgs.model_validate(args))
         elif tool_name == "query_business_data":
             result = await _query_business_data(db, context, QueryBusinessDataArgs.model_validate(args))
         elif tool_name == "get_attendance_summary":
