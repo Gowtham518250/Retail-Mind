@@ -658,7 +658,7 @@ def register_customer(
             city=data.city,
             address=data.address,
             password=hash_password(data.password),
-            is_active=data.is_active if data.is_active is not None else True,
+            is_active=True,
         )
         db.add(customer)
 
@@ -692,7 +692,11 @@ def register_customer(
     except Exception as e:
         logger.warning("Failed to send welcome email (%s)", type(e).__name__)
 
-    token = create_access_token({"sub": str(customer.id), "role": ROLE_CUSTOMER})
+    token = create_access_token({
+        "sub": str(customer.id),
+        "role": ROLE_CUSTOMER,
+        "auth_version": int(customer.auth_version or 1),
+    })
     return {
         "message": "Customer account created successfully.",
         "access_token": token,
@@ -731,7 +735,11 @@ def customer_login(
         raise HTTPException(status_code=401, detail="Invalid credentials.")
 
     record_login_success(ip)
-    token = create_access_token({"sub": str(user.id), "role": ROLE_CUSTOMER})
+    token = create_access_token({
+        "sub": str(user.id),
+        "role": ROLE_CUSTOMER,
+        "auth_version": int(user.auth_version or 1),
+    })
     return {
         "access_token": token,
         "token_type": "bearer",
@@ -996,6 +1004,7 @@ def reset_customer_password(
         raise HTTPException(status_code=400, detail="Customer account is unavailable.")
 
     user.password = hash_password(data.new_password)
+    user.auth_version = int(user.auth_version or 1) + 1
     challenge.used = True
 
     db.query(CustomerPasswordResetOtp).filter(
@@ -1410,10 +1419,12 @@ def browse_shop_products(
     db: Session = Depends(get_db)
 ):
     """Browse products for a specific online shop"""
-    try:
-        shop_id_int = int(''.join(filter(str.isdigit, shop_id))) if any(c.isdigit() for c in shop_id) else 1
-    except ValueError:
-        shop_id_int = 1
+    normalized_shop_id = str(shop_id).strip()
+    if not re.fullmatch(r"\d{1,10}", normalized_shop_id):
+        raise HTTPException(status_code=422, detail="Invalid shop ID.")
+    shop_id_int = int(normalized_shop_id)
+    if shop_id_int <= 0:
+        raise HTTPException(status_code=422, detail="Invalid shop ID.")
 
     # Marketplace visibility is opt-in: disabled shops are never exposed.
     profile = db.query(ShopProfile).filter(
