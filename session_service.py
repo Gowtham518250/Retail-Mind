@@ -65,115 +65,159 @@ class SessionService:
     
     @staticmethod
     def create_refresh_token(db: Session, user_id: int, device_id: str = None) -> dict:
-        """
-        Create 7-day refresh token for auto-login.
-        Call after successful login.
-        """
-        with transaction_handler(db, "create_refresh_token"):
-            # Generate secure token
-            token_value = secrets.token_urlsafe(64)
-            
-            # Expires in 7 days
-            expires_at = datetime.utcnow() + timedelta(days=7)
-            
-            refresh_token = RefreshToken(
-                user_id=user_id,
-                token=token_value,
-                expires_at=expires_at
-            )
-            db.add(refresh_token)
-            db.flush()  # Get the ID
-            
-            # Create session token
-            access_token = secrets.token_urlsafe(64)
-            session = SessionToken(
-                user_id=user_id,
-                access_token=access_token,
-                refresh_token_id=refresh_token.id,
-                device_id=device_id
-            )
-            db.add(session)
-            
-            return {
-                "user_id": user_id,
-                "refresh_token": token_value,
-                "access_token": access_token,
-                "expires_in": "7 days",
-                "device_id": device_id
-            }
-    
+        """Create a persisted opaque refresh token and a JWT access session."""
+        from security import VALID_ROLES, create_access_token
+
+        try:
+            with transaction_handler(db, "create_refresh_token"):
+                user = db.query(User).filter(User.id == user_id).first()
+                if not user or not user.is_active:
+                    raise ValueError("User is not active.")
+                role = str(getattr(user, "user_type", "") or "").strip().upper()
+                if role not in VALID_ROLES:
+                    raise ValueError("Account role is invalid.")
+
+                refresh_value = secrets.token_urlsafe(64)
+                refresh_record = RefreshToken(
+                    user_id=user_id,
+                    token=refresh_value,
+                    expires_at=datetime.utcnow() + timedelta(days=7),
+                    is_valid=True,
+                )
+                db.add(refresh_record)
+                db.flush()
+
+                access_token = create_access_token(
+                    data={
+                        "sub": str(user_id),
+                        "role": role,
+                        "user_type": role,
+                    }
+                )
+                db.add(
+                    SessionToken(
+                        user_id=user_id,
+                        access_token=access_token,
+                        refresh_token_id=refresh_record.id,
+                        device_id=device_id or "unknown",
+                        is_active=True,
+                    )
+                )
+
+                return {
+                    "user_id": user_id,
+                    "refresh_token": refresh_value,
+                    "access_token": access_token,
+                    "expires_in": "7 days",
+                    "device_id": device_id,
+                }
+        except Exception:
+            db.rollback()
+            raise
+
     @staticmethod
     def refresh_access_token(db: Session, refresh_token: str, device_id: str = None) -> dict:
-        """
-        Use refresh token to get new access token without re-entering password.
-        Call on app startup or when access token expires.
-        Uses both application-level locking and row-level locking to prevent race conditions.
-        """
-        # Get application-level lock for this specific token
-        token_lock = get_token_lock(refresh_token)
-        
+        """Rotate a legacy DB-backed refresh token into a new JWT session."""
+        from security import VALID_ROLES, create_access_token
+
+        token_value = (refresh_token or "").strip()
+        if not token_value:
+            return {"error": "Invalid refresh token"}
+
+        token_lock = get_token_lock(token_value)
         try:
-            # Acquire lock to prevent concurrent refresh operations
+            # The application lock prevents same-process refresh races; the row
+            # lock protects against concurrent requests on other app instances.
             with token_lock:
-                # Use SELECT FOR UPDATE to prevent race condition - lock the row
-                token_record = db.query(RefreshToken).filter_by(
-                    token=refresh_token,
-                    is_valid=True
-                ).with_for_update(of=RefreshToken).first()
-                
+                token_record = (
+                    db.query(RefreshToken)
+                    .filter(
+                        RefreshToken.token == token_value,
+                        RefreshToken.is_valid == True,
+                    )
+                    .with_for_update(of=RefreshToken)
+                    .first()
+                )
                 if not token_record:
                     return {"error": "Invalid refresh token"}
-                
-                # Check if expired
+
                 if is_before_utc(token_record.expires_at):
                     token_record.is_valid = False
                     db.commit()
-                    cleanup_token_lock(refresh_token)
+                    cleanup_token_lock(token_value)
                     return {"error": "Refresh token expired. Please login again."}
-                
-                # Get user
-                user = db.query(User).filter_by(id=token_record.user_id).first()
-                if not user:
-                    return {"error": "User not found"}
-                
-                # 🔒 SECURITY FIX: Invalidate old session tokens before creating new one
-                # Use synchronize_session=False for better performance
+
+                user = (
+                    db.query(User)
+                    .filter(User.id == token_record.user_id)
+                    .with_for_update()
+                    .first()
+                )
+                if not user or not user.is_active:
+                    token_record.is_valid = False
+                    db.commit()
+                    return {"error": "User not found or inactive"}
+
+                role = str(getattr(user, "user_type", "") or "").strip().upper()
+                if role not in VALID_ROLES:
+                    token_record.is_valid = False
+                    db.commit()
+                    return {"error": "Account role is invalid"}
+
+                # Consume the previous refresh and access session atomically.
+                token_record.is_valid = False
                 db.query(SessionToken).filter(
                     SessionToken.refresh_token_id == token_record.id,
-                    SessionToken.is_active == True
+                    SessionToken.is_active == True,
                 ).update({"is_active": False}, synchronize_session=False)
-                
-                # Create new access token
-                new_access_token = secrets.token_urlsafe(64)
-                session = SessionToken(
-                    user_id=token_record.user_id,
-                    access_token=new_access_token,
-                    refresh_token_id=token_record.id,
-                    device_id=device_id
+
+                rotated_refresh_value = secrets.token_urlsafe(64)
+                rotated_refresh_record = RefreshToken(
+                    user_id=user.id,
+                    token=rotated_refresh_value,
+                    expires_at=datetime.utcnow() + timedelta(days=7),
+                    is_valid=True,
                 )
-                db.add(session)
+                db.add(rotated_refresh_record)
+                db.flush()
+
+                new_access_token = create_access_token(
+                    data={
+                        "sub": str(user.id),
+                        "role": role,
+                        "user_type": role,
+                    }
+                )
+                db.add(
+                    SessionToken(
+                        user_id=user.id,
+                        access_token=new_access_token,
+                        refresh_token_id=rotated_refresh_record.id,
+                        device_id=device_id or "unknown",
+                        is_active=True,
+                    )
+                )
                 db.commit()
-                
-                logger.info(f"Successfully refreshed access token for user {user.id}")
-                
+
+                logger.info("Successfully rotated legacy refresh session for user_id=%s", user.id)
                 return {
                     "success": True,
                     "user_id": user.id,
                     "user_name": user.user_name,
                     "email": user.email,
                     "access_token": new_access_token,
-                    "refresh_token": refresh_token,  # Same token continues
-                    "message": "Logged in from saved session"
+                    "refresh_token": rotated_refresh_value,
+                    "message": "Session refreshed successfully",
                 }
-        except SQLAlchemyError as e:
+        except SQLAlchemyError:
             db.rollback()
-            logger.error(f"Database error during token refresh: {e}")
+            logger.exception("Database error during legacy refresh-token rotation")
             return {"error": "Token refresh failed due to database error"}
-        except Exception as e:
+        except Exception:
             db.rollback()
-            logger.error(f"Failed to refresh access token: {e}")
+            logger.exception("Legacy refresh-token rotation failed")
             return {"error": "Token refresh failed"}
-    
+
     @staticmethod
     def logout(db: Session, access_token: str) -> bool:
         """Logout: invalidate session"""

@@ -213,3 +213,67 @@ def test_revoked_owner_access_jwt_is_rejected_by_request_authentication():
     finally:
         _cleanup_user(db, user.id)
         db.close()
+
+
+def test_legacy_opaque_refresh_token_rotates_to_tracked_jwt_session():
+    db = sessionLocal()
+    user = _create_test_user(db)
+    old_refresh = uuid.uuid4().hex + uuid.uuid4().hex
+    old_access = "legacy-opaque-access-token"
+    old_row = RefreshToken(
+        user_id=user.id,
+        token=old_refresh,
+        expires_at=datetime.utcnow() + timedelta(days=7),
+        is_valid=True,
+    )
+    try:
+        db.add(old_row)
+        db.flush()
+        db.add(
+            SessionToken(
+                user_id=user.id,
+                access_token=old_access,
+                refresh_token_id=old_row.id,
+                device_id="legacy-device",
+                is_active=True,
+            )
+        )
+        db.commit()
+
+        result = SessionService.refresh_access_token(
+            db, old_refresh, device_id="legacy-device"
+        )
+        assert result["success"] is True
+        assert result["refresh_token"] != old_refresh
+
+        old_record = db.query(RefreshToken).filter(
+            RefreshToken.token == old_refresh
+        ).one()
+        new_record = db.query(RefreshToken).filter(
+            RefreshToken.token == result["refresh_token"]
+        ).one()
+        assert old_record.is_valid is False
+        assert new_record.is_valid is True
+
+        old_session = db.query(SessionToken).filter(
+            SessionToken.access_token == old_access
+        ).one()
+        assert old_session.is_active is False
+
+        import jwt
+        from security import SECRET_KEY, ALGORITHM
+        payload = jwt.decode(
+            result["access_token"], SECRET_KEY, algorithms=[ALGORITHM]
+        )
+        assert payload["type"] == "access"
+        assert payload["role"] == "OWNER"
+        new_session = db.query(SessionToken).filter(
+            SessionToken.access_token == result["access_token"],
+            SessionToken.is_active == True,
+        ).one()
+        assert new_session.refresh_token_id == new_record.id
+
+        assert SessionService.refresh_access_token(db, old_refresh)["error"] == "Invalid refresh token"
+    finally:
+        _cleanup_user(db, user.id)
+        db.close()
