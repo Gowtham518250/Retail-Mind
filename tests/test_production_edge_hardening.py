@@ -128,3 +128,9 @@ def test_hardened_login_has_rate_limit_and_account_lockout():
     assert "check_login_lockout(ip)" in login
     assert "record_login_failure(ip)" in login
     assert "if not user.is_active" in login
+
+
+def test_fallback_procfile_uses_the_hardened_production_entrypoint():
+    procfile = source("Procfile")
+    assert "production_app:app" in procfile
+    assert "uvicorn app:api" not in procfile
