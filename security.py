@@ -128,9 +128,19 @@ def _validated_access_user_id(payload: dict) -> int:
 def get_current_user(
     credentials: HTTPAuthorizationCredentials = Depends(security_scheme),
 ) -> int:
-    """Extract a valid user ID from an access token (never a refresh token)."""
+    """Return a shop principal ID; storefront customers must use customer-scoped dependencies."""
     payload = decode_token(credentials.credentials)
-    return _validated_access_user_id(payload)
+    user_id = _validated_access_user_id(payload)
+    raw_role = payload.get("role")
+    role = raw_role.strip().upper() if isinstance(raw_role, str) else ""
+    # Owners/workers use user_details IDs. Storefront customers use online_customers,
+    # whose independent integer IDs can collide with shop-owner IDs.
+    if role not in {ROLE_OWNER, ROLE_WORKER}:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This endpoint requires a shop account.",
+        )
+    return user_id
 
 
 def get_current_user_dict(
