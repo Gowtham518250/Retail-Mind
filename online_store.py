@@ -14,6 +14,7 @@ import json
 import logging
 import secrets
 import hashlib
+import hmac
 import os
 import re
 from urllib.parse import quote
@@ -25,7 +26,7 @@ from uuid import uuid4
 
 from datetime_utils import is_after_utc, is_before_utc
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Header
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 from sqlalchemy import func, or_, cast, String, case, and_
@@ -118,6 +119,20 @@ from audit_logging import AuditAction, AuditService
 
 
 router = APIRouter(prefix="/store", tags=["Online Store"])
+
+
+def get_active_store_customer(
+    current_user: dict = Depends(customer_only),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Require a live storefront customer record, not only a still-valid JWT."""
+    customer = db.query(OnlineCustomerAuth).filter(
+        OnlineCustomerAuth.id == int(current_user["user_id"]),
+        OnlineCustomerAuth.is_active == True,
+    ).first()
+    if not customer:
+        raise HTTPException(status_code=401, detail="Customer account is no longer available.")
+    return current_user
 
 
 def _safe_json_list(value) -> list[str]:
@@ -599,6 +614,35 @@ def register_customer(
                 detail="Phone number already registered. Please login instead.",
             )
 
+        # Guest checkout creates an inactive placeholder tied to historical
+        # orders. Claiming that identity requires a Firebase-verified phone.
+        if not data.firebase_id_token:
+            raise HTTPException(
+                status_code=403,
+                detail="Verify this phone number before claiming guest orders.",
+            )
+        try:
+            import firebase_admin
+            if not firebase_admin._apps:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Phone verification is temporarily unavailable.",
+                )
+            from firebase_admin import auth
+            decoded_phone = str(auth.verify_id_token(data.firebase_id_token).get("phone_number") or "")
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning("Guest customer claim phone verification failed (%s)", type(exc).__name__)
+            raise HTTPException(status_code=401, detail="Phone verification token is invalid or expired.")
+        verified_digits = "".join(ch for ch in decoded_phone if ch.isdigit())
+        registration_digits = "".join(ch for ch in str(data.phone) if ch.isdigit())
+        if len(registration_digits) < 10 or not verified_digits.endswith(registration_digits):
+            raise HTTPException(
+                status_code=403,
+                detail="Verified phone number does not match the guest account.",
+            )
+
         existing_phone.user_name = name
         existing_phone.email = normalized_registration_email
         existing_phone.city = data.city
@@ -682,7 +726,7 @@ def customer_login(
             normalized_login_email
         ).first()
 
-    if not user or not verify_password(data.password, user.password):
+    if not user or not user.is_active or not verify_password(data.password, user.password):
         record_login_failure(ip)
         raise HTTPException(status_code=401, detail="Invalid credentials.")
 
@@ -711,7 +755,7 @@ def customer_login(
 @router.get("/customer/me")
 def get_current_customer(
     db: Session = Depends(get_db),
-    current_user: dict = Depends(customer_only),
+    current_user: dict = Depends(get_active_store_customer),
 ):
     """Return the authenticated storefront customer's account profile."""
     customer_id = int(current_user["user_id"])
@@ -745,7 +789,7 @@ def customer_login_phone(
     check_login_lockout(ip)
 
     user = db.query(OnlineCustomerAuth).filter(OnlineCustomerAuth.phone == data.phone).first()
-    if not user or not verify_password(data.password, user.password):
+    if not user or not user.is_active or not verify_password(data.password, user.password):
         record_login_failure(ip)
         raise HTTPException(status_code=401, detail="Invalid phone or password.")
 
@@ -1461,7 +1505,7 @@ def browse_shop_products(
 def place_order(
     data: PlaceOrder,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(customer_only),
+    current_user: dict = Depends(get_active_store_customer),
     _rl: None = Depends(check_rate_limit),
 ):
     """Place an online order at a specific shop"""
@@ -2035,7 +2079,7 @@ def place_guest_order(
 @router.get("/my-orders")
 def get_my_orders(
     db: Session = Depends(get_db),
-    current_user: dict = Depends(customer_only),
+    current_user: dict = Depends(get_active_store_customer),
 ):
     """Customer: View all their orders plus any verified review left for each delivered order."""
     customer_id = current_user["user_id"]
@@ -2115,7 +2159,7 @@ def get_my_orders(
 def cancel_customer_order(
     order_id: int,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(customer_only),
+    current_user: dict = Depends(get_active_store_customer),
 ):
     """Customer cancellation before the order has been dispatched."""
     customer_id = current_user["user_id"]
@@ -2215,7 +2259,12 @@ def track_order(
     role = current_user.get("role", ROLE_OWNER)
     if role == ROLE_CUSTOMER and order.customer_id != uid:
         raise HTTPException(status_code=403, detail="You do not have access to this order.")
-    if role == ROLE_OWNER and order.shop_id != uid:
+    if role == ROLE_OWNER:
+        if order.shop_id != uid:
+            raise HTTPException(status_code=403, detail="You do not have access to this order.")
+    else:
+        # WORKER tokens do not identify an individual worker principal, so they
+        # cannot safely authorize access to customer order PII.
         raise HTTPException(status_code=403, detail="You do not have access to this order.")
 
     STATUS_STEPS = ["PENDING", "ACCEPTED", "DISPATCHED", "DELIVERED"]
@@ -2258,6 +2307,7 @@ def track_order(
 def guest_track_order(
     order_id: int,
     phone: str = Query(..., min_length=10, description="Phone number used at checkout"),
+    guest_tracking_token: str = Header(default="", alias="X-Guest-Tracking-Token"),
     db: Session = Depends(get_db),
     _rl: None = Depends(check_rate_limit),
 ):
@@ -2275,6 +2325,13 @@ def guest_track_order(
     customer = db.query(OnlineCustomerAuth).filter(OnlineCustomerAuth.id == order.customer_id).first()
     if not customer or customer.phone != phone.strip():
         raise HTTPException(status_code=403, detail="Phone number does not match this order.")
+
+    # Verify at the endpoint itself as well as in middleware, so alternate
+    # ASGI entrypoints cannot accidentally bypass guest tracking protection.
+    from production_hardening_middleware import _tracking_token
+    expected_token = _tracking_token(order_id, phone)
+    if not guest_tracking_token or not hmac.compare_digest(guest_tracking_token, expected_token):
+        raise HTTPException(status_code=403, detail="Valid guest tracking credentials are required.")
 
     STATUS_STEPS = ["PENDING", "ACCEPTED", "DISPATCHED", "DELIVERED"]
     current_step = STATUS_STEPS.index(order.order_status) if order.order_status in STATUS_STEPS else 0
@@ -2296,7 +2353,7 @@ def rate_completed_order(
     order_id: int,
     data: OrderRating,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(customer_only),
+    current_user: dict = Depends(get_active_store_customer),
 ):
     customer_id = current_user["user_id"]
     order = db.query(OnlineOrder).filter(

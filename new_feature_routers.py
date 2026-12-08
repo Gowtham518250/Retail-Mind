@@ -5,6 +5,9 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, Field
 from typing import Optional, List
 from uuid import uuid4
+import logging
+
+logger = logging.getLogger(__name__)
 
 # Core Database Access
 from db import get_db
@@ -649,18 +652,28 @@ def verify_data_integrity(user_id: int = Depends(check_current_user), db: Sessio
         
         # Check 1: Negative khata balances (data corruption indicator)
         # KhataBalance primary key is 'id', not 'khata_id'
-        all_khata = db.query(KhataBalance).limit(500).all()
+        all_khata = db.query(KhataBalance).filter(
+            KhataBalance.shop_id == user_id
+        ).limit(500).all()
+        shop_khata_ids = [row.id for row in all_khata]
         for khata in all_khata:
             if khata.khata_balance is not None and float(khata.khata_balance) < 0:
                 issues.append(f"Negative balance for customer {khata.customer_phone}")
         
-        # Check 2: Missing transactions
+        # Link history via this shop's KhataBalance IDs so a different shop's
+        # invoice number cannot satisfy or influence this shop's integrity report.
         invoices_with_no_history = 0
-        for inv in db.query(Invoice).limit(500).all():
-            history_count = db.query(KhataHistory).filter(
-                KhataHistory.reference_id == inv.invoice_number
-            ).count()
-            if inv.payment_status == 'PAID' and history_count == 0:
+        shop_invoices = db.query(Invoice).filter(
+            Invoice.user_id == user_id
+        ).limit(500).all()
+        for inv in shop_invoices:
+            history_exists = False
+            if shop_khata_ids:
+                history_exists = db.query(KhataHistory.id).filter(
+                    KhataHistory.reference_id == inv.invoice_number,
+                    KhataHistory.khata_id.in_(shop_khata_ids),
+                ).first() is not None
+            if inv.payment_status == 'PAID' and not history_exists:
                 invoices_with_no_history += 1
         
         if invoices_with_no_history > 0:
@@ -671,8 +684,9 @@ def verify_data_integrity(user_id: int = Depends(check_current_user), db: Sessio
             "integrity_issues": issues,
             "issue_count": len(issues)
         }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        logger.exception("Shop data integrity check failed for user_id=%s", user_id)
+        raise HTTPException(status_code=500, detail="Unable to complete the data integrity check.")
 
 # ==========================================
 # BATCH SYNC ENDPOINTS (for app resilience)
@@ -720,24 +734,23 @@ async def sync_invoices_batch(payload: dict = Body(...), user_id: int = Depends(
         invoices_data = payload.get('data', [])
         synced_count = 0
         skipped_count = 0  # FIX: was undefined, caused NameError on duplicate invoices
-        shop_id = await get_user_shop_id(user_id, db)
-        
         for inv in invoices_data:
             # Check if invoice already exists to avoid duplication
-            existing = db.query(Invoice).filter(Invoice.invoice_number == inv.get('invoice_number')).first()
+            invoice_number = str(inv.get('invoice_number') or '').strip()
+            if not invoice_number:
+                raise HTTPException(status_code=400, detail="invoice_number is required.")
+            existing = db.query(Invoice).filter(
+                Invoice.user_id == user_id,
+                Invoice.invoice_number == invoice_number,
+            ).first()
             if existing:
-                existing.total_amount = inv.get('total_amount', existing.total_amount)
-                existing.paid_amount = inv.get('paid_amount', existing.paid_amount)
-                existing.payment_status = inv.get('payment_status', existing.payment_status)
-                existing.status = inv.get('status', existing.status)
-                # Note: We do not deduct inventory again for upserted invoices to avoid double-deduction
+                # A replay is idempotent: never overwrite financial fields on an existing invoice.
                 skipped_count += 1
                 continue
             
             # Create invoice record
             new_invoice = Invoice(
                 user_id=user_id,
-                shop_id=shop_id,
                 invoice_number=inv.get('invoice_number'),
                 invoice_date=date.fromisoformat(inv.get('invoice_date')) if inv.get('invoice_date') else date.today(),
                 total_amount=inv.get('total_amount', 0),
@@ -874,27 +887,24 @@ async def sync_invoices_chunked(
         chunk = payload.get('data', [])  # Expect max 100 at a time from client
         chunk_index = payload.get('chunk_index', 0)
         total_chunks = payload.get('total_chunks', 1)
-        shop_id = await get_user_shop_id(user_id, db)
-
         synced_count = 0
         skipped_count = 0
 
         for inv in chunk:
+            invoice_number = str(inv.get('invoice_number') or '').strip()
+            if not invoice_number:
+                raise HTTPException(status_code=400, detail="invoice_number is required.")
             existing = db.query(Invoice).filter(
                 Invoice.user_id == user_id,
-                Invoice.invoice_number == inv.get('invoice_number')
+                Invoice.invoice_number == invoice_number,
             ).first()
             if existing:
-                existing.total_amount = inv.get('total_amount', existing.total_amount)
-                existing.paid_amount = inv.get('paid_amount', existing.paid_amount)
-                existing.payment_status = inv.get('payment_status', existing.payment_status)
-                existing.status = inv.get('status', existing.status)
+                # A retry must not mutate totals or payment state.
                 skipped_count += 1
                 continue
 
             new_invoice = Invoice(
                 user_id=user_id,
-                shop_id=shop_id,
                 invoice_number=inv.get('invoice_number'),
                 invoice_date=date.fromisoformat(inv.get('invoice_date')) if inv.get('invoice_date') else date.today(),
                 total_amount=inv.get('total_amount', 0),

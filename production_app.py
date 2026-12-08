@@ -18,4 +18,6 @@ except Exception:
     logging.getLogger(__name__).exception("Attendance auto-checkout scheduler failed to initialize")
 
 app = _patch_routes()
+from production_hardening_middleware import install as install_production_hardening
+install_production_hardening(app)
 api = app

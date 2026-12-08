@@ -19,7 +19,7 @@ def predict_inventory(
     db: Session = Depends(get_db),
     current_user: dict = Depends(owner_only)
 ):
-    shop_id = current_user
+    shop_id = int(current_user["user_id"])
     products = db.query(Product).filter(Product.user_id == shop_id, Product.is_active == True).all()
     predictions = []
     thirty_days_ago = datetime.now() - timedelta(days=30)
@@ -62,7 +62,7 @@ def query_analytics(
     db: Session = Depends(get_db),
     current_user: dict = Depends(owner_only)
 ):
-    shop_id = current_user
+    shop_id = int(current_user["user_id"])
     q_lower = query.lower()
     
     response_text = "I'm sorry, I couldn't understand that query. Try asking about 'revenue', 'expenses', or 'top products'."

@@ -1450,6 +1450,8 @@ if __name__ == "__main__":
     os.environ["RETAIL_MIND_BOOTSTRAP_COMPLETE"] = "1"
     stage_started = time_module.perf_counter()
     api = _patch_routes()
+    from production_hardening_middleware import install as install_production_hardening
+    install_production_hardening(api)
     print(
         f"[BOOT] App import and route patch completed in {time_module.perf_counter() - stage_started:.2f}s",
         flush=True,
