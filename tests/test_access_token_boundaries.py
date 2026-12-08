@@ -87,12 +87,26 @@ def test_storefront_customer_token_cannot_enter_shop_id_endpoints(monkeypatch):
     assert error.value.status_code == 403
 
 
-def test_valid_access_identity_remains_accepted(monkeypatch):
+def test_owner_access_identity_remains_accepted(monkeypatch):
+    monkeypatch.setattr(
+        security,
+        "decode_token",
+        lambda token: {"sub": "42", "role": "owner", "user_type": "OWNER"},
+    )
+
+    assert security.get_current_user(_credentials()) == 42
+    assert security.get_current_user_dict(_credentials())["role"] == "OWNER"
+
+
+def test_worker_token_cannot_enter_owner_shop_id_endpoints(monkeypatch):
     monkeypatch.setattr(
         security,
         "decode_token",
         lambda token: {"sub": "42", "role": "WORKER", "user_type": "WORKER"},
     )
 
-    assert security.get_current_user(_credentials()) == 42
+    with pytest.raises(HTTPException) as error:
+        security.get_current_user(_credentials())
+
+    assert error.value.status_code == 403
     assert security.get_current_user_dict(_credentials())["role"] == "WORKER"
