@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi import HTTPException
+from fastapi.security import HTTPAuthorizationCredentials
 
 from db import sessionLocal
 from models import User, RefreshToken, SessionToken
@@ -13,6 +14,7 @@ from security import (
 )
 from jwt_session_service import persist_jwt_session, rotate_jwt_refresh_token
 from session_service import SessionService
+import security
 
 
 def _create_test_user(db):
@@ -181,3 +183,33 @@ def test_all_primary_jwt_login_flows_commit_the_persisted_session():
         'device_id="password-login")\n        try:\n            db.commit()',
     ):
         assert marker in source
+
+
+def test_revoked_owner_access_jwt_is_rejected_by_request_authentication():
+    db = sessionLocal()
+    user = _create_test_user(db)
+    access = _issue_access(user.id)
+    refresh = create_refresh_token(user.id, "OWNER")
+    credentials = HTTPAuthorizationCredentials(
+        scheme="Bearer",
+        credentials=access,
+    )
+    try:
+        persist_jwt_session(db, user.id, access, refresh, "test-device")
+        db.commit()
+
+        authenticated = security.get_current_user_dict(credentials, db=db)
+        assert authenticated["user_id"] == user.id
+
+        db.query(SessionToken).filter(
+            SessionToken.user_id == user.id,
+            SessionToken.access_token == access,
+        ).update({"is_active": False}, synchronize_session=False)
+        db.commit()
+
+        with pytest.raises(HTTPException) as error:
+            security.get_current_user_dict(credentials, db=db)
+        assert error.value.status_code == 401
+    finally:
+        _cleanup_user(db, user.id)
+        db.close()

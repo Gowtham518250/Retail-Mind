@@ -20,6 +20,8 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import Depends, HTTPException, status, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from sqlalchemy.orm import Session
+from db import get_db
 import jwt
 from jwt import InvalidTokenError as JWTError
 from passlib.context import CryptContext
@@ -135,8 +137,54 @@ def _validated_access_user_id(payload: dict) -> int:
     return user_id
 
 
+def _require_active_access_session(
+    db: Optional[Session],
+    access_token: str,
+    payload: dict,
+    user_id: int,
+    role: str,
+) -> None:
+    """Reject revoked tracked owner/worker access tokens.
+
+    Access JWTs issued before session persistence have no jti and remain valid
+    only until their original short expiry. Every newly issued tracked token
+    must have a live SessionToken row; logout, refresh rotation and password
+    reset deactivate that row.
+    """
+    if role not in {ROLE_OWNER, ROLE_WORKER} or not payload.get("jti"):
+        return
+    if db is None or not hasattr(db, "query"):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Access session is not registered.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    from models import SessionToken
+
+    try:
+        active_session = db.query(SessionToken.id).filter(
+            SessionToken.user_id == user_id,
+            SessionToken.access_token == access_token,
+            SessionToken.is_active == True,
+        ).first()
+    except Exception:
+        logger.exception("Unable to validate tracked access session")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to validate this session right now. Please retry.",
+        )
+    if active_session is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Access session has been revoked or is no longer active.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
 def get_current_user(
     credentials: HTTPAuthorizationCredentials = Depends(security_scheme),
+    db: Session = Depends(get_db),
 ) -> int:
     """Return a shop principal ID; storefront customers must use customer-scoped dependencies."""
     payload = decode_token(credentials.credentials)
@@ -150,11 +198,15 @@ def get_current_user(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="This endpoint requires a shop account.",
         )
+    _require_active_access_session(
+        db, credentials.credentials, payload, user_id, role
+    )
     return user_id
 
 
 def get_current_user_dict(
     credentials: HTTPAuthorizationCredentials = Depends(security_scheme),
+    db: Session = Depends(get_db),
 ) -> dict:
     """Validate access-token subject and role; never infer owner privileges."""
     payload = decode_token(credentials.credentials)
@@ -167,6 +219,9 @@ def get_current_user_dict(
             detail="Invalid or missing token role.",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    _require_active_access_session(
+        db, credentials.credentials, payload, user_id, role
+    )
     return {"user_id": user_id, "role": role, "payload": payload}
 
 # =====================

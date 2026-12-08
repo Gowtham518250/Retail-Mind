@@ -20,22 +20,27 @@ AI_PATHS = {"/askquery", "/askquery/voice", "/api/agent/chat", "/api/agent/voice
 
 
 def _reserve_ai_quota_slot(auth: str):
-    """Validate token and reserve one AI quota slot, closing the DB connection immediately."""
+    """Validate a tracked access session and reserve one AI quota slot."""
     if not auth.lower().startswith("bearer "):
         return None, None, JSONResponse({"detail": "Authentication required."}, status_code=401)
-    try:
-        user = get_current_user_dict(
-            HTTPAuthorizationCredentials(scheme="Bearer", credentials=auth.split(" ", 1)[1].strip())
-        )
-    except Exception:
-        return None, None, JSONResponse({"detail": "Invalid access token."}, status_code=401)
-    if user.get("role") != "OWNER":
-        return None, None, JSONResponse({"detail": "AI shop queries are available to shop owners only."}, status_code=403)
 
-    shop_id = int(user["user_id"])
-    usage_date = datetime.now(BUSINESS_TZ).date()
     db = sessionLocal()
     try:
+        try:
+            user = get_current_user_dict(
+                HTTPAuthorizationCredentials(
+                    scheme="Bearer",
+                    credentials=auth.split(" ", 1)[1].strip(),
+                ),
+                db=db,
+            )
+        except Exception:
+            return None, None, JSONResponse({"detail": "Invalid access token."}, status_code=401)
+        if user.get("role") != "OWNER":
+            return None, None, JSONResponse({"detail": "AI shop queries are available to shop owners only."}, status_code=403)
+
+        shop_id = int(user["user_id"])
+        usage_date = datetime.now(BUSINESS_TZ).date()
         business_default = get_business_default_entitlement(db, shop_id)
         if business_default:
             limit = int(business_default["daily_ai_query_limit"])

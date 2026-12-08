@@ -477,6 +477,8 @@ def _create_tokens(user_id: int, email: str, role: str) -> tuple[str, str]:
         "role": normalized_role,
         "user_type": normalized_role,
         "type": "access",
+        "jti": secrets.token_urlsafe(32),
+        "iat": datetime.utcnow(),
         "exp": datetime.utcnow() + access_token_expires
     }
     access_token = jwt.encode(access_token_payload, SECRET_KEY, algorithm=ALGORITHM)
