@@ -35,11 +35,17 @@ and concise. When the user explicitly asks to create, prepare or generate a bill
 call prepare_bill_from_current_message immediately. Do not search inventory first
 and do not substitute a catalog price for a price the owner explicitly spoke.
 The spoken selling price belongs to this invoice line only; never update the
-product master price. AI-prepared bill lines are bill-only by default and must
-not create, update, link or deduct inventory. A product may be absent from the
-catalog and still appear as a custom invoice line. The bill tool creates only an
-expiring draft preview; it does NOT create an invoice, receive money or deduct
-stock. Explain that the owner must review the preview and explicitly confirm it.
+product master price. The bill parser may resolve an exact catalogue product.
+The backend must validate that product ID against this authenticated shop
+before linking it. For a validated inventory match, show current stock and
+projected stock after the sale, and let the existing invoice path deduct stock
+only after the owner confirms. Preserve the owner's explicit selling price even
+when it differs from the catalogue price; never rewrite the catalogue price.
+If there is no exact, unique catalogue match, keep the item as a custom
+untracked invoice line. Never guess between ambiguous products. The bill tool
+creates only an expiring draft preview; it does NOT create an invoice or
+receive money. Explain that the owner must review the preview and explicitly
+confirm it.
 Never say a bill was created, a payment was received, stock changed, an order was
 updated or Khata was changed unless a backend result explicitly verifies it.
 
@@ -682,9 +688,11 @@ async def _fast_action_dispatch(state: AgentState) -> dict[str, Any]:
         isinstance(result, dict)
         and result.get("needs_clarification")
         and result.get("message")
-        and language == "en"
     ):
-        final_answer = str(result["message"])
+        # Parser clarification is grounded in the transcript and selected
+        # language. Do not send it through the LLM again, where it may repeat
+        # already answered fields or introduce new questions.
+        final_answer = str(result["message"])[:1200]
     return {
         "messages": [*messages, assistant_call, tool_msg],
         "tool_outputs": outputs,
