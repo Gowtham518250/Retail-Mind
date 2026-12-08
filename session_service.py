@@ -18,28 +18,9 @@ from contextlib import contextmanager
 
 logger = logging.getLogger(__name__)
 
-# Global lock dictionary for token refresh operations
-# Key: refresh_token, Value: Lock object
-_token_refresh_locks = {}
-_token_refresh_locks_lock = threading.Lock()
-
-def get_token_lock(token: str) -> threading.Lock:
-    """
-    Get or create a lock for a specific refresh token.
-    This prevents concurrent refresh operations on the same token.
-    """
-    with _token_refresh_locks_lock:
-        if token not in _token_refresh_locks:
-            _token_refresh_locks[token] = threading.Lock()
-        return _token_refresh_locks[token]
-
-def cleanup_token_lock(token: str):
-    """
-    Clean up a token lock when it's no longer needed.
-    """
-    with _token_refresh_locks_lock:
-        if token in _token_refresh_locks:
-            del _token_refresh_locks[token]
+# A bounded in-process guard avoids attacker-controlled per-token lock allocation.
+# PostgreSQL SELECT FOR UPDATE below remains the cross-process authority.
+_legacy_refresh_lock = threading.Lock()
 
 @contextmanager
 def transaction_handler(db: Session, operation_name: str):
@@ -124,11 +105,10 @@ class SessionService:
         if not token_value:
             return {"error": "Invalid refresh token"}
 
-        token_lock = get_token_lock(token_value)
         try:
-            # The application lock prevents same-process refresh races; the row
-            # lock protects against concurrent requests on other app instances.
-            with token_lock:
+            # The global lock is bounded; the database row lock protects tokens
+            # across application instances.
+            with _legacy_refresh_lock:
                 token_record = (
                     db.query(RefreshToken)
                     .filter(
@@ -144,7 +124,6 @@ class SessionService:
                 if is_before_utc(token_record.expires_at):
                     token_record.is_valid = False
                     db.commit()
-                    cleanup_token_lock(token_value)
                     return {"error": "Refresh token expired. Please login again."}
 
                 user = (
