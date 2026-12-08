@@ -1019,20 +1019,19 @@ def _bill_missing_details_message(items: list[dict]) -> str | None:
         if item.get("ambiguous_candidates"):
             missing.append("exact product or pack size")
 
+        try:
+            price = Decimal(str(item.get("unit_price")))
+            price_valid = price.is_finite() and Decimal("0") < price <= Decimal("10000000")
+        except (InvalidOperation, TypeError, ValueError):
+            price_valid = False
+        if (
+            item.get("price_missing")
+            or item.get("price_needs_confirmation")
+            or not price_valid
+        ):
+            missing.append("selling price")
         if item.get("price_role_inferred"):
             missing.append("whether the amount is per item or the line total")
-        else:
-            try:
-                price = Decimal(str(item.get("unit_price")))
-                price_valid = price.is_finite() and Decimal("0") < price <= Decimal("10000000")
-            except (InvalidOperation, TypeError, ValueError):
-                price_valid = False
-            if (
-                item.get("price_missing")
-                or item.get("price_needs_confirmation")
-                or not price_valid
-            ):
-                missing.append("selling price")
 
         if missing:
             # Preserve order while avoiding duplicate field labels.
