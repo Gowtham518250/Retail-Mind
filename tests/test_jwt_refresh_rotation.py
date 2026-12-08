@@ -130,3 +130,28 @@ def test_access_tokens_are_unique_when_issued_in_the_same_second():
     first = create_access_token(payload)
     second = create_access_token(payload)
     assert first != second
+
+
+def test_auth_token_issue_routes_commit_persisted_sessions():
+    from pathlib import Path
+
+    auth_source = (Path(__file__).resolve().parents[1] / "auth_routes.py").read_text()
+    for marker in (
+        'device_id="registration")',
+        'device_id="google-login")',
+        'device_id="password-login")',
+    ):
+        section = auth_source.split("persist_jwt_session", 1)
+        assert marker in auth_source
+    assert 'device_id="registration")\n    try:\n        db.commit()' in auth_source
+    assert 'device_id="google-login")\n    try:\n        db.commit()' in auth_source
+    assert 'device_id="password-login")\n        try:\n            db.commit()' in auth_source
+
+
+def test_refresh_rotation_commits_before_returning_replacement_tokens():
+    from pathlib import Path
+
+    source = (Path(__file__).resolve().parents[1] / "jwt_session_service.py").read_text()
+    rotation = source.split("def rotate_jwt_refresh_token", 1)[1]
+    assert "db.commit()" in rotation
+    assert rotation.index("db.commit()") < rotation.index('return {')

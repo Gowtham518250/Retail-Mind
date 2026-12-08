@@ -144,6 +144,15 @@ def register(user: UserCreate, background_tasks: BackgroundTasks, db: Session = 
     # their session without being forced to log in again after access-token expiry.
     refresh_token = create_refresh_token(new_user.id, new_user.user_type)
     persist_jwt_session(db, new_user.id, access_token, refresh_token, device_id="registration")
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("Failed to persist authenticated session")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to establish a secure session. Please try again.",
+        )
 
     registered_profile = (
         db.query(ShopProfile)
@@ -887,6 +896,15 @@ def google_login(data: GoogleLoginRequest, request: Request, db: Session = Depen
     )
     refresh_token = create_refresh_token(db_user.id, user_role)
     persist_jwt_session(db, db_user.id, access_token, refresh_token, device_id="google-login")
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("Failed to persist authenticated session")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to establish a secure session. Please try again.",
+        )
 
     return {
         "msg": "Google sign-in successful",
@@ -1003,6 +1021,15 @@ def login(user: UserLogin, request: Request, db: Session = Depends(get_db)):
         from security import create_refresh_token
         refresh_token = create_refresh_token(db_user.id, user_role)
         persist_jwt_session(db, db_user.id, access_token, refresh_token, device_id="password-login")
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.exception("Failed to persist authenticated session")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Unable to establish a secure session. Please try again.",
+            )
 
         return {
             "access_token": access_token,

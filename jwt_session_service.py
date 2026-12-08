@@ -124,6 +124,13 @@ def rotate_jwt_refresh_token(db: Session, refresh_token: str) -> dict[str, Any]:
         new_refresh_token,
         device_id="jwt-refresh",
     )
+    # Commit the revocation and replacement session in one transaction before
+    # returning tokens; get_db closes the session after the request.
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
     return {
         "success": True,
