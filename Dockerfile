@@ -11,7 +11,7 @@ ENV PYTHONUNBUFFERED=1
 
 # Install system dependencies (required for some Python packages like psycopg2)
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends gcc libpq-dev \
+    && apt-get install -y --no-install-recommends gcc libpq-dev passwd \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy only requirements first, to leverage Docker cache for dependencies
