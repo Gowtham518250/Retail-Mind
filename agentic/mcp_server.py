@@ -145,6 +145,19 @@ async def get_sales_summary(start_date: str | None = None, end_date: str | None 
 
 
 @mcp_server.tool()
+async def get_reorder_suggestions(
+    lookback_days: int = 30,
+    cover_days: int = 14,
+    limit: int = 10,
+) -> dict:
+    """Read-only restock advice based on this shop's recent sales. Creates no purchase order."""
+    return await _run_tool(
+        "get_reorder_suggestions",
+        {"lookback_days": lookback_days, "cover_days": cover_days, "limit": limit},
+    )
+
+
+@mcp_server.tool()
 async def get_attendance_summary(attendance_date: str | None = None) -> dict:
     """Read attendance for one date in the authenticated shop."""
     arguments = {"attendance_date": attendance_date} if attendance_date else {}
