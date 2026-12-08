@@ -95,7 +95,25 @@ def test_customer_otp_reset_end_to_end(monkeypatch):
     db.add(customer)
     db.commit()
     db.refresh(customer)
+    customer_id = customer.id
     db.close()
+
+    # Capture a real pre-reset CUSTOMER JWT. It must be rejected after the
+    # password is changed, even though this role has no SessionToken row.
+    old_login = client.post(
+        "/store/customer/login",
+        json={
+            "email": "customer-otp-reset@example.com",
+            "password": "OldPassword123!",
+        },
+    )
+    assert old_login.status_code == 200
+    old_access_token = old_login.json()["access_token"]
+    old_me = client.get(
+        "/store/customer/me",
+        headers={"Authorization": f"Bearer {old_access_token}"},
+    )
+    assert old_me.status_code == 200
 
     sent = {}
 
@@ -143,7 +161,30 @@ def test_customer_otp_reset_end_to_end(monkeypatch):
     assert customer is not None
     assert verify_password("NewPassword123!", customer.password)
     assert not verify_password("OldPassword123!", customer.password)
+    assert customer.auth_version >= 2
     db.close()
+
+    # The pre-reset bearer token is revoked server-side, not merely invalidated
+    # in the client. A fresh login gets a valid token at the new auth version.
+    revoked_me = client.get(
+        "/store/customer/me",
+        headers={"Authorization": f"Bearer {old_access_token}"},
+    )
+    assert revoked_me.status_code == 401
+
+    new_login = client.post(
+        "/store/customer/login",
+        json={
+            "email": "customer-otp-reset@example.com",
+            "password": "NewPassword123!",
+        },
+    )
+    assert new_login.status_code == 200
+    fresh_me = client.get(
+        "/store/customer/me",
+        headers={"Authorization": f"Bearer {new_login.json()['access_token']}"},
+    )
+    assert fresh_me.status_code == 200
 
     reuse_response = client.post(
         "/store/customer/reset-password",
@@ -153,3 +194,12 @@ def test_customer_otp_reset_end_to_end(monkeypatch):
         },
     )
     assert reuse_response.status_code == 400
+
+
+
+def test_guest_claim_phone_match_does_not_accept_non_indian_suffix_collision():
+    from online_store import _guest_phone_matches_verified
+
+    assert _guest_phone_matches_verified("9876543210", "+919876543210")
+    assert _guest_phone_matches_verified("+14155552671", "+14155552671")
+    assert not _guest_phone_matches_verified("4155552671", "+14155552671")
