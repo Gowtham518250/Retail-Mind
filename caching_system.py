@@ -6,7 +6,7 @@ Redis-based caching with TTL, invalidation, and cache warming
 import redis
 import json
 import os
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time as datetime_time, timedelta
 from typing import Optional, Any, List
 from functools import wraps
 import hashlib
@@ -24,7 +24,7 @@ def _cache_json_default(value):
     """Serialize common scalar types without executable cache formats."""
     if isinstance(value, Decimal):
         return str(value)
-    if isinstance(value, (datetime, date, time)):
+    if isinstance(value, (datetime, date, datetime_time)):
         return value.isoformat()
     if isinstance(value, Enum):
         return value.value
