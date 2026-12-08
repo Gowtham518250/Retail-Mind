@@ -158,3 +158,79 @@ def test_upi_reservation_index_migration_follows_cancellation_cleanup():
     assert 'revision = "044_upi_reservation_expiry_index"' in migration
     assert 'down_revision = "043_retailmind_subscriptions"' in migration
     assert "ix_online_orders_upi_pending_reservation" in migration
+
+
+
+def test_owner_context_routes_extract_numeric_shop_id():
+    whatsapp = read_source("whatsapp_orders.py")
+    gift_cards = read_source("gst_and_giftcards.py")
+    assert 'shop_id = int(current_user["user_id"])' in whatsapp
+    assert 'shop_id = int(current_user["user_id"])' in gift_cards
+    assert "shop_id = current_user" not in whatsapp
+    assert "shop_id = current_user" not in gift_cards
+
+
+def test_legacy_refresh_lock_is_bounded_and_refresh_is_rate_limited():
+    service = read_source("session_service.py")
+    routes = read_source("session_routes.py")
+    assert "_legacy_refresh_lock = threading.Lock()" in service
+    assert "_token_refresh_locks" not in service
+    refresh = function_block(
+        routes,
+        '@router.post("/refresh")',
+        'class LogoutRequest',
+    )
+    assert "Depends(check_rate_limit)" in refresh
+    assert "max_length=4096" in routes
+
+
+def test_gift_card_redemption_is_locked_idempotent_and_decimal_based():
+    source = read_source("gst_and_giftcards.py")
+    redeem = function_block(
+        source,
+        '@router.post("/gift-cards/redeem"',
+        '# =====================\n# GST EXPORT',
+    )
+    assert ".with_for_update().first()" in redeem
+    assert "GiftCardRedemption" in redeem
+    assert "idempotency_key" in redeem
+    assert 'Decimal("0.01")' in redeem
+    assert "float(gc.current_balance)" not in redeem
+
+
+def test_gstr1_export_fails_closed_without_filing_grade_tax_details():
+    source = read_source("gst_and_giftcards.py")
+    assert "GST_EXPORT_DATA_INCOMPLETE" in source
+    assert "recipient_gstin" in source
+    assert "place_of_supply_state_code" in source
+    assert '"27-Maharashtra"' not in source
+    assert '"rt": 18.0' not in source
+
+
+def test_storefront_product_route_rejects_invalid_shop_ids_instead_of_defaulting_to_one():
+    source = read_source("online_store.py")
+    route = function_block(
+        source,
+        'def browse_shop_products(',
+        '# =====================\n# ORDER PLACEMENT',
+    )
+    assert 'raise HTTPException(status_code=422, detail="Invalid shop ID.")' in route
+    assert "else 1" not in route
+
+
+def test_customer_password_reset_revokes_old_access_token_versions():
+    model = read_source("models.py")
+    store = read_source("online_store.py")
+    security_source = read_source("security.py")
+    assert 'auth_version = Column(Integer, nullable=False, default=1, server_default="1")' in model
+    assert "user.auth_version = int(user.auth_version or 1) + 1" in store
+    assert 'payload.get("auth_version", 1)' in security_source
+    assert "Customer session has been revoked" in security_source
+
+
+def test_realtime_ticket_is_session_bound_and_worker_revalidates_sessions():
+    realtime = read_source("realtime.py")
+    assert '"session_id": int(session_id)' in realtime
+    assert '"auth_version": int(auth_version)' in realtime
+    assert "_active_realtime_principals" in realtime
+    assert "_monitor_revoked_sessions" in realtime
