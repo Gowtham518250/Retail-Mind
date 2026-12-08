@@ -457,7 +457,11 @@ def record_login_success(ip: str):
 # INPUT SANITIZATION
 # =====================
 _SQL_INJECTION_PATTERN = re.compile(
-    r"(--|;|/\*|\*/|xp_|EXEC|DROP|INSERT|UPDATE|DELETE|SELECT|UNION|ALTER|CREATE|TRUNCATE)",
+    # Keep SQL operators/comments detectable, but match SQL words as complete
+    # tokens. Without boundaries, innocent words such as "Created" contain
+    # "CREATE" and block every AI-generated invoice audit note.
+    r"(--|;|/\*|\*/|(?<![A-Za-z0-9_])xp_[A-Za-z0-9_]*|"
+    r"(?<![A-Za-z0-9_])(?:EXEC|DROP|INSERT|UPDATE|DELETE|SELECT|UNION|ALTER|CREATE|TRUNCATE)(?![A-Za-z0-9_]))",
     re.IGNORECASE,
 )
 _XSS_PATTERN = re.compile(r"(<script|</script|javascript:|on\w+=)", re.IGNORECASE)
