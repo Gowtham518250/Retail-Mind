@@ -98,3 +98,33 @@ def test_owner_id_extractor_rejects_non_owner_and_refresh_tokens(monkeypatch):
         lambda token: {"sub": "123", "role": "OWNER", "type": "refresh"},
     )
     assert middleware._authorized_owner_id(request) is None
+
+
+def test_hardened_registration_persists_account_profile_and_session_atomically():
+    auth_source = source("auth_hardening_service.py")
+    register = auth_source.split('def register_user', 1)[1].split(
+        'class HardenedLoginRequest', 1
+    )[0]
+    assert "db.add(new_user)" in register
+    assert "db.add(" in register and "ShopProfile(" in register
+    assert register.index("_store_refresh_token") < register.index("db.commit()")
+    assert register.index("_create_session_token") < register.index("db.commit()")
+
+    store = auth_source.split("def _store_refresh_token", 1)[1].split(
+        "def _create_session_token", 1
+    )[0]
+    assert "db.flush()" in store
+
+
+def test_hardened_login_has_rate_limit_and_account_lockout():
+    auth_source = source("auth_hardening_service.py")
+    login = auth_source.split('def login_user', 1)[1].split(
+        '@router.post("/refresh"', 1
+    )[0]
+    decorator_context = auth_source.split('@router.post("/login"', 1)[1].split(
+        "def login_user", 1
+    )[0]
+    assert "rate_limit_endpoint(max_requests=5, window_seconds=60)" in decorator_context
+    assert "check_login_lockout(ip)" in login
+    assert "record_login_failure(ip)" in login
+    assert "if not user.is_active" in login
