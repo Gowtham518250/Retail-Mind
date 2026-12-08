@@ -558,7 +558,13 @@ def reconcile_inventory(
             product_id = local_item.get('id') or local_item.get('product_id')
             if not product_id:
                 continue
-            
+            try:
+                product_id = int(product_id)
+                if product_id <= 0:
+                    raise ValueError
+            except (TypeError, ValueError):
+                raise ValueError("Product IDs in local inventory must be positive integers.")
+
             local_stock = _stock_decimal(local_item.get("current_stock", 0))
 
             # Get backend truth
