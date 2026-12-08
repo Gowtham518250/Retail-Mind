@@ -14,7 +14,7 @@ from langgraph.graph import END
 from agentic.graph import (
     build_agent_graph, available_tool_definitions,
     _format_pending_action_answer, _route_after_tools, _forced_action_tool,
-    _fast_action_dispatch, _execute_tools,
+    _fast_action_dispatch, _execute_tools, _translate_tool_clarification,
 )
 from agentic.registry import list_capabilities
 from fastapi import HTTPException
@@ -384,6 +384,52 @@ def test_fast_bill_clarification_is_returned_directly_in_selected_language(monke
 
     assert result["final_answer"] == "దయచేసి అమ్మే ధర చెప్పండి."
     assert result["tool_rounds"] == 1
+
+
+def test_tool_clarification_uses_translation_only_for_selected_language(monkeypatch):
+    import agentic.graph as graph_module
+
+    captured = {}
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            captured["client_args"] = kwargs
+            self.chat = SimpleNamespace(
+                completions=SimpleNamespace(create=self.create_completion)
+            )
+
+        async def create_completion(self, **kwargs):
+            captured["request"] = kwargs
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content="బియ్యానికి సరైన అమ్మకపు ధరను నమోదు చేయండి. SKU RICE-01."
+                        )
+                    )
+                ]
+            )
+
+        async def close(self):
+            captured["closed"] = True
+
+    monkeypatch.setenv("GROQ_API_KEY", "test-translation-key")
+    monkeypatch.setattr(graph_module, "AsyncGroq", FakeClient)
+
+    message = "Please enter the selling price for rice. SKU RICE-01."
+    translated = asyncio.run(_translate_tool_clarification(message, "te"))
+
+    assert translated == "బియ్యానికి సరైన అమ్మకపు ధరను నమోదు చేయండి. SKU RICE-01."
+    assert captured["client_args"]["timeout"] == 12.0
+    assert captured["request"]["temperature"] == 0.0
+    assert captured["request"]["max_completion_tokens"] == 350
+    assert captured["request"]["stream"] is False
+    assert len(captured["request"]["messages"]) == 2
+    system_prompt = captured["request"]["messages"][0]["content"]
+    assert "Translate only" in system_prompt
+    assert "Preserve every product name, SKU, identifier, quantity, price" in system_prompt
+    assert "tools" not in captured["request"]
+    assert captured["closed"] is True
 
 
 def test_model_tool_clarification_is_returned_without_second_llm_pass(monkeypatch):
