@@ -235,3 +235,17 @@ def test_realtime_ticket_is_session_bound_and_worker_revalidates_sessions():
     assert 'payload["auth_version"] = int(auth_version)' in realtime
     assert "_active_realtime_principals" in realtime
     assert "_monitor_revoked_sessions" in realtime
+
+
+
+def test_guest_customer_account_claim_requires_country_aware_verified_phone_match():
+    source = read_source("online_store.py")
+    register = function_block(
+        source,
+        'def register_customer(',
+        '@router.post("/customer/login")',
+    )
+    assert ".with_for_update().first()" in register
+    assert "_guest_phone_matches_verified(data.phone, decoded_phone)" in register
+    assert "verified_digits.endswith(registration_digits)" not in register
+    assert "existing_phone.auth_version = int(existing_phone.auth_version or 1) + 1" in register
