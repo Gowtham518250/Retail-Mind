@@ -24,8 +24,11 @@ RUN pip install --upgrade pip \
 # Copy the rest of the application code
 COPY . .
 
-# Expose port 8000 for the FastAPI server
-EXPOSE 8000
+# Run without root privileges while retaining the hardened production startup.
+RUN useradd --system --no-create-home --uid 10001 appuser \
+    && chown -R appuser:appuser /app
+USER appuser
 
-# Command to run the application matching render.yaml (gunicorn + uvicorn workers)
+# gunicorn.conf.py defaults to port 10000 and honours the platform PORT.
+EXPOSE 10000
 CMD ["gunicorn", "--config", "gunicorn.conf.py", "production_app:app"]
