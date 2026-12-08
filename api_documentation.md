@@ -1633,24 +1633,27 @@ This document contains all 185 available endpoints and their required payload sc
 ---
 
 ### `[POST] /gift-cards/redeem`
-**Description:** Redeem Gift Card
+**Description:** Redeem a gift card once, with a durable ledger and retry-safe idempotency.
 
 **Required Payload Data:**
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `card_code` | string | ✅ Yes | Card Code |
-| `amount_to_deduct` | number | ✅ Yes | Amount To Deduct |
+| `card_code` | string | ✅ Yes | Gift card code |
+| `amount_to_deduct` | decimal | ✅ Yes | Positive amount, up to 2 decimal places |
+| `idempotency_key` | string | ✅ Yes | Client-generated key (8–128 characters). Reuse the same key for a retry of the same redemption; use a new key for a new redemption. |
+
+Successful response includes `remaining_balance` and `duplicate`. Replaying the same key and payload returns the original recorded redemption; reusing a key with a different card or amount returns HTTP 409. Gift-card balance updates are serialized in the database.
 
 ---
 
 ### `[GET] /gst/export-gstr1`
-**Description:** Export Gstr1
+**Description:** Temporarily disabled for filing until invoice records contain recipient GSTIN, place-of-supply state code, invoice-line tax rates and IGST/CGST/SGST breakdowns. Returns HTTP 409 with code `GST_EXPORT_DATA_INCOMPLETE`; do not use the previous hardcoded-state/rate output for a tax filing.
 
 **Parameters (URL/Query):**
 | Name | In | Required | Type |
 |------|----|----------|------|
-| `month` | query | ✅ Yes | integer |
-| `year` | query | ✅ Yes | integer |
+| `month` | query | ❌ No | integer (1–12; defaults to current month) |
+| `year` | query | ❌ No | integer (defaults to current year) |
 
 ---
 
