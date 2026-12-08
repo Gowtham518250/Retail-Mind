@@ -92,10 +92,16 @@ def full_inventory_reconciliation(
             product_id = local_item.get('id') or local_item.get('product_id')
             if not product_id:
                 continue
-            
+            try:
+                product_id = int(product_id)
+                if product_id <= 0:
+                    raise ValueError
+            except (TypeError, ValueError):
+                raise ValueError("Product IDs in local inventory must be positive integers.")
+
             local_stock = _stock_decimal(local_item.get("current_stock", 0))
 
-            if int(product_id) not in backend_dict:
+            if product_id not in backend_dict:
                 # Product exists locally but not in backend
                 discrepancies.append({
                     "product_id": product_id,
@@ -108,7 +114,7 @@ def full_inventory_reconciliation(
                 })
                 continue
             
-            backend_product = backend_dict[int(product_id)]
+            backend_product = backend_dict[product_id]
             backend_stock = _stock_decimal(backend_product.current_stock)
 
             if local_stock != backend_stock:
