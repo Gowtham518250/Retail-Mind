@@ -627,7 +627,9 @@ def _rank_reorder_candidates(
         estimated_cost = None
         if purchase_price is not None:
             cost = Decimal(str(purchase_price))
-            if cost.is_finite() and cost >= 0:
+            # Product.purchase_price defaults to zero for legacy/unknown cost;
+            # don't present that sentinel as a real ₹0 purchase estimate.
+            if cost.is_finite() and cost > 0:
                 estimated_cost = float(
                     (suggested * cost).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
                 )
@@ -727,6 +729,7 @@ def _reorder_suggestions(db: Session, shop_id: int, args: ReorderSuggestionsArgs
             "Daily rate is net invoiced quantity per day over the look-back window. "
             "Cancelled and draft invoices are excluded. Suggestions top stock up to "
             "the greater of minimum stock or the requested days of recent demand. "
+            "Total estimated cost includes only products with a configured positive purchase price. "
             "Read-only: no purchase order or stock change is created."
         ),
     }
