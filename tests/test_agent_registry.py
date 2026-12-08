@@ -15,6 +15,7 @@ from agentic.graph import (
     build_agent_graph, available_tool_definitions,
     _format_pending_action_answer, _route_after_tools, _forced_action_tool,
     _fast_action_dispatch, _execute_tools, _translate_tool_clarification,
+    _route_after_model, MAX_TOOL_ROUNDS,
 )
 from agentic.registry import list_capabilities
 from fastapi import HTTPException
@@ -31,6 +32,7 @@ from agentic.tools import (
     _recent_bill_context,
     _recent_bill_source_transcript,
     _prepare_bill,
+    _bill_missing_details_message,
 )
 from models import (
     AgentConversation, AgentMessage, AgentPendingAction, AgentToolExecution,
@@ -249,6 +251,95 @@ def test_bill_price_follow_up_forces_bill_preview_but_tutorial_does_not():
     }
     assert _forced_action_tool(follow_up) == "prepare_bill_from_current_message"
     assert _forced_action_tool(tutorial) is None
+
+
+def test_agent_task_flow_limits_internal_tool_rounds_to_two():
+    assert MAX_TOOL_ROUNDS == 2
+    assert _route_after_model({
+        "tool_calls": [{"id": "call-1", "name": "search_inventory", "arguments": "{}"}],
+        "tool_rounds": 1,
+    }) == "execute_tools"
+    assert _route_after_model({
+        "tool_calls": [{"id": "call-2", "name": "prepare_inventory_stock_movement", "arguments": "{}"}],
+        "tool_rounds": 2,
+    }) == END
+
+
+def test_bill_missing_details_are_grouped_into_one_clarification():
+    message = _bill_missing_details_message([
+        {
+            "product_name": "rice",
+            "quantity": 2,
+            "unit_price": 0,
+            "quantity_grounded": True,
+            "unit_grounded": True,
+            "price_missing": True,
+            "price_needs_confirmation": True,
+        },
+        {
+            "product_name": "sugar",
+            "quantity": 0,
+            "unit_price": 0,
+            "quantity_grounded": False,
+            "unit_grounded": True,
+            "price_missing": True,
+            "price_needs_confirmation": True,
+        },
+    ])
+
+    assert message is not None
+    assert "rice: selling price" in message
+    assert "sugar: quantity and selling price" in message
+    assert message.count("Please reply once") == 1
+
+
+def test_bill_preparation_asks_for_all_missing_items_in_one_message(monkeypatch):
+    import inventory as inventory_module
+
+    async def fake_parse(_request, *, user_id, db):
+        assert user_id == 42
+        return {
+            "success": True,
+            "needs_clarification": True,
+            "items": [
+                {
+                    "product_name": "rice",
+                    "quantity": 2,
+                    "unit_price": 0,
+                    "quantity_grounded": True,
+                    "unit_grounded": True,
+                    "price_missing": True,
+                    "price_needs_confirmation": True,
+                },
+                {
+                    "product_name": "sugar",
+                    "quantity": 0,
+                    "unit_price": 0,
+                    "quantity_grounded": False,
+                    "unit_grounded": True,
+                    "price_missing": True,
+                    "price_needs_confirmation": True,
+                },
+            ],
+        }
+
+    monkeypatch.setattr(inventory_module, "parse_voice_billing", fake_parse)
+    result = asyncio.run(_prepare_bill(
+        object(),
+        {
+            "shop_id": 42,
+            "conversation_id": "a4b47f00-94a6-40e6-8540-72c5db03f501",
+            "user_text": "Create a bill for rice and sugar",
+            "language_code": "en",
+            "recent_user_messages": [],
+        },
+    ))
+
+    assert result["success"] is False
+    assert result["needs_clarification"] is True
+    assert "rice: selling price" in result["message"]
+    assert "sugar: quantity and selling price" in result["message"]
+    assert result["message"].count("Please reply once") == 1
 
 
 def test_name_and_amount_khata_request_forces_scoped_khata_preview():
