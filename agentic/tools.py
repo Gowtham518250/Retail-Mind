@@ -1065,11 +1065,12 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
             }
 
     shop_id = int(context["shop_id"])
-    # AI-created invoices are bill-only by default. The spoken item and price
-    # are invoice facts; catalog matching, master-price updates and inventory
-    # deductions are deliberately outside this workflow.
+    # Link only exact inventory matches verified against this shop. The
+    # owner-provided selling price is invoice-specific and never changes the
+    # product master. Stock is only deducted by the invoice path after approval.
     output_lines = []
     total = Decimal("0.00")
+    remaining_stock_by_product: dict[int, Decimal] = {}
 
     for item in parsed["items"][:30]:
         if item.get("needs_confirmation") or item.get("price_missing") or item.get("price_needs_confirmation"):
@@ -1113,8 +1114,7 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
             spoken_name = str(
                 item.get("product_name_en") or item.get("product_name") or ""
             ).strip()
-            normalized_name = re.sub(r"[^a-z0-9]+", " ", spoken_name.casefold()).strip()
-            if normalized_name:
+            if spoken_name:
                 candidates = (
                     db.query(Product)
                     .filter(
@@ -1145,7 +1145,10 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
         stock_after_preview = None
         catalog_unit_price = None
         if product is not None:
-            stock_before = Decimal(str(product.current_stock or 0))
+            product_key = int(product.id)
+            stock_before = remaining_stock_by_product.get(
+                product_key, Decimal(str(product.current_stock or 0))
+            )
             if not stock_before.is_finite() or stock_before < 0:
                 return {
                     "success": False,
@@ -1161,12 +1164,14 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
                     "needs_clarification": True,
                     "message": (
                         f"Only {available_text} {product.unit or 'units'} of "
-                        f"{product.product_name} are available, but the bill requests "
-                        f"{requested_text}. Refresh inventory or correct the quantity."
+                        f"{product.product_name} remain for this bill, but the "
+                        f"requested quantity is {requested_text}. Refresh inventory "
+                        "or correct the quantity."
                     ),
                     "parser": parsed,
                 }
             stock_after_preview = stock_before - quantity
+            remaining_stock_by_product[product_key] = stock_after_preview
             catalog_unit_price = _money(product.unit_price or 0)
 
         # The owner's spoken selling price always belongs to this invoice line.
