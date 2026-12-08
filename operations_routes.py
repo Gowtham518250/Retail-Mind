@@ -94,8 +94,7 @@ async def get_operation_status(
 
 
 # ============================================
-# OPERATION TYPE HANDLERS# ============================================
-# OPERATION TYPE HANDLERS
+# RETIRED OPERATION HANDLERS (not exposed by the API)
 # ============================================
 
 async def _process_operation_by_type(
