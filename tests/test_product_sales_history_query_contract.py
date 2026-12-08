@@ -82,7 +82,7 @@ def test_screenshot_ghee_question_routes_to_product_sales_history_and_uses_invoi
     assert result["product_search_terms"] == ["ghee"]
     assert "Cow Ghee 1L: 8 sale line(s), 13 pcs sold, revenue ₹7,020.00." in result["answer"]
     assert "Current catalogue price: ₹560.00." in result["answer"]
-    assert "actual price charged" in result["answer"]
+    assert "price actually charged" in result["answer"]
     assert result["results"][0]["unit_price"] == 540.0
     assert result["results"][0]["current_selling_price"] == 560.0
     assert result["results"][0]["invoice_number"] == "INV-017"

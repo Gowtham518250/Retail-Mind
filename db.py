@@ -233,6 +233,29 @@ if engine.dialect.name == "postgresql":
 event.listen(engine, "before_cursor_execute", _before_cursor_execute)
 event.listen(engine, "after_cursor_execute", _after_cursor_execute)
 
+def _mark_session_write_on_flush(session, flush_context):
+    session.info["_has_write"] = True
+
+
+def _mark_session_write_on_execute(orm_execute_state):
+    if orm_execute_state.is_select:
+        return
+    stmt = orm_execute_state.statement
+    sql_text = getattr(stmt, "text", None)
+    if isinstance(sql_text, str):
+        stripped = sql_text.lstrip()
+        upper_head = stripped[:32].upper()
+        if (
+            upper_head.startswith(("SELECT ", "SELECT\n", "SELECT\t", "EXPLAIN ", "SHOW "))
+            and not re.search(r"\b(?:INSERT|UPDATE|DELETE|FOR\s+UPDATE|FOR\s+SHARE|INTO)\b", stripped, re.IGNORECASE)
+        ):
+            return
+    orm_execute_state.session.info["_has_write"] = True
+
+
+event.listen(Session, "after_flush", _mark_session_write_on_flush)
+event.listen(Session, "do_orm_execute", _mark_session_write_on_execute)
+
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 sessionLocal = SessionLocal # Alias for legacy imports
 Base = declarative_base()
@@ -241,8 +264,8 @@ def get_db():
     """
     Database session dependency with proper transaction cleanup.
 
-    Expected HTTPException responses are rolled back without being mislabeled
-    as database failures. Slow commit timings are logged separately.
+    Pure read-only requests skip an unnecessary remote COMMIT round-trip while
+    any session with pending ORM changes or executed writes commits atomically.
     """
     db: Session = SessionLocal()
     try:
@@ -250,17 +273,19 @@ def get_db():
         pending_new = len(db.new)
         pending_dirty = len(db.dirty)
         pending_deleted = len(db.deleted)
-        commit_started = time.perf_counter()
-        db.commit()
-        commit_ms = (time.perf_counter() - commit_started) * 1000
-        if commit_ms >= _slow_db_query_threshold_ms():
-            logger.warning(
-                "SLOW DB COMMIT duration_ms=%.2f new=%s dirty=%s deleted=%s",
-                commit_ms,
-                pending_new,
-                pending_dirty,
-                pending_deleted,
-            )
+        has_write = bool(pending_new or pending_dirty or pending_deleted or db.info.get("_has_write"))
+        if has_write:
+            commit_started = time.perf_counter()
+            db.commit()
+            commit_ms = (time.perf_counter() - commit_started) * 1000
+            if commit_ms >= _slow_db_query_threshold_ms():
+                logger.warning(
+                    "SLOW DB COMMIT duration_ms=%.2f new=%s dirty=%s deleted=%s",
+                    commit_ms,
+                    pending_new,
+                    pending_dirty,
+                    pending_deleted,
+                )
     except (HTTPException, RequestValidationError):
         # Client-side validation failures (for example a missing login field)
         # are expected 4xx responses, not database/session outages.

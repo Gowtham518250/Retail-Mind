@@ -5,9 +5,9 @@ FROM python:3.11-slim
 WORKDIR /app
 
 # Prevent Python from writing .pyc files to disk
-ENV PYTHONDONTWRITEBYTECODE 1
+ENV PYTHONDONTWRITEBYTECODE=1
 # Prevent Python from buffering stdout and stderr
-ENV PYTHONUNBUFFERED 1
+ENV PYTHONUNBUFFERED=1
 
 # Install system dependencies (required for some Python packages like psycopg2)
 RUN apt-get update \
@@ -27,5 +27,5 @@ COPY . .
 # Expose port 8000 for the FastAPI server
 EXPOSE 8000
 
-# Command to run the application (Render will override the port if needed)
-CMD ["uvicorn", "app:api", "--host", "0.0.0.0", "--port", "8000"]
+# Command to run the application matching render.yaml (gunicorn + uvicorn workers)
+CMD ["gunicorn", "--config", "gunicorn.conf.py", "production_app:app"]

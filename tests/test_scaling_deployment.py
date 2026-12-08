@@ -30,6 +30,13 @@ def test_predeploy_runs_migrations_and_compatibility_steps_in_order(monkeypatch)
         _ensure_shift_table=lambda: steps.append("shift_table"),
     )
     monkeypatch.setitem(sys.modules, "production_boot", fake_boot)
+    import sqlalchemy
+    from models import Base
+    monkeypatch.setattr(
+        sqlalchemy,
+        "inspect",
+        lambda _engine: SimpleNamespace(get_table_names=lambda: list(Base.metadata.tables.keys())),
+    )
 
     predeploy_db.main()
 

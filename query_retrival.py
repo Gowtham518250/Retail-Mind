@@ -13,6 +13,8 @@ from functools import lru_cache
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+logger = logging.getLogger(__name__) if "logging" in globals() else __import__("logging").getLogger(__name__)
+
 from fastapi import Form, File, UploadFile, HTTPException, Depends, APIRouter, Body
 from fastapi.concurrency import run_in_threadpool
 import httpx
@@ -22,7 +24,6 @@ from sqlalchemy.orm import Session
 from query_safety import validate_read_only_tenant_sql
 from voice_asr_guard import NO_SPEECH_MESSAGE as _ASR_NO_SPEECH_MESSAGE, assess_transcription as _assess_transcription
 from query_answering import format_query_answer
-from langchain_community.vectorstores import FAISS
 from langchain_core.embeddings import Embeddings
 from langchain_core.documents import Document
 from query_retrieval_optimization import canonical_schema_query, hybrid_rank_tables, build_bounded_schema_context
@@ -76,8 +77,6 @@ def _is_groq_rate_limit_error(exc: Exception) -> bool:
 # make network requests or initialize an ONNX session before the port binds.
 import threading
 import numpy as np
-import onnxruntime as ort
-from tokenizers import Tokenizer
 
 MODEL_ASSETS_DIR = BASE_DIR / "model_assets"
 TOKENIZER_PATH = MODEL_ASSETS_DIR / "tokenizer.json"
@@ -110,6 +109,9 @@ def _get_embedding_runtime():
                 + ". Run python build_faiss_index.py during the build; "
                 "runtime downloads are intentionally disabled."
             )
+
+        import onnxruntime as ort
+        from tokenizers import Tokenizer
 
         tokenizer = Tokenizer.from_file(str(TOKENIZER_PATH))
         tokenizer.enable_truncation(max_length=256)
@@ -503,15 +505,31 @@ faiss_index = configured_faiss if configured_faiss.is_absolute() else (
 # the index inside the deployed repository.
 if not (faiss_index / "index.faiss").is_file() or not (faiss_index / "index.pkl").is_file():
     faiss_index = BASE_DIR / "faiss_index"
-if not (faiss_index / "index.faiss").is_file() or not (faiss_index / "index.pkl").is_file():
-    raise RuntimeError(
-        f"FAISS index files are missing. Expected {faiss_index / 'index.faiss'} and {faiss_index / 'index.pkl'}."
-    )
-vectorstore = FAISS.load_local(
-    str(faiss_index),
-    embeddings,
-    allow_dangerous_deserialization=True,
-)
+
+vectorstore = None
+_VECTORSTORE_LOCK = threading.Lock()
+
+
+def _get_vectorstore():
+    """Load the packaged FAISS schema index lazily on first vector search."""
+    global vectorstore
+    if vectorstore is not None:
+        return vectorstore
+    with _VECTORSTORE_LOCK:
+        if vectorstore is not None:
+            return vectorstore
+        if not (faiss_index / "index.faiss").is_file() or not (faiss_index / "index.pkl").is_file():
+            raise RuntimeError(
+                f"FAISS index files are missing. Expected {faiss_index / 'index.faiss'} and {faiss_index / 'index.pkl'}."
+            )
+        from langchain_community.vectorstores import FAISS
+
+        vectorstore = FAISS.load_local(
+            str(faiss_index),
+            embeddings,
+            allow_dangerous_deserialization=True,
+        )
+        return vectorstore
 
 def _select_distinct_schema_tables(scored_documents, max_tables: int = 8):
     """Keep the best-ranked chunk for each distinct table.
@@ -562,7 +580,15 @@ def _select_distinct_schema_tables(scored_documents, max_tables: int = 8):
 @lru_cache(maxsize=256)
 def _cached_schema_search(normalized_query: str):
     """Hybrid schema-only search cached by canonical query terms per worker."""
-    candidates = vectorstore.similarity_search_with_score(normalized_query, k=32)
+    try:
+        store = _get_vectorstore()
+        candidates = store.similarity_search_with_score(normalized_query, k=32)
+    except Exception as exc:
+        logger.warning(
+            "FAISS schema vector search unavailable; falling back to lexical catalog ranking: %s",
+            type(exc).__name__,
+        )
+        candidates = []
     ordered = []
     for position, pair in enumerate(candidates or []):
         try:

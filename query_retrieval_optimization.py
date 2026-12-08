@@ -32,6 +32,39 @@ def _content(entry: Any) -> str:
     return str(entry.get("content") or "") if isinstance(entry, dict) else str(entry or "")
 
 
+_DOMAIN_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "bill": ("invoice",),
+    "billing": ("invoice",),
+    "receipt": ("invoice",),
+    "udhar": ("khata", "balance", "invoice"),
+    "credit": ("khata", "balance"),
+    "due": ("khata", "invoice", "balance"),
+    "owe": ("khata", "invoice", "customer"),
+    "owes": ("khata", "invoice", "customer"),
+    "receivable": ("khata", "invoice", "balance"),
+    "salary": ("worker", "attendance"),
+    "wage": ("worker", "attendance"),
+    "payroll": ("worker", "attendance"),
+    "staff": ("worker", "attendance"),
+    "employee": ("worker", "attendance"),
+    "shift": ("attendance", "worker"),
+    "overtime": ("attendance", "worker"),
+    "stock": ("product", "stock_movement"),
+    "inventory": ("product", "stock_movement"),
+    "item": ("product", "invoice_line_item"),
+    "profit": ("universal_transaction", "shop_expense", "invoice"),
+    "margin": ("universal_transaction", "product", "invoice"),
+    "pnl": ("universal_transaction", "shop_expense", "invoice"),
+    "expense": ("shop_expense", "universal_transaction"),
+    "spent": ("shop_expense", "universal_transaction"),
+    "spending": ("shop_expense", "universal_transaction"),
+    "order": ("online_order",),
+    "delivery": ("online_order", "delivery"),
+    "payment": ("payment", "invoice", "upi_ledger"),
+    "paid": ("payment", "invoice"),
+}
+
+
 def hybrid_rank_tables(query: str, catalog: dict[str, Any] | None, vector_ranked_tables: Iterable[str] = (), limit: int = 8) -> list[str]:
     """Fuse FAISS ranks with lexical schema matches using reciprocal-rank fusion."""
     limit = max(1, min(int(limit), 20))
@@ -52,7 +85,11 @@ def hybrid_rank_tables(query: str, catalog: dict[str, Any] | None, vector_ranked
         table_terms = schema_query_terms(str(name).replace("_", " "))
         all_terms = table_terms | schema_query_terms(_content(entry))
         rows.append({"name": str(name), "table_terms": table_terms, "all_terms": all_terms})
-    terms = schema_query_terms(query)
+    base_terms = schema_query_terms(query)
+    terms = set(base_terms)
+    for term in base_terms:
+        for synonym in _DOMAIN_SYNONYMS.get(term, ()):
+            terms |= schema_query_terms(synonym.replace("_", " "))
     if terms and rows:
         df = {}
         for row in rows:
@@ -64,7 +101,10 @@ def hybrid_rank_tables(query: str, catalog: dict[str, Any] | None, vector_ranked
             for term in terms:
                 if term in row["all_terms"]:
                     idf = math.log(1.0 + (total - df.get(term, 0) + 0.5) / (df.get(term, 0) + 0.5))
-                    score += idf * (3.0 if term in row["table_terms"] else 1.0)
+                    weight = 3.0 if term in row["table_terms"] else 1.0
+                    if term not in base_terms:
+                        weight *= 0.65
+                    score += idf * weight
             if score:
                 lexical.append((score, row["name"]))
         lexical.sort(key=lambda x: (-x[0], x[1].casefold()))

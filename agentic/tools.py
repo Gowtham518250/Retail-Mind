@@ -60,6 +60,10 @@ class SalesSummaryArgs(ToolArgs):
     end_date: Optional[date] = None
 
 
+class QueryBusinessDataArgs(ToolArgs):
+    question: str = Field(..., min_length=2, max_length=400)
+
+
 class AttendanceSummaryArgs(ToolArgs):
     attendance_date: Optional[date] = None
 
@@ -145,6 +149,21 @@ TOOL_DEFINITIONS = [
                     "start_date": {"type": "string", "format": "date"},
                     "end_date": {"type": "string", "format": "date"},
                 },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "query_business_data",
+            "description": "Run a verified, read-only Retail Mind analytics query for profit, top-selling products, items sold, day-over-day comparison, worker payroll estimates, customer overpayments/receivables, or custom sales/expense/stock breakdowns scoped to this shop.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string", "minLength": 2, "maxLength": 400},
+                },
+                "required": ["question"],
                 "additionalProperties": False,
             },
         },
@@ -302,6 +321,13 @@ def _extract_indian_mobile(value: str) -> Optional[str]:
     return None
 
 
+_COMMON_NON_CUSTOMER_WORDS = {
+    "customer", "cash customer", "a customer", "item", "items", "product", "products",
+    "order", "orders", "rice", "milk", "sugar", "oil", "ghee", "bread", "egg", "eggs",
+    "tea", "coffee", "water", "flour", "atta", "dal", "salt", "soap", "shampoo",
+}
+
+
 def _extract_bill_customer_name(value: str) -> Optional[str]:
     """Read a customer name only from explicit bill/customer identity wording."""
     text = " ".join(str(value or "").split())
@@ -312,16 +338,18 @@ def _extract_bill_customer_name(value: str) -> Optional[str]:
         r"(?=\s*(?:\(\s*(?:phone|mobile|contact)\b|"
         r"\b(?:phone|mobile|contact)\b|[,;]?\s+for\b|$))",
     )
-    for pattern in patterns:
+    for idx, pattern in enumerate(patterns):
         match = re.search(pattern, text, flags=re.IGNORECASE)
         if not match:
             continue
         name = re.sub(r"\s+", " ", match.group(1)).strip(" \t,;:.")
         name = re.sub(r"^(?:mr|mrs|ms|shri|sri)\.?\s+", "", name, flags=re.IGNORECASE)
+        lowered = name.casefold()
         if (
             2 <= len(name) <= 100
             and not re.search(r"\d", name)
-            and name.casefold() not in {"customer", "cash customer", "a customer"}
+            and lowered not in _COMMON_NON_CUSTOMER_WORDS
+            and not (idx == 1 and re.search(r"\b(?:kg|gram|grams|gm|litre|liters|liter|ml|pcs|piece|pieces|packet|packets|pack|box|bottle|dozen|rupees?|rs|qty|quantity|price)\b", lowered))
         ):
             return name
     return None
@@ -401,6 +429,35 @@ def _record_tool_execution(
             duration_ms=max(0, int((time.perf_counter() - started_at) * 1000)),
         )
     )
+
+
+async def _query_business_data(db: Session, context: dict, args: QueryBusinessDataArgs) -> dict:
+    """Delegate analytics questions to the tenant-scoped read-only query retrieval engine."""
+    from query_retrival import VOICE_LANGUAGE_CODES, ask_query
+
+    raw_lang = str(context.get("language_code") or "en").strip().lower().split("-", 1)[0]
+    language_code = raw_lang if raw_lang in VOICE_LANGUAGE_CODES else "en"
+    try:
+        res = await ask_query(
+            query=args.question,
+            language_code=language_code,
+            db=db,
+            user_id=int(context["shop_id"]),
+        )
+    except HTTPException as exc:
+        return {
+            "success": False,
+            "needs_clarification": True,
+            "error_code": f"QUERY_{exc.status_code}",
+            "message": str(exc.detail)[:300],
+        }
+    return {
+        "success": True,
+        "answer": str(res.get("answer") or res.get("message") or ""),
+        "row_count": int(res.get("row_count") or 0),
+        "results": list(res.get("results") or [])[:15],
+        "has_more": bool(res.get("has_more", False)),
+    }
 
 
 def _inventory_search(db: Session, shop_id: int, args: InventorySearchArgs) -> dict:
@@ -1250,6 +1307,8 @@ async def dispatch_tool(tool_name: str, raw_arguments: str, context: dict) -> di
             result = _customer_search(db, shop_id, CustomerSearchArgs.model_validate(args))
         elif tool_name == "get_sales_summary":
             result = _sales_summary(db, shop_id, SalesSummaryArgs.model_validate(args))
+        elif tool_name == "query_business_data":
+            result = await _query_business_data(db, context, QueryBusinessDataArgs.model_validate(args))
         elif tool_name == "get_attendance_summary":
             result = _attendance_summary(db, shop_id, AttendanceSummaryArgs.model_validate(args))
         elif tool_name == "list_shop_workers":

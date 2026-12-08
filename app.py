@@ -1,4 +1,5 @@
 from fastapi import FastAPI, Request, Depends, HTTPException
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
@@ -128,7 +129,6 @@ from realtime import router as realtime_router
 from durable_sync import router as durable_sync_router
 from health_routes import router as health_router
 from agentic.routes import router as agent_router
-from agentic.mcp_server import mount_mcp_server
 
 # DB initialization
 from db import engine, get_db
@@ -171,8 +171,17 @@ async def subscription_feature_enforcement(request: Request, call_next):
             content={"detail": "Authentication required."},
         )
 
-    db_generator = get_db()
-    db = next(db_generator)
+    def _verify_entitlement():
+        db_generator = get_db()
+        db = next(db_generator)
+        try:
+            require_shop_feature(db, owner_user_id, "online_orders")
+        finally:
+            try:
+                db_generator.close()
+            except Exception:
+                logger.exception("Could not close subscription entitlement DB session")
+
     try:
         from security import decode_token
         from subscription_entitlements import require_shop_feature
@@ -197,7 +206,7 @@ async def subscription_feature_enforcement(request: Request, call_next):
                 content={"detail": "Invalid access token."},
             )
 
-        require_shop_feature(db, owner_user_id, "online_orders")
+        await run_in_threadpool(_verify_entitlement)
     except HTTPException as exc:
         if exc.status_code == 403:
             detail = exc.detail if isinstance(exc.detail, dict) else {}
@@ -220,11 +229,6 @@ async def subscription_feature_enforcement(request: Request, call_next):
             status_code=503,
             content={"detail": "Subscription access could not be verified."},
         )
-    finally:
-        try:
-            db_generator.close()
-        except Exception:
-            logger.exception("Could not close subscription entitlement DB session")
 
     return await call_next(request)
 
@@ -460,6 +464,9 @@ _EXTRA_ALLOWED_ORIGINS = ",".join(
         os.getenv("ALLOWED_ORIGINS", "").strip(),
         "https://retail-mind-1-8fpk.onrender.com",
         "https://final-production-nwkl.onrender.com",
+        "https://retail-mind-2gwn.onrender.com",
+        "https://retail-mind-vkbp.onrender.com",
+        "https://retail-mind-flutter-web.workers.dev",
     )
     if value
 )
@@ -630,7 +637,12 @@ api.include_router(durable_sync_router)
 api.include_router(health_router)
 api.include_router(agent_router)
 # Optional Streamable HTTP MCP endpoint; default-off in Render.
-mount_mcp_server(api)
+if (
+    os.getenv("RETAIL_MIND_MCP_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+    and os.getenv("RETAIL_MIND_AGENT_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+):
+    from agentic.mcp_server import mount_mcp_server
+    mount_mcp_server(api)
 
 # 🚀 PERFORMANCE: Setup performance monitoring middleware
 setup_performance_middleware(api)
@@ -681,17 +693,18 @@ async def api_time():
     return {"timestamp": datetime.now(timezone.utc).isoformat()}
 
 @api.get("/health", tags=["System"])
-async def health_check():
+def health_check():
     from db import sessionLocal
     from sqlalchemy import text
     db_ok = False
+    db = sessionLocal()
     try:
-        db = sessionLocal()
         db.execute(text("SELECT 1"))
-        db.close()
         db_ok = True
     except Exception:
         pass
+    finally:
+        db.close()
     return {
         "status": "healthy" if db_ok else "degraded",
         "database": "connected" if db_ok else "unreachable",
@@ -699,17 +712,19 @@ async def health_check():
     }
 
 @api.get("/shop/{shop_id}", tags=["Online Store API"])
-async def serve_shop_frontend(request: Request, shop_id: str):
+def serve_shop_frontend(request: Request, shop_id: str):
     """Return shop data as JSON - frontend handles rendering."""
     from db import sessionLocal
     from models import ShopProfile
-    from sqlalchemy import text
-    
+
     try:
-        db = sessionLocal()
-        shop = db.query(ShopProfile).filter(ShopProfile.id == int(shop_id)).first()
-        db.close()
-        
+        parsed_shop_id = int(shop_id)
+    except (TypeError, ValueError):
+        return JSONResponse(status_code=404, content={"error": "Shop not found", "shop_id": shop_id})
+
+    db = sessionLocal()
+    try:
+        shop = db.query(ShopProfile).filter(ShopProfile.id == parsed_shop_id).first()
         if shop:
             return {
                 "shop_id": shop.id,
@@ -720,10 +735,12 @@ async def serve_shop_frontend(request: Request, shop_id: str):
                 "is_online": getattr(shop, 'is_online_store_enabled', False),
                 "message": "Shop data retrieved successfully"
             }
-        else:
-            return {"error": "Shop not found", "shop_id": shop_id}, 404
-    except Exception as e:
-        return {"error": "Failed to retrieve shop data", "details": str(e)}, 500
+        return JSONResponse(status_code=404, content={"error": "Shop not found", "shop_id": shop_id})
+    except Exception:
+        logger.exception("Failed to retrieve shop data for /shop/%s", shop_id)
+        return JSONResponse(status_code=500, content={"error": "Failed to retrieve shop data"})
+    finally:
+        db.close()
 
 # Adobe Express Creative Studio is a separate app route and directory.
 # Keep it isolated from the existing /static asset mount below.
@@ -761,13 +778,17 @@ api.mount("/static", StaticFiles(directory=static_root), name="static")
 
 
 @api.get("/shop/{shop_id}/ssr", tags=["Online Store API"])
-async def serve_shop_frontend_ssr(request: Request, shop_id: str, db: Session = Depends(get_db)):
+def serve_shop_frontend_ssr(request: Request, shop_id: str, db: Session = Depends(get_db)):
     """Return shop data as JSON - frontend handles rendering (SSR endpoint)."""
     from models import ShopProfile
-    
+
     try:
-        shop = db.query(ShopProfile).filter(ShopProfile.id == int(shop_id)).first()
-        
+        parsed_shop_id = int(shop_id)
+    except (TypeError, ValueError):
+        return JSONResponse(status_code=404, content={"error": "Shop not found", "shop_id": shop_id})
+
+    try:
+        shop = db.query(ShopProfile).filter(ShopProfile.id == parsed_shop_id).first()
         if shop:
             return {
                 "shop_id": shop.id,
@@ -778,8 +799,8 @@ async def serve_shop_frontend_ssr(request: Request, shop_id: str, db: Session = 
                 "is_online": getattr(shop, 'is_online_store_enabled', False),
                 "message": "Shop data retrieved successfully"
             }
-        else:
-            return {"error": "Shop not found", "shop_id": shop_id}, 404
-    except Exception as e:
-        return {"error": "Failed to retrieve shop data", "details": str(e)}, 500
+        return JSONResponse(status_code=404, content={"error": "Shop not found", "shop_id": shop_id})
+    except Exception:
+        logger.exception("Failed to retrieve shop SSR data for /shop/%s/ssr", shop_id)
+        return JSONResponse(status_code=500, content={"error": "Failed to retrieve shop data"})
 

@@ -25,7 +25,9 @@ reveal or repeat passwords, OTPs, access tokens, payment secrets or other shops'
 data. Do not invent products, prices, stock, customers, sales, dates or attendance.
 
 Use the relevant read tool before answering questions that depend on live shop
-data. Keep answers clear and concise. When the user explicitly asks to create, prepare or generate a bill,
+data. Use query_business_data for analytics questions such as profit, top-selling
+products, items sold, day-over-day sales comparisons, customer receivables or
+worker payroll estimates. Keep answers clear and concise. When the user explicitly asks to create, prepare or generate a bill,
 call prepare_bill_from_current_message immediately. Do not search inventory first
 and do not substitute a catalog price for a price the owner explicitly spoke.
 The spoken selling price belongs to this invoice line only; never update the
@@ -156,7 +158,7 @@ def _forced_action_tool(state: AgentState) -> str | None:
     message = " ".join(str(context.get("user_text") or "").casefold().split())
     if not message:
         return None
-    # Do not convert information/tutorial questions into write operations.
+    # Do not convert information/tutorial/read queries into write operations.
     if re.match(
         r"^(?:how\b|what\b|where\b|when\b|why\b|explain\b|steps\b|"
         r"how to\b|how do i\b|how can i\b|what is\b)",
@@ -174,14 +176,19 @@ def _forced_action_tool(state: AgentState) -> str | None:
         r"\b(?:create|make|prepare|generate|raise|new|add|just create|please create)\b",
         message,
     )
+    read_query_lead = re.match(
+        r"^(?:show|list|get|find|check|view|search|count|total|how many|summarize|summary|compare|report|tell)\b",
+        message,
+    )
     bill_follow_up = any(term in prior_text for term in bill_terms) and bool(
         re.search(r"\b(?:ok|okay|yes|use|make it|set it|with|at|price|rupees?|rs)\b", message)
     )
     has_bill = any(term in message for term in bill_terms)
     has_bill_amount = bool(re.search(r"(?:₹\s*)?\d+(?:\.\d+)?", message))
+    has_period_lookup = bool(re.search(r"\b(?:last|past|previous|this)\s+(?:\d+\s+)?(?:day|days|week|weeks|month|months|year|years)\b", message))
     if (
         "prepare_bill_from_current_message" in available
-        and ((has_bill and (bill_action or has_bill_amount)) or bill_follow_up)
+        and ((has_bill and (bill_action or (has_bill_amount and not read_query_lead and not has_period_lookup))) or bill_follow_up)
     ):
         return "prepare_bill_from_current_message"
 
@@ -640,6 +647,72 @@ async def _execute_tools(state: AgentState) -> dict[str, Any]:
     }
 
 
+async def _fast_action_dispatch(state: AgentState) -> dict[str, Any]:
+    """Execute zero-argument bill preparation directly without a wasted planner LLM round-trip."""
+    context = state["context"]
+    outputs = list(state.get("tool_outputs", []))
+    messages = list(state["messages"])
+    call_id = "direct_prepare_bill_0"
+    result = await dispatch_tool("prepare_bill_from_current_message", "{}", context)
+    outputs.append({"name": "prepare_bill_from_current_message", "result": result})
+
+    assistant_call = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {"name": "prepare_bill_from_current_message", "arguments": "{}"},
+            }
+        ],
+    }
+    tool_msg = {
+        "role": "tool",
+        "tool_call_id": call_id,
+        "content": json.dumps(result, ensure_ascii=False, default=str)[:12000],
+    }
+    language = _response_language_code((context or {}).get("language_code"))
+    final_answer = ""
+    if (
+        isinstance(result, dict)
+        and result.get("needs_clarification")
+        and result.get("message")
+        and language == "en"
+    ):
+        final_answer = str(result["message"])
+    return {
+        "messages": [*messages, assistant_call, tool_msg],
+        "tool_outputs": outputs,
+        "tool_calls": [],
+        "tool_rounds": int(state.get("tool_rounds", 0)) + 1,
+        "final_answer": final_answer,
+    }
+
+
+def _route_after_start(state: AgentState) -> str:
+    context = state.get("context") or {}
+    available_names = {
+        item.get("function", {}).get("name")
+        for item in (state.get("tool_definitions") or TOOL_DEFINITIONS)
+        if isinstance(item, dict)
+    }
+    if (
+        int(state.get("tool_rounds", 0)) == 0
+        and context.get("allow_actions", True)
+        and "prepare_bill_from_current_message" in available_names
+        and _forced_action_tool(state) == "prepare_bill_from_current_message"
+    ):
+        return "fast_action_dispatch"
+    return "call_model"
+
+
+def _route_after_fast_dispatch(state: AgentState) -> str:
+    if _successful_pending_action(state.get("tool_outputs", [])) or state.get("final_answer"):
+        return END
+    return "call_model"
+
+
 def _route_after_model(state: AgentState) -> str:
     if state.get("tool_calls") and int(state.get("tool_rounds", 0)) < MAX_TOOL_ROUNDS:
         return "execute_tools"
@@ -648,9 +721,19 @@ def _route_after_model(state: AgentState) -> str:
 
 def build_agent_graph():
     graph = StateGraph(AgentState)
+    graph.add_node("fast_action_dispatch", _fast_action_dispatch)
     graph.add_node("call_model", _call_model)
     graph.add_node("execute_tools", _execute_tools)
-    graph.add_edge(START, "call_model")
+    graph.add_conditional_edges(
+        START,
+        _route_after_start,
+        {"fast_action_dispatch": "fast_action_dispatch", "call_model": "call_model"},
+    )
+    graph.add_conditional_edges(
+        "fast_action_dispatch",
+        _route_after_fast_dispatch,
+        {"call_model": "call_model", END: END},
+    )
     graph.add_conditional_edges(
         "call_model",
         _route_after_model,

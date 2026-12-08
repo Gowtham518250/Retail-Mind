@@ -87,11 +87,14 @@ def _column_is_tenant_parameter(
 def _is_user_id_parameter(node: Any) -> bool:
     if not isinstance(node, exp.Placeholder):
         return False
+    name = str(node.name or node.this or "").strip().casefold()
+    if name == "user_id":
+        return True
     try:
         rendered = node.sql(dialect="postgres").strip().casefold()
     except Exception:
         rendered = str(node.this or "").strip().casefold()
-    return rendered in {":user_id", "user_id"}
+    return rendered in {":user_id", "user_id", "%(user_id)s"}
 
 
 def _condition_guarantees_tenant_scope(

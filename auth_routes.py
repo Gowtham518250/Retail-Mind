@@ -670,7 +670,7 @@ def check_reset_otp(
     db: Session = Depends(get_db),
 ):
     email = request.email.strip().lower()
-    user = db.query(User).filter(User.email.ilike(email)).first()
+    user = db.query(User).filter(func.lower(func.trim(User.email)) == email).first()
     if not user:
         raise HTTPException(status_code=400, detail="Invalid or expired reset OTP")
 
@@ -706,7 +706,7 @@ def verify_reset_otp(
 ):
     """Verify a backend-generated password-reset OTP and reset the user's password."""
     email = request.email.strip().lower()
-    user = db.query(User).filter(User.email.ilike(email)).first()
+    user = db.query(User).filter(func.lower(func.trim(User.email)) == email).first()
     if not user:
         raise HTTPException(status_code=400, detail="Invalid or expired reset OTP")
 
@@ -1091,8 +1091,8 @@ def refresh_token(request: RefreshTokenRequest, db: Session = Depends(get_db)):
             status_code=401,
             detail="Invalid or expired refresh token"
         )
-    except Exception:
-        logger.error(f"Token refresh failed unexpectedly: {e}")
+    except Exception as exc:
+        logger.error("Token refresh failed unexpectedly: %s", type(exc).__name__)
         raise HTTPException(
             status_code=500,
             detail="Internal server error"

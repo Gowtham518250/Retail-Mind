@@ -15,7 +15,6 @@ import json
 import math
 import os
 import logging
-import pandas as pd
 from PIL import Image, ImageOps
 from sqlalchemy.orm import Session
 from sqlalchemy import and_, func, desc, text
@@ -77,7 +76,24 @@ _BARCODE_CACHE_TTL_SECONDS = 6 * 60 * 60
 
 _PRODUCT_IMAGE_SUGGESTION_CACHE: dict[str, tuple[float, list[dict]]] = {}
 _PRODUCT_IMAGE_SUGGESTION_CACHE_TTL_SECONDS = 6 * 60 * 60
+_MAX_IN_MEMORY_CACHE_ENTRIES = 500
 _MAX_PRODUCT_IMAGE_VALUE_LENGTH = 120_000
+
+
+def _cache_set_bounded(cache: dict, key: str, value: Any, ttl_seconds: int) -> None:
+    """Store a cache entry while evicting expired/oldest keys to cap worker RAM."""
+    now = time.time()
+    cache[key] = (now, value)
+    if len(cache) <= _MAX_IN_MEMORY_CACHE_ENTRIES:
+        return
+    expired = [k for k, (ts, _) in list(cache.items()) if now - ts >= ttl_seconds]
+    for k in expired:
+        cache.pop(k, None)
+    while len(cache) > _MAX_IN_MEMORY_CACHE_ENTRIES:
+        oldest_key = next(iter(cache), None)
+        if oldest_key is None:
+            break
+        cache.pop(oldest_key, None)
 
 
 def _normalize_product_image_url(value: Optional[str]) -> Optional[str]:
@@ -171,7 +187,12 @@ async def product_image_suggestions(
         })
         if len(images) >= 8:
             break
-    _PRODUCT_IMAGE_SUGGESTION_CACHE[cache_key] = (time.time(), images)
+    _cache_set_bounded(
+        _PRODUCT_IMAGE_SUGGESTION_CACHE,
+        cache_key,
+        images,
+        _PRODUCT_IMAGE_SUGGESTION_CACHE_TTL_SECONDS,
+    )
     return {"images": images, "cached": False}
 
 # ==================== BARCODE PRODUCT LOOKUP ====================
@@ -298,7 +319,7 @@ def barcode_product_lookup(
             "highest_recorded_price": item.get("highest_recorded_price"),
             "provider": "UPCitemdb",
         }
-        _BARCODE_LOOKUP_CACHE[clean] = (time.time(), result)
+        _cache_set_bounded(_BARCODE_LOOKUP_CACHE, clean, result, _BARCODE_CACHE_TTL_SECONDS)
         return result
 
     except httpx.RequestError:
@@ -416,6 +437,44 @@ def _inventory_import_parse_structured(file_bytes: bytes, suffix: str) -> tuple[
             return columns, rows, truncated
 
         buffer = io.BytesIO(file_bytes)
+        try:
+            import pandas as pd
+        except Exception:
+            pd = None
+
+        if suffix in {".csv", ".txt"} and pd is None:
+            import csv
+
+            decoded_text = file_bytes.decode("utf-8-sig", errors="replace")
+            if suffix == ".txt":
+                sample = decoded_text[:4096]
+                try:
+                    dialect = csv.Sniffer().sniff(sample, delimiters=",\t;|")
+                except csv.Error:
+                    dialect = csv.excel
+                reader = csv.reader(io.StringIO(decoded_text), dialect)
+            else:
+                reader = csv.reader(io.StringIO(decoded_text))
+            all_rows = [row for row in reader]
+            if not all_rows:
+                raise ValueError("The file has no detectable column headers.")
+            columns = [str(col).strip() for col in all_rows[0]]
+            if not any(columns):
+                raise ValueError("The file has no detectable column headers.")
+            data_rows = all_rows[1:]
+            truncated = len(data_rows) > _INVENTORY_IMPORT_MAX_ROWS
+            records = []
+            for raw_row in data_rows[:_INVENTORY_IMPORT_MAX_ROWS]:
+                record = {}
+                for idx, column in enumerate(columns):
+                    value = raw_row[idx] if idx < len(raw_row) else ""
+                    record[column] = "" if value is None else str(value).strip()
+                records.append(record)
+            return columns, records, truncated
+
+        if pd is None:
+            raise ImportError("pandas is required to read Excel workbooks.")
+
         if suffix == ".csv":
             frame = pd.read_csv(buffer, dtype=str, keep_default_na=False, nrows=_INVENTORY_IMPORT_MAX_ROWS + 1)
         elif suffix in {".xlsx", ".xls"}:
@@ -2899,7 +2958,7 @@ async def _voice_billing_translate_search_query(
                     "stream": False,
                 },
             )
-            if response.status_code == 429:
+            if getattr(response, "status_code", None) == 429:
                 raise HTTPException(status_code=429, detail="Groq voice translation is busy. Please retry.")
             response.raise_for_status()
             provider_payload = response.json()

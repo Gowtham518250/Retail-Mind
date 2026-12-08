@@ -24,5 +24,5 @@ def test_owner_online_settings_routes_exist():
         (getattr(route, "path", ""), tuple(sorted(getattr(route, "methods", set()))))
         for route in router.routes
     }
-    assert any(path == "/online-settings" and "GET" in methods for path, methods in routes)
-    assert any(path == "/online-settings" and "PUT" in methods for path, methods in routes)
+    assert any(path == "/api/shop/online-settings" and "GET" in methods for path, methods in routes)
+    assert any(path == "/api/shop/online-settings" and "PUT" in methods for path, methods in routes)

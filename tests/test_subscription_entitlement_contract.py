@@ -47,9 +47,11 @@ def test_existing_single_feature_access_endpoint_remains_available():
 
 
 def test_ai_quota_middleware_uses_allowlisted_business_daily_limit():
-    source = inspect.getsource(__import__(
-        "subscription_quota_middleware"
-    ).SubscriptionAIQuotaMiddleware.dispatch)
-    assert "get_business_default_entitlement(db, shop_id)" in source
-    assert 'limit = int(business_default["daily_ai_query_limit"])' in source
-    assert "FROM rm_shop_subscriptions s" in source
+    mod = __import__("subscription_quota_middleware")
+    dispatch_source = inspect.getsource(mod.SubscriptionAIQuotaMiddleware.dispatch)
+    reserve_source = inspect.getsource(mod._reserve_ai_quota_slot)
+    combined_source = dispatch_source + "\n" + reserve_source
+    assert "_reserve_ai_quota_slot" in dispatch_source
+    assert "get_business_default_entitlement(db, shop_id)" in combined_source
+    assert 'limit = int(business_default["daily_ai_query_limit"])' in combined_source
+    assert "FROM rm_shop_subscriptions s" in combined_source
