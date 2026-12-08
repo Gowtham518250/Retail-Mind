@@ -242,9 +242,12 @@ def login_user(
         # Store refresh token (rotation)
         _store_refresh_token(db, user.id, refresh_token)
         
-        # Create session token
+        # Create the access-session link and persist both token records before
+        # returning. The shared auth dependency rejects tracked JWTs without an
+        # active SessionToken row.
         _create_session_token(db, user.id, access_token, refresh_token)
-        
+        db.commit()
+
         logger.info("User logged in: user_id=%s", user.id)
         
         return LoginResponse(
@@ -258,7 +261,8 @@ def login_user(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Login failed: {e}")
+        db.rollback()
+        logger.error("Login failed: %s", type(e).__name__)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Login failed"
@@ -279,7 +283,7 @@ def refresh_token(
         refresh_token_record = db.query(RefreshToken).filter(
             RefreshToken.token == token_request.refresh_token,
             RefreshToken.is_valid == True
-        ).first()
+        ).with_for_update().first()
         
         if not refresh_token_record:
             raise HTTPException(
@@ -297,7 +301,9 @@ def refresh_token(
             )
         
         # Get user
-        user = db.query(User).filter(User.id == refresh_token_record.user_id).first()
+        user = db.query(User).filter(
+            User.id == refresh_token_record.user_id
+        ).with_for_update().first()
         if not user or not user.is_active:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -320,8 +326,16 @@ def refresh_token(
         # Store new refresh token
         _store_refresh_token(db, user.id, new_refresh_token)
         
-        # Update session token
-        _update_session_token(db, user.id, new_access_token, new_refresh_token)
+        # Rotate only the session linked to the refresh token being consumed.
+        # Never replace an arbitrary active session for this user: that could
+        # overwrite a different device's access token.
+        _update_session_token(
+            db,
+            user.id,
+            new_access_token,
+            new_refresh_token,
+            previous_refresh_token_id=refresh_token_record.id,
+        )
         
         db.commit()
         
@@ -360,15 +374,21 @@ def logout_user(
         
         if session:
             session.is_active = False
+            if session.refresh_token_id:
+                db.query(RefreshToken).filter(
+                    RefreshToken.id == session.refresh_token_id,
+                    RefreshToken.is_valid == True,
+                ).update({"is_valid": False}, synchronize_session=False)
             db.commit()
-        
+
         return LogoutResponse(
             message="Logged out successfully",
-            logged_out_devices=1
+            logged_out_devices=1 if session else 0
         )
-        
+
     except Exception as e:
-        logger.error(f"Logout failed: {e}")
+        db.rollback()
+        logger.error("Logout failed: %s", type(e).__name__)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Logout failed"
@@ -534,24 +554,35 @@ def _create_session_token(db: Session, user_id: int, access_token: str, refresh_
     db.add(session_token)
 
 
-def _update_session_token(db: Session, user_id: int, new_access_token: str, new_refresh_token: str):
-    """Update session token with new tokens"""
-    # Get refresh token record
+def _update_session_token(
+    db: Session,
+    user_id: int,
+    new_access_token: str,
+    new_refresh_token: str,
+    previous_refresh_token_id: int,
+):
+    """Rotate the exact device session associated with the consumed refresh token."""
     refresh_record = db.query(RefreshToken).filter(
-        RefreshToken.token == new_refresh_token
+        RefreshToken.token == new_refresh_token,
+        RefreshToken.user_id == user_id,
     ).first()
-    
-    # Update existing session or create new one
+    if refresh_record is None:
+        raise ValueError("New refresh token was not persisted.")
+
     session = db.query(SessionToken).filter(
         SessionToken.user_id == user_id,
-        SessionToken.is_active == True
-    ).first()
-    
+        SessionToken.refresh_token_id == previous_refresh_token_id,
+        SessionToken.is_active == True,
+    ).with_for_update().first()
+
     if session:
         session.access_token = new_access_token
-        session.refresh_token_id = refresh_record.id if refresh_record else None
+        session.refresh_token_id = refresh_record.id
         session.last_activity = datetime.utcnow()
     else:
+        # Compatibility for refresh records from older clients that were never
+        # linked to a session row. Create a new session instead of hijacking a
+        # different active device session.
         _create_session_token(db, user_id, new_access_token, new_refresh_token)
 
 

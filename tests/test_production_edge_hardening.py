@@ -134,3 +134,35 @@ def test_fallback_procfile_uses_the_hardened_production_entrypoint():
     procfile = source("Procfile")
     assert "production_app:app" in procfile
     assert "uvicorn app:api" not in procfile
+
+
+def test_hardened_login_commits_persisted_access_session():
+    auth_source = source("auth_hardening_service.py")
+    login = auth_source.split('def login_user', 1)[1].split(
+        '@router.post("/refresh"', 1
+    )[0]
+    assert "_store_refresh_token(db, user.id, refresh_token)" in login
+    assert "_create_session_token(db, user.id, access_token, refresh_token)" in login
+    assert login.index("_create_session_token") < login.index("db.commit()")
+
+
+def test_hardened_refresh_rotates_only_the_matching_device_session():
+    auth_source = source("auth_hardening_service.py")
+    refresh = auth_source.split('def refresh_token(', 1)[1].split(
+        '@router.post("/logout"', 1
+    )[0]
+    helper = auth_source.split("def _update_session_token(", 1)[1]
+    assert "with_for_update()" in refresh
+    assert "previous_refresh_token_id=refresh_token_record.id" in refresh
+    assert "SessionToken.refresh_token_id == previous_refresh_token_id" in helper
+    assert "SessionToken.user_id == user_id" in helper
+
+
+def test_hardened_single_device_logout_revokes_its_refresh_token():
+    auth_source = source("auth_hardening_service.py")
+    logout = auth_source.split('def logout_user(', 1)[1].split(
+        '@router.post("/logout-all"', 1
+    )[0]
+    assert "session.refresh_token_id" in logout
+    assert '"is_valid": False' in logout
+    assert "db.commit()" in logout
