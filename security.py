@@ -111,11 +111,16 @@ def decode_token(token: str) -> dict:
         )
 
 def _validated_access_user_id(payload: dict) -> int:
-    """Validate the subject and reject refresh tokens at access-token boundaries."""
-    if payload.get("type") == "refresh":
+    """Validate the subject and require an access-token purpose.
+
+    Missing type is accepted only for short-lived pre-hardening access tokens.
+    Explicit refresh, realtime, and unknown-purpose JWTs are never API credentials.
+    """
+    token_type = payload.get("type")
+    if token_type not in (None, "access"):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Refresh token cannot be used as an access token.",
+            detail="Invalid token type. An access token is required.",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
@@ -144,7 +149,7 @@ def _require_active_access_session(
     payload: dict,
     user_id: int,
     role: str,
-) -> None:
+) -> Optional[int]:
     """Reject revoked tracked owner/worker access tokens.
 
     Access JWTs issued before session persistence have no jti and remain valid
@@ -153,7 +158,7 @@ def _require_active_access_session(
     reset deactivate that row.
     """
     if role not in {ROLE_OWNER, ROLE_WORKER} or not payload.get("jti"):
-        return
+        return None
     if db is None or not hasattr(db, "query"):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -187,6 +192,7 @@ def _require_active_access_session(
             detail="Access session has been revoked or is no longer active.",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    return int(active_session[0])
 
 
 def get_current_user(
@@ -226,10 +232,45 @@ def get_current_user_dict(
             detail="Invalid or missing token role.",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    _require_active_access_session(
+    session_id = _require_active_access_session(
         db, credentials.credentials, payload, user_id, role
     )
-    return {"user_id": user_id, "role": role, "payload": payload}
+
+    # Customer identities live in a separate table. Account activity and
+    # auth_version are checked on every protected request to revoke old tokens.
+    customer_auth_version = None
+    if role == ROLE_CUSTOMER:
+        if db is None or not hasattr(db, "query"):
+            raise HTTPException(status_code=401, detail="Customer session cannot be validated.")
+        from models import OnlineCustomerAuth
+        customer = db.query(OnlineCustomerAuth).filter(
+            OnlineCustomerAuth.id == user_id,
+        ).first()
+        if not customer or not customer.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Customer account is no longer active.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        try:
+            token_version = int(payload.get("auth_version", 1))
+            customer_auth_version = int(customer.auth_version or 1)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=401, detail="Invalid customer session version.")
+        if token_version != customer_auth_version:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Customer session has been revoked. Please sign in again.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+    return {
+        "user_id": user_id,
+        "role": role,
+        "payload": payload,
+        "session_id": session_id,
+        "auth_version": customer_auth_version,
+    }
 
 # =====================
 # RBAC GUARDS
