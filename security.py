@@ -13,6 +13,7 @@ import os
 import re
 import time
 import hashlib
+import secrets
 from typing import Optional
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -74,10 +75,16 @@ def create_access_token_simple(data: dict) -> str:
     return create_access_token(data)
 
 def create_refresh_token(user_id: int, role: str) -> str:
-    """Create a long-lived refresh token"""
-    data = {"sub": str(user_id), "role": role, "type": "refresh"}
-    expire = datetime.now(timezone.utc) + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
-    data.update({"exp": expire})
+    """Create a unique, single-use refresh JWT; its token row is persisted by auth flows."""
+    data = {
+        "sub": str(user_id),
+        "role": role,
+        "type": "refresh",
+        "jti": secrets.token_urlsafe(32),
+    }
+    now = datetime.now(timezone.utc)
+    expire = now + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
+    data.update({"iat": now, "exp": expire})
     return jwt.encode(data, SECRET_KEY, algorithm=ALGORITHM)
 
 # =====================

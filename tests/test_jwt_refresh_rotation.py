@@ -1,0 +1,125 @@
+"""Regression tests for persisted single-use JWT refresh sessions."""
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from fastapi import HTTPException
+
+from db import sessionLocal
+from models import User, RefreshToken, SessionToken
+from security import (
+    SECRET_KEY, ALGORITHM, REFRESH_TOKEN_EXPIRE_DAYS,
+    hash_password, create_access_token, create_refresh_token,
+)
+from jwt_session_service import persist_jwt_session, rotate_jwt_refresh_token
+from session_service import SessionService
+
+
+def _create_test_user(db):
+    suffix = uuid.uuid4().hex
+    user = User(
+        user_name="JWT Rotation Test",
+        email=f"jwt-rotation-{suffix}@example.com",
+        password=hash_password("TestPassword123!"),
+        user_type="OWNER",
+        is_active=True,
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return user
+
+
+def _cleanup_user(db, user_id):
+    db.query(SessionToken).filter(SessionToken.user_id == user_id).delete(synchronize_session=False)
+    db.query(RefreshToken).filter(RefreshToken.user_id == user_id).delete(synchronize_session=False)
+    db.query(User).filter(User.id == user_id).delete(synchronize_session=False)
+    db.commit()
+
+
+def _issue_access(user_id):
+    return create_access_token(
+        data={"sub": str(user_id), "role": "OWNER", "user_type": "OWNER"}
+    )
+
+
+def test_jwt_refresh_token_rotates_once_and_persists_replacement():
+    db = sessionLocal()
+    user = _create_test_user(db)
+    old_access = _issue_access(user.id)
+    old_refresh = create_refresh_token(user.id, "OWNER")
+    try:
+        persist_jwt_session(db, user.id, old_access, old_refresh, "test-device")
+        db.commit()
+
+        result = rotate_jwt_refresh_token(db, old_refresh)
+        db.commit()
+
+        old_row = db.query(RefreshToken).filter(RefreshToken.token == old_refresh).one()
+        new_row = db.query(RefreshToken).filter(
+            RefreshToken.token == result["refresh_token"]
+        ).one()
+        assert old_row.is_valid is False
+        assert new_row.is_valid is True
+
+        with pytest.raises(HTTPException) as error:
+            rotate_jwt_refresh_token(db, old_refresh)
+        assert error.value.status_code == 401
+        db.rollback()
+    finally:
+        _cleanup_user(db, user.id)
+        db.close()
+
+
+def test_untracked_legacy_jwt_is_upgraded_once_then_replay_is_rejected():
+    import jwt
+
+    db = sessionLocal()
+    user = _create_test_user(db)
+    legacy_token = jwt.encode(
+        {
+            "sub": str(user.id),
+            "role": "OWNER",
+            "type": "refresh",
+            "exp": datetime.now(timezone.utc) + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS),
+        },
+        SECRET_KEY,
+        algorithm=ALGORITHM,
+    )
+    try:
+        result = rotate_jwt_refresh_token(db, legacy_token)
+        db.commit()
+        tombstone = db.query(RefreshToken).filter(
+            RefreshToken.token == legacy_token
+        ).one()
+        assert tombstone.is_valid is False
+        assert result["refresh_token"]
+
+        with pytest.raises(HTTPException) as error:
+            rotate_jwt_refresh_token(db, legacy_token)
+        assert error.value.status_code == 401
+        db.rollback()
+    finally:
+        _cleanup_user(db, user.id)
+        db.close()
+
+
+def test_logout_all_revokes_persisted_refresh_sessions():
+    db = sessionLocal()
+    user = _create_test_user(db)
+    access = _issue_access(user.id)
+    refresh = create_refresh_token(user.id, "OWNER")
+    try:
+        persist_jwt_session(db, user.id, access, refresh, "test-device")
+        db.commit()
+        count = SessionService.logout_all_devices(db, user.id)
+        assert count == 1
+        row = db.query(RefreshToken).filter(RefreshToken.token == refresh).one()
+        assert row.is_valid is False
+        with pytest.raises(HTTPException) as error:
+            rotate_jwt_refresh_token(db, refresh)
+        assert error.value.status_code == 401
+        db.rollback()
+    finally:
+        _cleanup_user(db, user.id)
+        db.close()

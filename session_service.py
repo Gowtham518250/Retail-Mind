@@ -181,6 +181,10 @@ class SessionService:
             session = db.query(SessionToken).filter_by(access_token=access_token).first()
             if session:
                 session.is_active = False
+                if session.refresh_token_id:
+                    db.query(RefreshToken).filter(
+                        RefreshToken.id == session.refresh_token_id
+                    ).update({"is_valid": False}, synchronize_session=False)
                 db.commit()
                 logger.info(f"User logged out successfully for token: {access_token[:10]}...")
                 return True
@@ -202,6 +206,11 @@ class SessionService:
             count = len(sessions)
             for session in sessions:
                 session.is_active = False
+            # Revoke all persisted refresh tokens, including inactive sessions.
+            db.query(RefreshToken).filter(
+                RefreshToken.user_id == user_id,
+                RefreshToken.is_valid == True,
+            ).update({"is_valid": False}, synchronize_session=False)
             db.commit()
             logger.info(f"Logged out from {count} devices for user {user_id}")
             return count

@@ -10,6 +10,7 @@ import requests
 from db import get_db
 from models import User, ShopProfile, Worker, EmailOtpChallenge
 from security import hash_password, verify_password, create_access_token, create_refresh_token, ROLE_OWNER, VALID_ROLES, get_current_user, check_login_lockout, record_login_failure, record_login_success
+from jwt_session_service import persist_jwt_session, rotate_jwt_refresh_token
 from email_notifications import EmailNotificationService
 from rate_limiter import rate_limit_endpoint, get_client_ip, ip_rate_limiter
 import random
@@ -142,6 +143,7 @@ def register(user: UserCreate, background_tasks: BackgroundTasks, db: Session = 
     # Match the login response contract so newly registered users can refresh
     # their session without being forced to log in again after access-token expiry.
     refresh_token = create_refresh_token(new_user.id, new_user.user_type)
+    persist_jwt_session(db, new_user.id, access_token, refresh_token, device_id="registration")
 
     registered_profile = (
         db.query(ShopProfile)
@@ -884,6 +886,7 @@ def google_login(data: GoogleLoginRequest, request: Request, db: Session = Depen
         data={"sub": str(db_user.id), "role": user_role, "user_type": user_role}
     )
     refresh_token = create_refresh_token(db_user.id, user_role)
+    persist_jwt_session(db, db_user.id, access_token, refresh_token, device_id="google-login")
 
     return {
         "msg": "Google sign-in successful",
@@ -999,6 +1002,7 @@ def login(user: UserLogin, request: Request, db: Session = Depends(get_db)):
         # Create refresh token for secure token renewal
         from security import create_refresh_token
         refresh_token = create_refresh_token(db_user.id, user_role)
+        persist_jwt_session(db, db_user.id, access_token, refresh_token, device_id="password-login")
 
         return {
             "access_token": access_token,
@@ -1028,75 +1032,15 @@ def login(user: UserLogin, request: Request, db: Session = Depends(get_db)):
 
 @router.post("/refresh")
 def refresh_token(request: RefreshTokenRequest, db: Session = Depends(get_db)):
-    """
-    Refresh access token using refresh token.
-    This implements secure token renewal without requiring re-login.
-    """
+    """Rotate a persisted refresh token exactly once and issue a new session pair."""
     try:
-        from security import decode_token, create_access_token, create_refresh_token
-        
-        # Decode refresh token
-        payload = decode_token(request.refresh_token)
-        
-        # Validate it's a refresh token
-        if payload.get("type") != "refresh":
-            raise HTTPException(
-                status_code=401,
-                detail="Invalid token type. Expected refresh token."
-            )
-        
-        # Validate subject, then load current account permissions from the DB.
-        try:
-            user_id = int(payload.get("sub"))
-        except (TypeError, ValueError):
-            raise HTTPException(status_code=401, detail="Invalid refresh token subject")
-        if user_id <= 0:
-            raise HTTPException(status_code=401, detail="Invalid refresh token subject")
-
-        # Verify user still exists and is active.
-        db_user = db.query(User).filter(User.id == user_id).first()
-        if not db_user or not db_user.is_active:
-            raise HTTPException(
-                status_code=401,
-                detail="User not found or inactive"
-            )
-
-        # Never carry stale privileges from the refresh JWT. Current DB role is
-        # authoritative and only recognized application roles may be renewed.
-        from security import VALID_ROLES
-        role = str(getattr(db_user, "user_type", None) or "").strip().upper()
-        if role not in VALID_ROLES:
-            raise HTTPException(status_code=401, detail="Account role is invalid.")
-
-        # Create access and rotated refresh tokens using the current DB role.
-        new_access_token = create_access_token(
-            data={"sub": str(db_user.id), "role": role, "user_type": role}
-        )
-        new_refresh_token = create_refresh_token(db_user.id, role)
-        
-        return {
-            "access_token": new_access_token,
-            "refresh_token": new_refresh_token,
-            "token_type": "bearer",
-            "role": role,
-            "user_type": role,
-            "user_id": db_user.id
-        }
-        
+        return rotate_jwt_refresh_token(db, request.refresh_token)
     except HTTPException:
         raise
-    except JWTError:
-        # Avoid logging token contents or detailed validation failures.
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid or expired refresh token"
-        )
     except Exception as exc:
+        db.rollback()
         logger.error("Token refresh failed unexpectedly: %s", type(exc).__name__)
-        raise HTTPException(
-            status_code=500,
-            detail="Internal server error"
-        )
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 class FCMTokenRequest(BaseModel):
