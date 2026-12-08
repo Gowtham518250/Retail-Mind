@@ -605,7 +605,7 @@ def register_customer(
     # to the same customer_id instead of being lost from order history.
     existing_phone = db.query(OnlineCustomerAuth).filter(
         OnlineCustomerAuth.phone == data.phone
-    ).first()
+    ).with_for_update().first()
 
     if existing_phone:
         if existing_phone.is_active:
@@ -635,9 +635,7 @@ def register_customer(
         except Exception as exc:
             logger.warning("Guest customer claim phone verification failed (%s)", type(exc).__name__)
             raise HTTPException(status_code=401, detail="Phone verification token is invalid or expired.")
-        verified_digits = "".join(ch for ch in decoded_phone if ch.isdigit())
-        registration_digits = "".join(ch for ch in str(data.phone) if ch.isdigit())
-        if len(registration_digits) < 10 or not verified_digits.endswith(registration_digits):
+        if not _guest_phone_matches_verified(data.phone, decoded_phone):
             raise HTTPException(
                 status_code=403,
                 detail="Verified phone number does not match the guest account.",
@@ -648,6 +646,9 @@ def register_customer(
         existing_phone.city = data.city
         existing_phone.address = data.address
         existing_phone.password = hash_password(data.password)
+        # A guest placeholder may have a previously issued token from an earlier
+        # account state. Bump the version before reactivating it.
+        existing_phone.auth_version = int(existing_phone.auth_version or 1) + 1
         existing_phone.is_active = True
         customer = existing_phone
     else:
