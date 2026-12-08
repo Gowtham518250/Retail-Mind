@@ -277,3 +277,27 @@ def test_legacy_opaque_refresh_token_rotates_to_tracked_jwt_session():
     finally:
         _cleanup_user(db, user.id)
         db.close()
+
+
+def test_deactivated_user_cannot_use_an_active_tracked_access_jwt():
+    db = sessionLocal()
+    user = _create_test_user(db)
+    access = _issue_access(user.id)
+    refresh = create_refresh_token(user.id, "OWNER")
+    credentials = HTTPAuthorizationCredentials(
+        scheme="Bearer",
+        credentials=access,
+    )
+    try:
+        persist_jwt_session(db, user.id, access, refresh, "test-device")
+        db.commit()
+
+        user.is_active = False
+        db.commit()
+
+        with pytest.raises(HTTPException) as error:
+            security.get_current_user_dict(credentials, db=db)
+        assert error.value.status_code == 401
+    finally:
+        _cleanup_user(db, user.id)
+        db.close()

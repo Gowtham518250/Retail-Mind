@@ -161,14 +161,20 @@ def _require_active_access_session(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    from models import SessionToken
+    from models import SessionToken, User
 
     try:
-        active_session = db.query(SessionToken.id).filter(
-            SessionToken.user_id == user_id,
-            SessionToken.access_token == access_token,
-            SessionToken.is_active == True,
-        ).first()
+        active_session = (
+            db.query(SessionToken.id)
+            .join(User, User.id == SessionToken.user_id)
+            .filter(
+                SessionToken.user_id == user_id,
+                SessionToken.access_token == access_token,
+                SessionToken.is_active == True,
+                User.is_active == True,
+            )
+            .first()
+        )
     except Exception:
         logger.exception("Unable to validate tracked access session")
         raise HTTPException(
