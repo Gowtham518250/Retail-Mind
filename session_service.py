@@ -12,15 +12,11 @@ from datetime_utils import is_before_utc
 import secrets
 import json
 import logging
-import threading
 from fastapi import HTTPException
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 logger = logging.getLogger(__name__)
 
-# A bounded in-process guard avoids attacker-controlled per-token lock allocation.
-# PostgreSQL SELECT FOR UPDATE below remains the cross-process authority.
-_legacy_refresh_lock = threading.Lock()
 
 @contextmanager
 def transaction_handler(db: Session, operation_name: str):
@@ -106,9 +102,9 @@ class SessionService:
             return {"error": "Invalid refresh token"}
 
         try:
-            # The global lock is bounded; the database row lock protects tokens
-            # across application instances.
-            with _legacy_refresh_lock:
+            # The database row lock serializes reuse of this specific refresh
+            # token without blocking unrelated customers' refresh requests.
+            with nullcontext():
                 token_record = (
                     db.query(RefreshToken)
                     .filter(
