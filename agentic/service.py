@@ -128,17 +128,15 @@ async def run_chat_turn(
     # Keep only recent owner-authored turns as optional bill context. Assistant
     # messages are deliberately excluded so an earlier model suggestion can
     # never become a user-confirmed product, quantity or price.
-    cutoff = datetime.utcnow() - timedelta(minutes=10)
     recent_user_messages = []
     history = []
     for row in history_rows:
         history.append({"role": row["role"], "content": row["content"]})
-        created_at = row.get("created_at")
-        if isinstance(created_at, datetime):
-            if created_at.tzinfo is not None:
-                created_at = created_at.astimezone(timezone.utc).replace(tzinfo=None)
-            if row["role"] == "user" and created_at >= cutoff:
-                recent_user_messages.append(row["content"][:1200])
+        # Use only owner-authored messages, bounded by _message_history's
+        # recent-turn limit. A pause of more than ten minutes must not erase
+        # the product/quantity/price context for a direct follow-up.
+        if row["role"] == "user":
+            recent_user_messages.append(row["content"][:1200])
 
     # End the read transaction before calling Groq. Tool executions open their
     # own short transactions and commit their audit/action records individually.
@@ -178,7 +176,45 @@ async def run_chat_turn(
         "recent_user_messages": recent_user_messages[-5:],
     }
 
-    result = await invoke_agent(messages, context, allow_actions=allow_actions)
+    # Persist the incoming owner message before the external LLM call. If the
+    # provider times out or returns an error, the request still remains visible
+    # in chat history instead of being rolled back with the failed response.
+    db.add(AgentMessage(
+        conversation_id=conversation_id,
+        user_id=shop_id,
+        role="user",
+        content=clean_message,
+    ))
+    conversation.updated_at = _utcnow()
+    db.commit()
+
+    try:
+        result = await invoke_agent(messages, context, allow_actions=allow_actions)
+    except Exception:
+        # Record a visible failure turn without exposing provider diagnostics.
+        # Tool code may have rolled the session back, so start a fresh transaction.
+        db.rollback()
+        try:
+            fresh_conversation = db.query(AgentConversation).filter(
+                AgentConversation.id == conversation_id,
+                AgentConversation.user_id == shop_id,
+            ).first()
+            if fresh_conversation:
+                fresh_conversation.updated_at = _utcnow()
+            db.add(AgentMessage(
+                conversation_id=conversation_id,
+                user_id=shop_id,
+                role="assistant",
+                content=(
+                    "I couldn't complete this reply because the assistant service "
+                    "is temporarily unavailable. Your message is saved; please try again."
+                ),
+            ))
+            db.commit()
+        except Exception:
+            db.rollback()
+        raise
+
     answer = str(result.get("answer") or "").strip()[:6000]
     if not answer:
         answer = "I could not complete that request. Please try again."
@@ -186,16 +222,11 @@ async def run_chat_turn(
     db.add(AgentMessage(
         conversation_id=conversation_id,
         user_id=shop_id,
-        role="user",
-        content=clean_message,
-    ))
-    db.add(AgentMessage(
-        conversation_id=conversation_id,
-        user_id=shop_id,
         role="assistant",
         content=answer,
     ))
     conversation.updated_at = _utcnow()
+    db.commit()
 
     pending_actions = []
     for output in result.get("tool_outputs", []):
