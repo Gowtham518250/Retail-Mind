@@ -77,9 +77,11 @@ def test_fractional_stock_is_preserved_and_limit_applied():
     assert rows[0]["suggested_reorder_quantity"] == 1.4
 
 
-def test_zero_purchase_price_is_a_known_zero_cost():
-    rows = _rank([_product(1, "Free sample", 0, 5, price="0.00")], {})
-    assert rows[0]["estimated_cost"] == 0.0
+def test_zero_purchase_price_is_treated_as_unconfigured_cost():
+    # The Product model defaults purchase_price to zero, so it is not a reliable
+    # signal that the shop explicitly purchases this product for free.
+    rows = _rank([_product(1, "Unknown cost", 0, 5, price="0.00")], {})
+    assert rows[0]["estimated_cost"] is None
 
 
 def test_missing_purchase_price_has_no_cost_estimate():
