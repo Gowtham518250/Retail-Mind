@@ -173,7 +173,8 @@ def test_owner_context_routes_extract_numeric_shop_id():
 def test_legacy_refresh_lock_is_bounded_and_refresh_is_rate_limited():
     service = read_source("session_service.py")
     routes = read_source("session_routes.py")
-    assert "_legacy_refresh_lock = threading.Lock()" in service
+    assert "with nullcontext():" in service
+    assert ".with_for_update(of=RefreshToken)" in service
     assert "_token_refresh_locks" not in service
     refresh = function_block(
         routes,
