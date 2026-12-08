@@ -480,6 +480,10 @@ def _route_after_tools(state: AgentState) -> str:
     # provider round-trip or let the model rewrite amounts from the preview.
     if _successful_pending_action(state.get("tool_outputs", [])):
         return END
+    # A grounded tool clarification is already the correct follow-up. A second
+    # LLM pass often asks for fields the owner has already supplied.
+    if state.get("final_answer"):
+        return END
     return "call_model"
 
 
@@ -628,6 +632,7 @@ async def _execute_tools(state: AgentState) -> dict[str, Any]:
         for item in (state.get("tool_definitions") or TOOL_DEFINITIONS)
     }
 
+    final_answer = ""
     for call in calls:
         if call.get("name") not in available_names:
             result = {
@@ -649,11 +654,21 @@ async def _execute_tools(state: AgentState) -> dict[str, Any]:
             # One confirmed-preview operation per turn; the UI receives the exact
             # action hash and preview from the tool result.
             break
+        if (
+            isinstance(result, dict)
+            and result.get("needs_clarification")
+            and result.get("message")
+        ):
+            # This is a tool-grounded missing field. Return it directly instead
+            # of asking the LLM to invent or repeat clarification questions.
+            final_answer = str(result["message"])[:1200]
+            break
     return {
         "messages": messages,
         "tool_outputs": outputs,
         "tool_calls": [],
         "tool_rounds": int(state.get("tool_rounds", 0)) + 1,
+        "final_answer": final_answer,
     }
 
 
@@ -682,7 +697,6 @@ async def _fast_action_dispatch(state: AgentState) -> dict[str, Any]:
         "tool_call_id": call_id,
         "content": json.dumps(result, ensure_ascii=False, default=str)[:12000],
     }
-    language = _response_language_code((context or {}).get("language_code"))
     final_answer = ""
     if (
         isinstance(result, dict)
