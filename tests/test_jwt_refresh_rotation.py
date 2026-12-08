@@ -123,3 +123,10 @@ def test_logout_all_revokes_persisted_refresh_sessions():
     finally:
         _cleanup_user(db, user.id)
         db.close()
+
+
+def test_access_tokens_are_unique_when_issued_in_the_same_second():
+    payload = {"sub": "999", "role": "OWNER", "user_type": "OWNER"}
+    first = create_access_token(payload)
+    second = create_access_token(payload)
+    assert first != second
