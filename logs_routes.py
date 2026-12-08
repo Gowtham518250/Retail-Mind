@@ -17,8 +17,8 @@ import json
 from typing import Any, Optional
 import logging
 
-from fastapi import APIRouter, Depends
-from pydantic import BaseModel, Field, field_validator
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, Field, field_validator, ValidationError
 
 from db import get_db, Base
 from security import check_rate_limit
@@ -80,15 +80,35 @@ class ClientLogEntry(Base):
 
 
 @router.post("/ingest")
-def ingest_logs(
-    batch: ClientLogBatch,
+async def ingest_logs(
+    request: Request,
     db: OrmSession = Depends(get_db),
     _rl: None = Depends(check_rate_limit),
 ):
     """
-    Accept a batch of client-side logs. Use the standard request-scoped DB
-    dependency so session cleanup and rollback are handled consistently.
+    Read at most 64 KB before Pydantic validation so even chunked requests
+    cannot force the API to buffer unbounded unauthenticated telemetry.
     """
+    max_body_bytes = 64 * 1024
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > max_body_bytes:
+                raise HTTPException(status_code=413, detail="Telemetry batch exceeds the 64 KB limit.")
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length header.")
+
+    raw_body = bytearray()
+    async for chunk in request.stream():
+        raw_body.extend(chunk)
+        if len(raw_body) > max_body_bytes:
+            raise HTTPException(status_code=413, detail="Telemetry batch exceeds the 64 KB limit.")
+
+    try:
+        batch = ClientLogBatch.model_validate_json(bytes(raw_body))
+    except ValidationError:
+        raise HTTPException(status_code=422, detail="Invalid telemetry payload.")
+
     try:
         entry = ClientLogEntry(
             session_id=batch.session_id,
