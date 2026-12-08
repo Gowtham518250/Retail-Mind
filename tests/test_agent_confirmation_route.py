@@ -191,7 +191,7 @@ def test_failed_invoice_validation_can_be_retried_without_duplicate_invoice(monk
 
     def fake_verification(_db, *, shop_id, action):
         verify_calls["count"] += 1
-        return None if verify_calls["count"] == 1 else verified
+        return None if verify_calls["count"] <= 2 else verified
 
     created = []
     monkeypatch.setattr(service, "_invoice_verification", fake_verification)
