@@ -190,7 +190,7 @@ async def run_chat_turn(
 
     try:
         result = await invoke_agent(messages, context, allow_actions=allow_actions)
-    except Exception:
+    except Exception as exc:
         # Record a visible failure turn without exposing provider diagnostics.
         # Tool code may have rolled the session back, so start a fresh transaction.
         db.rollback()
