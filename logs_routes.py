@@ -100,9 +100,9 @@ async def ingest_logs(
 
     raw_body = bytearray()
     async for chunk in request.stream():
-        raw_body.extend(chunk)
-        if len(raw_body) > max_body_bytes:
+        if len(raw_body) + len(chunk) > max_body_bytes:
             raise HTTPException(status_code=413, detail="Telemetry batch exceeds the 64 KB limit.")
+        raw_body.extend(chunk)
 
     try:
         batch = ClientLogBatch.model_validate_json(bytes(raw_body))
