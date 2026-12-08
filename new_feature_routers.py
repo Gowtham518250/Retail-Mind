@@ -681,8 +681,9 @@ def verify_data_integrity(user_id: int = Depends(check_current_user), db: Sessio
             "integrity_issues": issues,
             "issue_count": len(issues)
         }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        logger.exception("Shop data integrity check failed for user_id=%s", user_id)
+        raise HTTPException(status_code=500, detail="Unable to complete the data integrity check.")
 
 # ==========================================
 # BATCH SYNC ENDPOINTS (for app resilience)
