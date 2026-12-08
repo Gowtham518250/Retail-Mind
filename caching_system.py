@@ -6,17 +6,30 @@ Redis-based caching with TTL, invalidation, and cache warming
 import redis
 import json
 import os
-from datetime import timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Optional, Any, List
 from functools import wraps
 import hashlib
-import pickle
 import logging
+from decimal import Decimal
+from enum import Enum
 import threading
 import time
 from fastapi import APIRouter, Depends
 
 logger = logging.getLogger(__name__)
+
+
+def _cache_json_default(value):
+    """Serialize common scalar types without executable cache formats."""
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, (datetime, date, time)):
+        return value.isoformat()
+    if isinstance(value, Enum):
+        return value.value
+    raise TypeError(f"Unsupported cache value type: {type(value).__name__}")
+
 
 from security import get_current_user
 from db import get_db
@@ -142,7 +155,8 @@ class CacheManager:
             try:
                 return json.loads(value)
             except (ValueError, TypeError, UnicodeDecodeError):
-                return pickle.loads(value)
+                # Legacy/non-JSON entries are cache misses. Never unpickle Redis data.
+                return None
         except Exception as error:
             self._mark_operation_failure(error, "get")
             return None
@@ -153,9 +167,10 @@ class CacheManager:
             return False
         try:
             try:
-                serialized = json.dumps(value)
+                serialized = json.dumps(value, default=_cache_json_default)
             except (TypeError, ValueError):
-                serialized = pickle.dumps(value)
+                # Unsupported values are not cached; the business request continues.
+                return False
             self.redis_client.setex(self._get_key(key), max(1, int(ttl)), serialized)
             return True
         except Exception as error:
