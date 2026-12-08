@@ -57,7 +57,7 @@ class ReconciliationReport(BaseModel):
 class StockCorrectionRequest(BaseModel):
     """Request to manually correct stock"""
     product_id: int
-    correct_stock: int = Field(..., ge=0)
+    correct_stock: Decimal = Field(..., ge=0, max_digits=12, decimal_places=3)
     reason: str
 
 
