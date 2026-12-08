@@ -1052,7 +1052,6 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
             and item.get("unit_grounded", True) is True
             and not item.get("unit_mismatch")
             and not item.get("ambiguous_candidates")
-            and not item.get("confidence_inferred")
             and not item.get("price_role_inferred")
             for item in parsed_items
         )
@@ -1073,7 +1072,20 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
     remaining_stock_by_product: dict[int, Decimal] = {}
 
     for item in parsed["items"][:30]:
-        if item.get("needs_confirmation") or item.get("price_missing") or item.get("price_needs_confirmation"):
+        # A missing model confidence field is not, by itself, a reason to
+        # ask the owner to repeat grounded facts. The parser has already checked
+        # the source transcript; this tool then independently tenant-validates
+        # the product match. Keep blocking on genuinely uncertain sale facts.
+        requires_owner_clarification = bool(
+            item.get("price_missing")
+            or item.get("price_needs_confirmation")
+            or item.get("price_role_inferred")
+            or item.get("unit_mismatch")
+            or item.get("quantity_grounded") is False
+            or item.get("unit_grounded") is False
+            or item.get("ambiguous_candidates")
+        )
+        if requires_owner_clarification:
             return {
                 "success": False,
                 "needs_clarification": True,
@@ -1199,6 +1211,8 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
                 "selling_price_override": bool(
                     catalog_unit_price is not None and unit_price != catalog_unit_price
                 ),
+                "price_warning": str(item.get("price_warning") or "")[:300] or None,
+                "confidence_inferred": bool(item.get("confidence_inferred")),
                 "discount_amount": str(discount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
                 "discount_reason": discount_reason,
                 "discount_source": discount_source,
@@ -1308,6 +1322,8 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
                     if row["catalog_unit_price"] is not None else None
                 ),
                 "selling_price_override": row["selling_price_override"],
+                "price_warning": row["price_warning"],
+                "confidence_inferred": row["confidence_inferred"],
                 "discount_amount": float(row["discount_amount"]),
                 "line_total": row["line_total"],
                 "stock_before": (
