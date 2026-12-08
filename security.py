@@ -135,7 +135,7 @@ def get_current_user(
     role = raw_role.strip().upper() if isinstance(raw_role, str) else ""
     # Owners/workers use user_details IDs. Storefront customers use online_customers,
     # whose independent integer IDs can collide with shop-owner IDs.
-    if role not in {ROLE_OWNER, ROLE_WORKER}:
+    if role != ROLE_OWNER:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="This endpoint requires a shop account.",
