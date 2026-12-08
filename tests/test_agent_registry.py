@@ -365,24 +365,35 @@ def test_bill_preview_links_inventory_but_keeps_negotiated_selling_price(monkeyp
     assert "conversation_context" in captured["request"].model_fields_set or captured["request"].conversation_context is None
 
 
-def test_fast_bill_clarification_is_returned_directly_in_selected_language(monkeypatch):
+def test_fast_bill_clarification_is_localized_without_replanning(monkeypatch):
     import agentic.graph as graph_module
+    captured = {}
 
     async def fake_dispatch(_name, _arguments, _context):
         return {
             "success": False,
             "needs_clarification": True,
-            "message": "దయచేసి అమ్మే ధర చెప్పండి.",
+            "message": "Please enter the selling price for rice.",
         }
 
+    async def fake_translate(message, language_code):
+        captured["message"] = message
+        captured["language_code"] = language_code
+        return "దయచేసి బియ్యం అమ్మకపు ధరను నమోదు చేయండి."
+
     monkeypatch.setattr(graph_module, "dispatch_tool", fake_dispatch)
+    monkeypatch.setattr(graph_module, "_translate_tool_clarification", fake_translate)
     result = asyncio.run(_fast_action_dispatch({
         "context": {"language_code": "te"},
         "messages": [{"role": "system", "content": "system"}],
         "tool_outputs": [],
     }))
 
-    assert result["final_answer"] == "దయచేసి అమ్మే ధర చెప్పండి."
+    assert result["final_answer"] == "దయచేసి బియ్యం అమ్మకపు ధరను నమోదు చేయండి."
+    assert captured == {
+        "message": "Please enter the selling price for rice.",
+        "language_code": "te",
+    }
     assert result["tool_rounds"] == 1
 
 
@@ -432,7 +443,7 @@ def test_tool_clarification_uses_translation_only_for_selected_language(monkeypa
     assert captured["closed"] is True
 
 
-def test_model_tool_clarification_is_returned_without_second_llm_pass(monkeypatch):
+def test_model_tool_clarification_is_localized_without_second_llm_pass(monkeypatch):
     import agentic.graph as graph_module
 
     async def fake_dispatch(_name, _arguments, _context):
@@ -442,10 +453,16 @@ def test_model_tool_clarification_is_returned_without_second_llm_pass(monkeypatc
             "message": "Please tell me the selling price for rice.",
         }
 
+    async def fake_translate(message, language_code):
+        assert message == "Please tell me the selling price for rice."
+        assert language_code == "te"
+        return "దయచేసి బియ్యం అమ్మకపు ధరను చెప్పండి."
+
     monkeypatch.setattr(graph_module, "dispatch_tool", fake_dispatch)
+    monkeypatch.setattr(graph_module, "_translate_tool_clarification", fake_translate)
     state = {
         "messages": [{"role": "assistant", "content": ""}],
-        "context": {"language_code": "en"},
+        "context": {"language_code": "te"},
         "tool_calls": [{
             "id": "call-1",
             "name": "prepare_bill_from_current_message",
@@ -457,7 +474,7 @@ def test_model_tool_clarification_is_returned_without_second_llm_pass(monkeypatc
     }
 
     result = asyncio.run(_execute_tools(state))
-    assert result["final_answer"] == "Please tell me the selling price for rice."
+    assert result["final_answer"] == "దయచేసి బియ్యం అమ్మకపు ధరను చెప్పండి."
     assert _route_after_tools(result) == END
 
 
