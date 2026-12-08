@@ -282,16 +282,25 @@ def test_bill_preview_links_inventory_but_keeps_negotiated_selling_price(monkeyp
         captured["request"] = request
         captured["user_id"] = user_id
         return {
+            # The parser may flag the whole reply because its confidence field
+            # was omitted, despite all sale facts being grounded in speech.
             "success": True,
-            "needs_clarification": False,
+            "needs_clarification": True,
+            "clarification_question": "Please repeat the rice quantity and price.",
             "items": [{
                 "product_id": 7,
                 "product_name": "rice",
                 "quantity": 1,
                 "unit_price": 200,
-                "needs_confirmation": False,
+                "needs_confirmation": True,
                 "price_missing": False,
                 "price_needs_confirmation": False,
+                "price_role_inferred": False,
+                "confidence_inferred": True,
+                "quantity_grounded": True,
+                "unit_grounded": True,
+                "ambiguous_candidates": [],
+                "price_warning": "The parser confidence field was missing; review the extracted item.",
             }],
         }
 
@@ -342,6 +351,8 @@ def test_bill_preview_links_inventory_but_keeps_negotiated_selling_price(monkeyp
     assert line["unit_price"] == 200.0
     assert line["catalog_unit_price"] == 50.0
     assert line["selling_price_override"] is True
+    assert line["price_warning"] == "The parser confidence field was missing; review the extracted item."
+    assert line["confidence_inferred"] is True
     assert line["stock_before"] == 5.0
     assert line["stock_after_preview"] == 4.0
     assert line["line_total"] == 200.0
