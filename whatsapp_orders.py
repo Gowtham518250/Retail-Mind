@@ -18,9 +18,9 @@ router = APIRouter(prefix="/whatsapp-orders", tags=["WhatsApp Orders"])
 # =====================
 class CreateWhatsappOrder(BaseModel):
     raw_text: str = Field(..., min_length=1)
-    sender_number: Optional[str] = None
-    parsed_items_json: Optional[str] = None
-    total_amount: Optional[float] = 0.0
+    sender_number: Optional[str] = Field(None, max_length=20)
+    parsed_items_json: Optional[str] = Field(None, max_length=20000)
+    total_amount: Optional[float] = Field(0.0, ge=0, le=100000000)
 
 class WhatsappOrderResponse(BaseModel):
     id: int
@@ -45,7 +45,7 @@ def create_whatsapp_order(
     current_user: dict = Depends(owner_only),
 ):
     """Save a pending WhatsApp order received from the app's sharing intent."""
-    shop_id = current_user
+    shop_id = int(current_user["user_id"])
     
     order = WhatsappOrder(
         shop_id=shop_id,
@@ -67,8 +67,8 @@ def create_whatsapp_order(
 @router.get("", response_model=List[WhatsappOrderResponse])
 def get_whatsapp_orders(
     status: Optional[str] = None,
-    skip: int = 0,
-    limit: int = Query(50, le=200),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
     db: Session = Depends(get_db),
     current_user: dict = Depends(owner_only),
 ):
