@@ -805,6 +805,29 @@ def confirm_invoice_action(
         raise HTTPException(status_code=503, detail="The previous bill needs manual verification. No duplicate invoice was created.")
 
     now = _utcnow()
+    # Invoice validation failures happen before a committed invoice exists.
+    # Keep these previews safely retryable after a server-side validation fix
+    # (for example, the historical sanitizer false-positive on "Created").
+    if action.status == "FAILED" and action.error_code == "INVOICE_ROUTE_400":
+        existing = _invoice_verification(db, shop_id=shop_id, action=action)
+        if existing:
+            return _complete_action(db, action, existing)
+        if action.expires_at <= now:
+            action.status = "EXPIRED"
+            action.updated_at = now
+            db.commit()
+        else:
+            action.status = "PENDING"
+            action.started_at = None
+            action.error_code = None
+            action.result = None
+            action.updated_at = now
+            db.commit()
+            action = db.query(AgentPendingAction).filter(
+                AgentPendingAction.id == action_id,
+                AgentPendingAction.user_id == shop_id,
+            ).with_for_update().first()
+
     if action.status == "EXECUTING":
         existing = _invoice_verification(db, shop_id=shop_id, action=action)
         if existing:
@@ -895,6 +918,11 @@ def confirm_invoice_action(
         if fresh:
             fresh.status = "FAILED"
             fresh.error_code = f"INVOICE_ROUTE_{exc.status_code}"
+            fresh.result = {
+                "success": False,
+                "error_code": fresh.error_code,
+                "message": str(exc.detail)[:240],
+            }
             fresh.updated_at = _utcnow()
             db.commit()
         raise
