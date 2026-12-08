@@ -147,16 +147,18 @@ def register_user(
                 email=normalized_email,
             )
         )
-        db.commit()
-        db.refresh(new_user)
 
-        # Issue an access token that the shared RBAC dependencies can validate.
+        # Persist token and session records in the same transaction as the
+        # account/profile, so registration cannot leave a half-created account.
         access_token, refresh_token = _create_tokens(
             new_user.id, new_user.email, new_user.user_type
         )
-        
-        # Store refresh token
         _store_refresh_token(db, new_user.id, refresh_token)
+        db.flush()
+        _create_session_token(db, new_user.id, access_token, refresh_token)
+
+        db.commit()
+        db.refresh(new_user)
         
         logger.info("New user registered: user_id=%s", new_user.id)
         
@@ -507,6 +509,9 @@ def _store_refresh_token(db: Session, user_id: int, token: str):
     )
     
     db.add(refresh_token_record)
+    # SessionLocal uses autoflush=False; flush so the session-link lookup below
+    # can see this token within the current transaction.
+    db.flush()
 
 
 def _create_session_token(db: Session, user_id: int, access_token: str, refresh_token: str):
