@@ -993,5 +993,7 @@ def test_grounded_bill_facts_bypass_generic_model_clarification_and_ask_only_for
     ))
     assert result["success"] is False
     assert result["needs_clarification"] is True
-    assert result["message"] == "Please provide the selling price for ghee."
+    assert "ghee: selling price" in result["message"]
+    assert "quantity" not in result["message"].lower()
     assert "repeat the product name" not in result["message"].lower()
+    assert result["message"].count("Please reply once") == 1
