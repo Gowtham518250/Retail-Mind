@@ -14,10 +14,11 @@ from langgraph.graph import END
 from agentic.graph import (
     build_agent_graph, available_tool_definitions,
     _format_pending_action_answer, _route_after_tools, _forced_action_tool,
-    _fast_action_dispatch,
+    _fast_action_dispatch, _execute_tools,
 )
 from agentic.registry import list_capabilities
-from agentic.service import _action_hash
+from fastapi import HTTPException
+from agentic.service import _action_hash, run_chat_turn
 from agentic.tools import (
     CustomerSearchArgs,
     InventorySearchArgs,
@@ -372,6 +373,112 @@ def test_fast_bill_clarification_is_returned_directly_in_selected_language(monke
 
     assert result["final_answer"] == "దయచేసి అమ్మే ధర చెప్పండి."
     assert result["tool_rounds"] == 1
+
+
+def test_model_tool_clarification_is_returned_without_second_llm_pass(monkeypatch):
+    import agentic.graph as graph_module
+
+    async def fake_dispatch(_name, _arguments, _context):
+        return {
+            "success": False,
+            "needs_clarification": True,
+            "message": "Please tell me the selling price for rice.",
+        }
+
+    monkeypatch.setattr(graph_module, "dispatch_tool", fake_dispatch)
+    state = {
+        "messages": [{"role": "assistant", "content": ""}],
+        "context": {"language_code": "en"},
+        "tool_calls": [{
+            "id": "call-1",
+            "name": "prepare_bill_from_current_message",
+            "arguments": "{}",
+        }],
+        "tool_outputs": [],
+        "tool_rounds": 0,
+        "tool_definitions": available_tool_definitions(True),
+    }
+
+    result = asyncio.run(_execute_tools(state))
+    assert result["final_answer"] == "Please tell me the selling price for rice."
+    assert _route_after_tools(result) == END
+
+
+def test_chat_user_message_is_saved_when_provider_fails(monkeypatch):
+    import agentic.service as service_module
+
+    monkeypatch.setenv("RETAIL_MIND_AGENT_ENABLED", "true")
+    monkeypatch.setenv("GROQ_API_KEY", "test-provider-key")
+    conversation = SimpleNamespace(
+        id="a4b47f00-94a6-40e6-8540-72c5db03f501",
+        user_id=42,
+        updated_at=None,
+    )
+
+    class Query:
+        def __init__(self, model):
+            self.model = model
+
+        def filter(self, *_args, **_kwargs):
+            return self
+
+        def order_by(self, *_args, **_kwargs):
+            return self
+
+        def limit(self, *_args, **_kwargs):
+            return self
+
+        def first(self):
+            return conversation if self.model is AgentConversation else None
+
+        def all(self):
+            return []
+
+    class Db:
+        def __init__(self):
+            self.added = []
+            self.commit_count = 0
+            self.rollback_count = 0
+
+        def query(self, model):
+            return Query(model)
+
+        def add(self, value):
+            self.added.append(value)
+
+        def commit(self):
+            self.commit_count += 1
+
+        def rollback(self):
+            self.rollback_count += 1
+
+    db = Db()
+
+    async def fail_provider(messages, context, *, allow_actions):
+        assert db.commit_count == 1
+        assert any(
+            isinstance(row, AgentMessage)
+            and row.role == "user"
+            and row.content == "Create a bill for rice at 200"
+            for row in db.added
+        )
+        raise HTTPException(status_code=503, detail="Provider unavailable")
+
+    monkeypatch.setattr(service_module, "invoke_agent", fail_provider)
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(run_chat_turn(
+            db,
+            shop_id=42,
+            message="Create a bill for rice at 200",
+            conversation_id=conversation.id,
+            language_code="en",
+        ))
+
+    assert error.value.status_code == 503
+    assert [row.role for row in db.added if isinstance(row, AgentMessage)] == [
+        "user", "assistant"
+    ]
+    assert db.commit_count == 2
 
 
 def test_saved_bill_answer_uses_the_owner_selected_language():
