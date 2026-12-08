@@ -213,7 +213,26 @@ async def run_chat_turn(
             db.commit()
         except Exception:
             db.rollback()
-        raise
+        # A newly-created conversation must remain attached to the client even
+        # when the provider fails. Otherwise the next message starts a second
+        # thread and the saved user message appears to have vanished.
+        if isinstance(exc, HTTPException):
+            status_code = exc.status_code
+            detail = exc.detail
+            headers = dict(exc.headers or {})
+        else:
+            status_code = 503
+            detail = (
+                "The assistant service is temporarily unavailable. "
+                "Your message is saved; please try again."
+            )
+            headers = {}
+        headers["X-Agent-Conversation-Id"] = str(conversation_id)
+        raise HTTPException(
+            status_code=status_code,
+            detail=detail,
+            headers=headers,
+        ) from exc
 
     answer = str(result.get("answer") or "").strip()[:6000]
     if not answer:
@@ -279,7 +298,12 @@ def list_conversations(db: Session, *, shop_id: int, limit: int = 30) -> dict:
 
 
 def get_conversation_messages(
-    db: Session, *, shop_id: int, conversation_id: str, limit: int = 50
+    db: Session,
+    *,
+    shop_id: int,
+    conversation_id: str,
+    limit: int = 50,
+    offset: int = 0,
 ) -> dict:
     exists = db.query(AgentConversation.id).filter(
         AgentConversation.id == conversation_id,
@@ -287,6 +311,8 @@ def get_conversation_messages(
     ).first()
     if not exists:
         raise HTTPException(status_code=404, detail="Conversation not found.")
+    bounded_limit = max(1, min(int(limit), 100))
+    bounded_offset = max(0, min(int(offset), 100000))
     rows = (
         db.query(AgentMessage)
         .filter(
@@ -294,9 +320,12 @@ def get_conversation_messages(
             AgentMessage.user_id == shop_id,
         )
         .order_by(AgentMessage.id.desc())
-        .limit(max(1, min(int(limit), 100)))
+        .offset(bounded_offset)
+        .limit(bounded_limit + 1)
         .all()
     )
+    has_more = len(rows) > bounded_limit
+    rows = rows[:bounded_limit]
     rows.reverse()
     return {
         "conversation_id": conversation_id,
@@ -308,6 +337,8 @@ def get_conversation_messages(
             }
             for row in rows
         ],
+        "has_more": has_more,
+        "next_offset": bounded_offset + len(rows),
     }
 
 
