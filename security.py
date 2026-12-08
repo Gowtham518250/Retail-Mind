@@ -70,6 +70,7 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -
     )
     # A per-token identifier prevents identical JWTs when the same user gets
     # two tokens in the same second; SessionToken.access_token is unique.
+    to_encode.setdefault("type", "access")
     to_encode.setdefault("jti", secrets.token_urlsafe(32))
     to_encode.update({"exp": expire, "iat": datetime.now(timezone.utc)})
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
