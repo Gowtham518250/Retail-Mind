@@ -186,6 +186,23 @@ def test_customer_otp_reset_end_to_end(monkeypatch):
     )
     assert fresh_me.status_code == 200
 
+    # The separate phone-login endpoint must issue the same current auth_version
+    # claim as email login. Otherwise a customer who reset their password is
+    # locked out of protected customer APIs when signing in with their phone.
+    phone_login = client.post(
+        "/store/customer/login/phone",
+        json={
+            "phone": "9876543211",
+            "password": "NewPassword123!",
+        },
+    )
+    assert phone_login.status_code == 200
+    phone_me = client.get(
+        "/store/customer/me",
+        headers={"Authorization": f"Bearer {phone_login.json()['access_token']}"},
+    )
+    assert phone_me.status_code == 200
+
     reuse_response = client.post(
         "/store/customer/reset-password",
         json={

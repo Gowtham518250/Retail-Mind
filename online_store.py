@@ -803,7 +803,11 @@ def customer_login_phone(
         raise HTTPException(status_code=401, detail="Invalid phone or password.")
 
     record_login_success(ip)
-    token = create_access_token({"sub": str(user.id), "role": ROLE_CUSTOMER})
+    token = create_access_token({
+        "sub": str(user.id),
+        "role": ROLE_CUSTOMER,
+        "auth_version": int(user.auth_version or 1),
+    })
     return {
         "access_token": token,
         "token_type": "bearer",
