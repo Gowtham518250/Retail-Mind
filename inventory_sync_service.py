@@ -559,6 +559,8 @@ def reconcile_inventory(
             if not product_id:
                 continue
             
+            local_stock = _stock_decimal(local_item.get("current_stock", 0))
+
             # Get backend truth
             backend_product = db.query(Product).filter(
                 Product.id == product_id,
@@ -570,13 +572,12 @@ def reconcile_inventory(
                     "product_id": product_id,
                     "product_name": local_item.get('product_name', 'Unknown'),
                     "issue": "Product not found in backend",
-                    "local_stock": local_item.get('current_stock', 0),
+                    "local_stock": float(local_stock),
                     "backend_stock": None,
                     "action": "DELETE_LOCAL"
                 })
                 continue
             
-            local_stock = _stock_decimal(local_item.get("current_stock", 0))
             backend_stock = _stock_decimal(backend_product.current_stock)
 
             if local_stock != backend_stock:
