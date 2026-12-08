@@ -8,7 +8,7 @@ from sqlalchemy.exc import IntegrityError
 import requests
 
 from db import get_db
-from models import User, ShopProfile, Worker, EmailOtpChallenge
+from models import User, ShopProfile, Worker, EmailOtpChallenge, RefreshToken, SessionToken
 from security import hash_password, verify_password, create_access_token, create_refresh_token, ROLE_OWNER, VALID_ROLES, get_current_user, check_login_lockout, record_login_failure, record_login_success
 from jwt_session_service import persist_jwt_session, rotate_jwt_refresh_token
 from email_notifications import EmailNotificationService
@@ -735,6 +735,17 @@ def verify_reset_otp(
         db.delete(record)
         # Also invalidate any older reset OTPs for this user.
         _delete_pending_otps(db, user.id, PASSWORD_RESET_OTP_PURPOSE)
+        # A password reset ends every previously authenticated device session.
+        # Revoke both modern JWT refresh tokens and legacy DB-backed sessions
+        # in the same transaction as the password change.
+        db.query(SessionToken).filter(
+            SessionToken.user_id == user.id,
+            SessionToken.is_active == True,
+        ).update({"is_active": False}, synchronize_session=False)
+        db.query(RefreshToken).filter(
+            RefreshToken.user_id == user.id,
+            RefreshToken.is_valid == True,
+        ).update({"is_valid": False}, synchronize_session=False)
         db.commit()
     except Exception:
         db.rollback()

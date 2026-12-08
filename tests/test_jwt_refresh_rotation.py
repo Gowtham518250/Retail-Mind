@@ -155,3 +155,29 @@ def test_refresh_rotation_commits_before_returning_replacement_tokens():
     rotation = source.split("def rotate_jwt_refresh_token", 1)[1]
     assert "db.commit()" in rotation
     assert rotation.index("db.commit()") < rotation.index('return {')
+
+
+def test_password_reset_revokes_all_persisted_sessions_and_refresh_tokens():
+    from pathlib import Path
+
+    source = (Path(__file__).resolve().parents[1] / "auth_routes.py").read_text()
+    reset_handler = source.split("def verify_reset_otp", 1)[1].split(
+        "class ResetPasswordRequest", 1
+    )[0]
+    assert 'SessionToken.is_active == True' in reset_handler
+    assert 'RefreshToken.is_valid == True' in reset_handler
+    assert 'SessionToken.is_active == False' not in reset_handler
+    assert reset_handler.index('RefreshToken.is_valid == True') < reset_handler.index("db.commit()")
+    assert reset_handler.index('SessionToken.is_active == True') < reset_handler.index("db.commit()")
+
+
+def test_all_primary_jwt_login_flows_commit_the_persisted_session():
+    from pathlib import Path
+
+    source = (Path(__file__).resolve().parents[1] / "auth_routes.py").read_text()
+    for marker in (
+        'device_id="registration")\n    try:\n        db.commit()',
+        'device_id="google-login")\n    try:\n        db.commit()',
+        'device_id="password-login")\n        try:\n            db.commit()',
+    ):
+        assert marker in source
