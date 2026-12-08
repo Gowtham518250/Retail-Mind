@@ -27,21 +27,20 @@ def _tracking_token(order_id: int, phone: str) -> str:
     return hmac.new(SECRET_KEY.encode("utf-8"), message, hashlib.sha256).hexdigest()
 
 
-def _authorized_owner(request: Request) -> bool:
-    """Return True only when the request carries a valid owner JWT."""
+def _authorized_owner_id(request: Request) -> Optional[int]:
+    """Return the authenticated owner ID, or None for non-owner/invalid credentials."""
     header = request.headers.get("authorization", "")
     if not header.lower().startswith("bearer "):
-        return False
+        return None
     try:
         payload = decode_token(header.split(" ", 1)[1].strip())
         subject = int(payload.get("sub"))
-        return (
-            payload.get("type") != "refresh"
-            and payload.get("role") == "OWNER"
-            and subject > 0
-        )
+        role = str(payload.get("role", "")).strip().upper()
+        if payload.get("type") == "refresh" or role != "OWNER" or subject <= 0:
+            return None
+        return subject
     except Exception:
-        return False
+        return None
 
 
 def _json_response_like(response: Response, payload: dict) -> JSONResponse:
@@ -110,12 +109,17 @@ def install(app) -> None:
         # Enforce a monotonic order state machine before the existing owner
         # handler mutates inventory, sales and invoices.
         owner_action_match = _OWNER_ACTION_RE.match(path) if request.method == "POST" else None
-        if owner_action_match and _authorized_owner(request):
+        owner_id = _authorized_owner_id(request) if owner_action_match else None
+        if owner_action_match and owner_id is not None:
             order_id = int(owner_action_match.group(1))
             action = request.query_params.get("action", "").upper()
             db = sessionLocal()
             try:
-                order = db.query(OnlineOrder).filter(OnlineOrder.id == order_id).first()
+                # Do not reveal another shop's order state through this pre-check.
+                order = db.query(OnlineOrder).filter(
+                    OnlineOrder.id == order_id,
+                    OnlineOrder.shop_id == owner_id,
+                ).first()
                 if order:
                     allowed = {
                         "PENDING": {"ACCEPT", "REJECT"},

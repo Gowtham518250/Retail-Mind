@@ -13,12 +13,15 @@ import os
 import re
 import time
 import hashlib
+import secrets
 from typing import Optional
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
 from fastapi import Depends, HTTPException, status, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from sqlalchemy.orm import Session
+from db import get_db
 import jwt
 from jwt import InvalidTokenError as JWTError
 from passlib.context import CryptContext
@@ -65,6 +68,10 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -
     expire = datetime.now(timezone.utc) + (
         expires_delta or timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     )
+    # A per-token identifier prevents identical JWTs when the same user gets
+    # two tokens in the same second; SessionToken.access_token is unique.
+    to_encode.setdefault("type", "access")
+    to_encode.setdefault("jti", secrets.token_urlsafe(32))
     to_encode.update({"exp": expire, "iat": datetime.now(timezone.utc)})
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
 
@@ -74,10 +81,16 @@ def create_access_token_simple(data: dict) -> str:
     return create_access_token(data)
 
 def create_refresh_token(user_id: int, role: str) -> str:
-    """Create a long-lived refresh token"""
-    data = {"sub": str(user_id), "role": role, "type": "refresh"}
-    expire = datetime.now(timezone.utc) + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
-    data.update({"exp": expire})
+    """Create a unique, single-use refresh JWT; its token row is persisted by auth flows."""
+    data = {
+        "sub": str(user_id),
+        "role": role,
+        "type": "refresh",
+        "jti": secrets.token_urlsafe(32),
+    }
+    now = datetime.now(timezone.utc)
+    expire = now + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
+    data.update({"iat": now, "exp": expire})
     return jwt.encode(data, SECRET_KEY, algorithm=ALGORITHM)
 
 # =====================
@@ -125,8 +138,60 @@ def _validated_access_user_id(payload: dict) -> int:
     return user_id
 
 
+def _require_active_access_session(
+    db: Optional[Session],
+    access_token: str,
+    payload: dict,
+    user_id: int,
+    role: str,
+) -> None:
+    """Reject revoked tracked owner/worker access tokens.
+
+    Access JWTs issued before session persistence have no jti and remain valid
+    only until their original short expiry. Every newly issued tracked token
+    must have a live SessionToken row; logout, refresh rotation and password
+    reset deactivate that row.
+    """
+    if role not in {ROLE_OWNER, ROLE_WORKER} or not payload.get("jti"):
+        return
+    if db is None or not hasattr(db, "query"):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Access session is not registered.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    from models import SessionToken, User
+
+    try:
+        active_session = (
+            db.query(SessionToken.id)
+            .join(User, User.id == SessionToken.user_id)
+            .filter(
+                SessionToken.user_id == user_id,
+                SessionToken.access_token == access_token,
+                SessionToken.is_active == True,
+                User.is_active == True,
+            )
+            .first()
+        )
+    except Exception:
+        logger.exception("Unable to validate tracked access session")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to validate this session right now. Please retry.",
+        )
+    if active_session is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Access session has been revoked or is no longer active.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
 def get_current_user(
     credentials: HTTPAuthorizationCredentials = Depends(security_scheme),
+    db: Session = Depends(get_db),
 ) -> int:
     """Return a shop principal ID; storefront customers must use customer-scoped dependencies."""
     payload = decode_token(credentials.credentials)
@@ -140,11 +205,15 @@ def get_current_user(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="This endpoint requires a shop account.",
         )
+    _require_active_access_session(
+        db, credentials.credentials, payload, user_id, role
+    )
     return user_id
 
 
 def get_current_user_dict(
     credentials: HTTPAuthorizationCredentials = Depends(security_scheme),
+    db: Session = Depends(get_db),
 ) -> dict:
     """Validate access-token subject and role; never infer owner privileges."""
     payload = decode_token(credentials.credentials)
@@ -157,6 +226,9 @@ def get_current_user_dict(
             detail="Invalid or missing token role.",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    _require_active_access_session(
+        db, credentials.credentials, payload, user_id, role
+    )
     return {"user_id": user_id, "role": role, "payload": payload}
 
 # =====================

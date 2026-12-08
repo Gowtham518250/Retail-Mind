@@ -7,6 +7,7 @@ import hmac
 from db import get_db
 from session_service import SessionService
 from models import User
+from jwt_session_service import rotate_jwt_refresh_token
 from security import get_current_user
 
 router = APIRouter(prefix="/api/session", tags=["Session Management"])
@@ -53,49 +54,10 @@ def refresh_token(req: RefreshRequest, db: Session = Depends(get_db)):
     except JWTError:
         payload = None  # Not a (valid) JWT - fall through to legacy path below.
 
-    if payload is not None and payload.get("type") == "refresh":
-        raw_user_id = payload.get("sub")
-        if raw_user_id is None:
-            raise HTTPException(status_code=401, detail="Invalid refresh token")
-
-        try:
-            user_id = int(raw_user_id)
-        except (TypeError, ValueError):
-            raise HTTPException(status_code=401, detail="Invalid refresh token subject")
-
-        user = db.query(User).filter(User.id == user_id).first()
-        if not user or not user.is_active:
-            raise HTTPException(status_code=401, detail="User not found or inactive")
-
-        # Database role is authoritative. Never preserve privileges from a stale
-        # refresh-token claim or silently promote an account with a missing role.
-        from security import VALID_ROLES
-
-        role = str(getattr(user, "user_type", None) or "").strip().upper()
-        if role not in VALID_ROLES:
-            raise HTTPException(status_code=401, detail="Account role is invalid.")
-
-        new_access_token = create_access_token(
-            data={
-                "sub": str(user.id),
-                "role": role,
-                "user_type": role,
-            }
-        )
-        new_refresh_token = create_refresh_token(user.id, role)
-
-        return {
-            "success": True,
-            "user_id": user.id,
-            "user_name": user.user_name,
-            "email": user.email,
-            "role": role,
-            "user_type": role,
-            "access_token": new_access_token,
-            "refresh_token": new_refresh_token,
-            "token_type": "bearer",
-            "message": "Session refreshed successfully",
-        }
+    if payload is not None:
+        if payload.get("type") != "refresh":
+            raise HTTPException(status_code=401, detail="Invalid token type. Expected refresh token.")
+        return rotate_jwt_refresh_token(db, token)
 
     # Compatibility path for older DB-backed refresh tokens.
     result = SessionService.refresh_access_token(db, token, req.device_id)
