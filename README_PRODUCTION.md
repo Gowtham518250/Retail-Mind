@@ -21,7 +21,7 @@
 | **💳 Khata Ledger** | Customer credit tracking, repayment history | 5 |
 | **🏬 Online Store** | Order management, customer portal | 7 |
 | **💼 Retail Intelligence** | P&L, expense tracking, bank reconciliation | 20+ |
-| **🎁 Gift Cards & GST** | Card management, GST compliance, exports | 6 |
+| **🎁 Gift Cards & GST** | Idempotent gift-card ledger; GST filing export held until tax data is complete | 6 |
 | **⚙️ Advanced Features** | Caching, batch ops, rate limiting | 15 |
 
 **Total: 100+ Production-Ready Endpoints**
