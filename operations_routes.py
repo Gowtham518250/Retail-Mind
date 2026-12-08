@@ -1,4 +1,5 @@
 import logging
+import hashlib
 from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
@@ -9,7 +10,7 @@ import uuid as uuid_lib
 
 from db import get_db
 from models import User, ShopProfile
-from security import get_current_user
+from security import get_current_user, owner_only
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -48,148 +49,52 @@ class BatchOperationResponse(BaseModel):
 async def process_operation(
     operation: OperationRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: dict = Depends(owner_only),
 ):
-    """
-    Process a single operation idempotently.
-    
-    This endpoint ensures idempotency by:
-    1. Checking if operation_id has already been processed
-    2. If yes, return success without reprocessing
-    3. If no, process the operation and record it
-    
-    This prevents duplicate operations from causing data corruption.
-    """
-    try:
-        # Validate operation_id format
-        if not _is_valid_operation_id(operation.operation_id):
-            raise HTTPException(
-                status_code=400, 
-                detail="Invalid operation_id format"
-            )
-        
-        # Check if operation has already been processed
-        if _is_operation_processed(db, operation.operation_id):
-            logger.info(f"Duplicate operation detected: {operation.operation_id}")
-            return OperationResponse(
-                operation_id=operation.operation_id,
-                status="duplicate",
-                message="Operation already processed - skipped",
-                data=None
-            )
-        
-        # Validate user authorization
-        if current_user.id != operation.user_id:
-            raise HTTPException(
-                status_code=403, 
-                detail="Not authorized to process this operation"
-            )
-        
-        # Process the operation based on type
-        result = await _process_operation_by_type(db, operation, current_user)
-        
-        # Record the operation as processed
-        _record_operation(db, operation, current_user.id)
-        
-        return OperationResponse(
-            operation_id=operation.operation_id,
-            status="success",
-            message="Operation processed successfully",
-            data=result
-        )
-        
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception(f"Error processing operation {operation.operation_id}")
-        raise HTTPException(
-            status_code=500,
-            detail=f"Operation processing failed: {str(e)}"
-        )
+    """Retired safely until its handlers are implemented against the real models."""
+    raise HTTPException(
+        status_code=501,
+        detail="Generic operation writes are temporarily disabled; use the versioned sync endpoints.",
+    )
 
 @router.post("/operations/batch", response_model=BatchOperationResponse)
 async def process_batch_operations(
     batch: BatchOperationRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: dict = Depends(owner_only),
 ):
-    """
-    Process multiple operations in a batch.
-    
-    Operations are processed in order, and failed operations
-    don't prevent other operations from being processed.
-    """
-    results = []
-    success_count = 0
-    duplicate_count = 0
-    error_count = 0
-    
-    for operation in batch.operations:
-        try:
-            response = await process_operation(
-                operation, 
-                db, 
-                current_user
-            )
-            results.append(response)
-            
-            if response.status == "success":
-                success_count += 1
-            elif response.status == "duplicate":
-                duplicate_count += 1
-            else:
-                error_count += 1
-                
-        except Exception as e:
-            error_count += 1
-            results.append(OperationResponse(
-                operation_id=operation.operation_id,
-                status="error",
-                message=str(e),
-                data=None
-            ))
-    
-    return BatchOperationResponse(
-        results=results,
-        summary={
-            "total": len(batch.operations),
-            "success": success_count,
-            "duplicate": duplicate_count,
-            "error": error_count
-        }
+    """Retired safely until its handlers are implemented against the real models."""
+    raise HTTPException(
+        status_code=501,
+        detail="Generic operation writes are temporarily disabled; use the versioned sync endpoints.",
     )
 
 @router.get("/operations/{operation_id}", response_model=OperationResponse)
 async def get_operation_status(
     operation_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: dict = Depends(owner_only),
 ):
-    """
-    Check the status of a specific operation.
-    """
-    # Check if operation has been processed
-    operation_data = _get_operation_record(db, operation_id)
-    
-    if operation_data:
-        return OperationResponse(
-            operation_id=operation_id,
-            status="processed",
-            message="Operation has been processed",
-            data={
-                "processed_at": operation_data.get("processed_at"),
-                "user_id": operation_data.get("user_id")
-            }
-        )
-    else:
+    """Return only operation metadata belonging to the authenticated shop."""
+    user_id = int(current_user["user_id"])
+    operation_data = _get_operation_record(db, operation_id, user_id)
+    if not operation_data:
         return OperationResponse(
             operation_id=operation_id,
             status="not_found",
             message="Operation not found in processed records",
-            data=None
+            data=None,
         )
+    return OperationResponse(
+        operation_id=operation_id,
+        status="processed",
+        message="Operation has been processed",
+        data={"processed_at": operation_data.get("processed_at")},
+    )
+
 
 # ============================================
+# OPERATION TYPE HANDLERS# ============================================
 # OPERATION TYPE HANDLERS
 # ============================================
 
@@ -486,66 +391,68 @@ async def _handle_edit_invoice(db: Session, operation: OperationRequest, current
 # OPERATION RECORD MANAGEMENT
 # ============================================
 
-def _is_operation_processed(db: Session, operation_id: str) -> bool:
-    """Check if an operation has already been processed."""
+def _operation_storage_key(user_id: int, operation_id: str) -> str:
+    """Hash tenant ID + client operation ID to make the storage key tenant-local."""
+    return hashlib.sha256(f"{int(user_id)}:{operation_id}".encode("utf-8")).hexdigest()
+
+
+def _is_operation_processed(db: Session, operation_id: str, user_id: int) -> bool:
     try:
-        # Check in processed operations table
         result = db.execute(
-            text("SELECT 1 FROM processed_operations WHERE operation_id = :op_id"),
-            {"op_id": operation_id}
+            text("SELECT 1 FROM processed_operations WHERE operation_id = :op_id AND user_id = :user_id"),
+            {"op_id": _operation_storage_key(user_id, operation_id), "user_id": user_id},
         ).fetchone()
         return result is not None
-    except Exception as e:
-        logger.warning(f"Error checking operation status: {e}")
-        # If table doesn't exist or other error, assume not processed
-        return False
+    except Exception:
+        logger.exception("Could not read tenant-scoped operation idempotency record")
+        raise HTTPException(status_code=503, detail="Operation status is temporarily unavailable.")
+
 
 def _record_operation(db: Session, operation: OperationRequest, user_id: int):
-    """Record that an operation has been processed."""
     try:
         db.execute(
             text("""
-                INSERT INTO processed_operations 
+                INSERT INTO processed_operations
                 (operation_id, operation_type, user_id, device_id, processed_at)
                 VALUES (:op_id, :op_type, :user_id, :device_id, :processed_at)
                 ON CONFLICT (operation_id) DO NOTHING
             """),
             {
-                "op_id": operation.operation_id,
+                "op_id": _operation_storage_key(user_id, operation.operation_id),
                 "op_type": operation.operation_type,
                 "user_id": user_id,
                 "device_id": operation.device_id,
-                "processed_at": datetime.utcnow()
-            }
+                "processed_at": datetime.utcnow(),
+            },
         )
         db.commit()
-    except Exception as e:
-        logger.warning(f"Failed to record operation: {e}")
-        # Don't fail the operation if recording fails
+    except Exception:
+        db.rollback()
+        logger.exception("Could not persist tenant-scoped operation idempotency record")
+        raise HTTPException(status_code=503, detail="Operation could not be recorded safely.")
 
-def _get_operation_record(db: Session, operation_id: str) -> Optional[Dict[str, Any]]:
-    """Get operation record if it exists."""
+
+def _get_operation_record(db: Session, operation_id: str, user_id: int) -> Optional[Dict[str, Any]]:
     try:
         result = db.execute(
             text("""
-                SELECT operation_id, user_id, device_id, processed_at 
-                FROM processed_operations 
-                WHERE operation_id = :op_id
+                SELECT user_id, device_id, processed_at
+                FROM processed_operations
+                WHERE operation_id = :op_id AND user_id = :user_id
             """),
-            {"op_id": operation_id}
+            {"op_id": _operation_storage_key(user_id, operation_id), "user_id": user_id},
         ).fetchone()
-        
         if result:
             return {
-                "operation_id": result[0],
-                "user_id": result[1],
-                "device_id": result[2],
-                "processed_at": result[3].isoformat() if result[3] else None
+                "user_id": result[0],
+                "device_id": result[1],
+                "processed_at": result[2].isoformat() if result[2] else None,
             }
         return None
-    except Exception as e:
-        logger.warning(f"Error getting operation record: {e}")
-        return None
+    except Exception:
+        logger.exception("Could not read tenant-scoped operation status")
+        raise HTTPException(status_code=503, detail="Operation status is temporarily unavailable.")
+
 
 def _is_valid_operation_id(operation_id: str) -> bool:
     """Validate operation ID format (UUID with optional prefix)."""
