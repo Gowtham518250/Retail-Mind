@@ -18,7 +18,7 @@ from agentic.graph import (
 )
 from agentic.registry import list_capabilities
 from fastapi import HTTPException
-from agentic.service import _action_hash, run_chat_turn
+from agentic.service import _action_hash, run_chat_turn, get_conversation_messages
 from agentic.tools import (
     CustomerSearchArgs,
     InventorySearchArgs,
@@ -478,6 +478,64 @@ def test_model_tool_clarification_is_localized_without_second_llm_pass(monkeypat
     assert _route_after_tools(result) == END
 
 
+def test_conversation_history_supports_older_message_pages():
+    conversation_id = "a4b47f00-94a6-40e6-8540-72c5db03f501"
+    captured = {}
+    exists_row = SimpleNamespace(id=conversation_id)
+    rows = [
+        SimpleNamespace(
+            id=message_id,
+            role="user" if message_id % 2 else "assistant",
+            content=f"message {message_id}",
+            created_at=None,
+        )
+        for message_id in range(300, 199, -1)
+    ]
+
+    class Query:
+        def __init__(self, is_conversation=False):
+            self.is_conversation = is_conversation
+
+        def filter(self, *_args, **_kwargs):
+            return self
+
+        def order_by(self, *_args, **_kwargs):
+            return self
+
+        def offset(self, value):
+            captured["offset"] = value
+            return self
+
+        def limit(self, value):
+            captured["limit"] = value
+            return self
+
+        def first(self):
+            return exists_row if self.is_conversation else None
+
+        def all(self):
+            return rows
+
+    class Db:
+        def query(self, model):
+            return Query(is_conversation=(model is AgentConversation.id))
+
+    result = get_conversation_messages(
+        Db(),
+        shop_id=42,
+        conversation_id=conversation_id,
+        limit=100,
+        offset=100,
+    )
+
+    assert captured == {"offset": 100, "limit": 101}
+    assert len(result["messages"]) == 100
+    assert result["messages"][0]["content"] == "message 201"
+    assert result["messages"][-1]["content"] == "message 300"
+    assert result["has_more"] is True
+    assert result["next_offset"] == 200
+
+
 def test_chat_user_message_is_saved_when_provider_fails(monkeypatch):
     import agentic.service as service_module
 
@@ -549,6 +607,7 @@ def test_chat_user_message_is_saved_when_provider_fails(monkeypatch):
         ))
 
     assert error.value.status_code == 503
+    assert error.value.headers["X-Agent-Conversation-Id"] == conversation.id
     assert [row.role for row in db.added if isinstance(row, AgentMessage)] == [
         "user", "assistant"
     ]
