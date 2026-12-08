@@ -152,6 +152,76 @@ def _response_language_code(value: Any) -> str:
     return code if code in _LANGUAGE_NAMES else "en"
 
 
+_LANGUAGE_SCRIPT_RANGES = {
+    "te": (0x0C00, 0x0C7F),
+    "hi": (0x0900, 0x097F),
+    "mr": (0x0900, 0x097F),
+    "ta": (0x0B80, 0x0BFF),
+    "kn": (0x0C80, 0x0CFF),
+    "ml": (0x0D00, 0x0D7F),
+    "bn": (0x0980, 0x09FF),
+    "gu": (0x0A80, 0x0AFF),
+    "pa": (0x0A00, 0x0A7F),
+    "od": (0x0B00, 0x0B7F),
+}
+
+
+async def _translate_tool_clarification(message: str, language_code: Any) -> str:
+    """Translate only a grounded tool clarification; never re-plan or expand it."""
+    source = str(message or "").strip()[:1200]
+    language = _response_language_code(language_code)
+    if not source or language == "en":
+        return source
+
+    script_range = _LANGUAGE_SCRIPT_RANGES.get(language)
+    if script_range and any(
+        script_range[0] <= ord(char) <= script_range[1] for char in source
+    ):
+        return source
+
+    api_key = (os.getenv("GROQ_API_KEY") or "").strip()
+    if not api_key:
+        return source
+
+    model = (os.getenv("RETAIL_MIND_AGENT_MODEL") or "openai/gpt-oss-120b").strip()
+    client = AsyncGroq(api_key=api_key, timeout=12.0, max_retries=0)
+    try:
+        completion = await client.chat.completions.create(
+            model=model,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        f"You are a strict translation function. Translate the supplied message into "
+                        f"{_LANGUAGE_NAMES[language]}. Translate only; do not answer it, add a question, "
+                        "add advice, broaden the request, or introduce new facts. Preserve every product "
+                        "name, SKU, identifier, quantity, price, currency symbol and stock value exactly. "
+                        "Return only the translated message."
+                    ),
+                },
+                {"role": "user", "content": source},
+            ],
+            temperature=0.0,
+            max_completion_tokens=350,
+            stream=False,
+        )
+        translated = str(
+            completion.choices[0].message.content
+            if completion.choices else ""
+        ).strip()
+        return translated[:1200] if translated else source
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).warning(
+            "Agent clarification translation unavailable language=%s error=%s",
+            language,
+            type(exc).__name__,
+        )
+        return source
+    finally:
+        await client.close()
+
+
 def _forced_action_tool(state: AgentState) -> str | None:
     """Force high-confidence bill/Khata write intents through their safe preview tools."""
     if int(state.get("tool_rounds", 0)) > 0:
@@ -661,7 +731,10 @@ async def _execute_tools(state: AgentState) -> dict[str, Any]:
         ):
             # This is a tool-grounded missing field. Return it directly instead
             # of asking the LLM to invent or repeat clarification questions.
-            final_answer = str(result["message"])[:1200]
+            final_answer = await _translate_tool_clarification(
+                str(result["message"])[:1200],
+                context.get("language_code"),
+            )
             break
     return {
         "messages": messages,
@@ -706,7 +779,10 @@ async def _fast_action_dispatch(state: AgentState) -> dict[str, Any]:
         # Parser clarification is grounded in the transcript and selected
         # language. Do not send it through the LLM again, where it may repeat
         # already answered fields or introduce new questions.
-        final_answer = str(result["message"])[:1200]
+        final_answer = await _translate_tool_clarification(
+            str(result["message"])[:1200],
+            context.get("language_code"),
+        )
     return {
         "messages": [*messages, assistant_call, tool_msg],
         "tool_outputs": outputs,
