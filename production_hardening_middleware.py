@@ -34,7 +34,12 @@ def _authorized_owner(request: Request) -> bool:
         return False
     try:
         payload = decode_token(header.split(" ", 1)[1].strip())
-        return payload.get("role") == "OWNER" and bool(payload.get("sub"))
+        subject = int(payload.get("sub"))
+        return (
+            payload.get("type") != "refresh"
+            and payload.get("role") == "OWNER"
+            and subject > 0
+        )
     except Exception:
         return False
 
@@ -48,6 +53,9 @@ def _json_response_like(response: Response, payload: dict) -> JSONResponse:
 
 def install(app) -> None:
     """Install production request guards on the already-created FastAPI app."""
+    if getattr(app.state, "production_hardening_installed", False):
+        return
+    app.state.production_hardening_installed = True
 
     @app.middleware("http")
     async def production_hardening(request: Request, call_next):
