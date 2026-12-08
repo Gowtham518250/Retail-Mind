@@ -18,6 +18,7 @@ import NavigationProgress from '../components/NavigationProgress';
 import ScrollProgress from '../components/ScrollProgress';
 import HeroParallax from '../components/HeroParallax';
 import NativeAppPerformance from '../components/NativeAppPerformance';
+import ServiceWorkerRegistration from '../components/ServiceWorkerRegistration';
 import { CartProvider } from '../context/CartContext';
 import CartDrawer from '../components/CartDrawer';
 import CartBar from '../components/CartBar';
@@ -113,6 +114,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         />
       </head>
       <body>
+        <ServiceWorkerRegistration />
         <a className="skip-link" href="#main-content">Skip to main content</a>
         <CartProvider>
           <JsonLd data={{

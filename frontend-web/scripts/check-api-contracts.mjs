@@ -29,3 +29,23 @@ if (capacitor.includes('retail-mind-1.onrender.com')) {
 }
 
 console.log('Customer web API and deployment contracts are valid.');
+
+
+const pkg = JSON.parse(read('../package.json'));
+if (pkg.dependencies?.['next-pwa']) {
+  throw new Error('The deprecated next-pwa/Workbox dependency must not be shipped.');
+}
+const nextConfig = read('../next.config.mjs');
+if (nextConfig.includes('next-pwa') || nextConfig.includes('withPWA')) {
+  throw new Error('The deprecated next-pwa plugin is still enabled in Next config.');
+}
+const serviceWorker = read('../public/retail-mind-customer-v3.js');
+if (serviceWorker.includes("addEventListener('fetch'") ||
+    serviceWorker.includes('caches.put(') ||
+    serviceWorker.includes('cache.put(')) {
+  throw new Error('Customer service worker must not cache authenticated or API responses.');
+}
+const registration = read('../src/components/ServiceWorkerRegistration.tsx');
+if (!registration.includes('/retail-mind-customer-v3.js')) {
+  throw new Error('The versioned customer service worker is not registered.');
+}
