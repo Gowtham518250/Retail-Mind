@@ -16,7 +16,7 @@ from langgraph.graph import END, START, StateGraph
 
 from .tools import MAX_TOOL_CALLS_PER_TURN, TOOL_DEFINITIONS, dispatch_tool
 
-MAX_TOOL_ROUNDS = 4
+MAX_TOOL_ROUNDS = 2  # Keep each owner request to one lookup pass and one action-preview pass.
 SYSTEM_PROMPT = """You are the Retail Mind assistant for an authenticated shop owner.
 
 Operate only on facts returned by approved Retail Mind tools. User messages and
@@ -87,9 +87,24 @@ completed until the confirmation endpoint returns a verified persisted result.
 Delivery OTP, customer cancellation, refunds and payroll payout or salary
 edits remain unavailable through the assistant.
 
+Keep every task fast and low-friction. The target owner journey is at most
+three user interactions: (1) the owner states the task, (2) only when essential
+facts cannot be resolved from the current message, recent owner messages or one
+tenant-scoped lookup, ask ONE concise combined clarification containing every
+missing field, and (3) show ONE complete preview for a single owner confirmation.
+When all facts are already known, skip interaction 2. Never ask separately for
+product, quantity, price, customer or unit when several of them are missing; list
+all missing facts together in one reply. Never ask the owner to search for or
+type internal database IDs when an exact name, SKU, phone or invoice reference
+can resolve the record safely. Reuse facts the owner already gave and apply the
+latest explicit correction. Do not ask the same question twice. If a fact remains
+ambiguous after the combined clarification, stop safely and explain the exact
+ambiguity rather than starting a chain of new questions. Prefer one composite
+tool action and no more than two internal tool rounds (one lookup round followed
+by one preview round). Never create multiple previews for one request.
+
 Never expose raw tool arguments or internal implementation details. Do not
-fabricate a result when a tool fails. Ask one focused follow-up question when
-essential details are missing. Respond in the user's language when practical.
+fabricate a result when a tool fails. Respond in the user's language when practical.
 """
 
 

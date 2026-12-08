@@ -991,6 +991,71 @@ def _recent_bill_context(context: dict, user_text: str) -> str | None:
     return earlier + f"\nLatest owner reply: {str(user_text or '').strip()[:180]}\nThe latest reply is a confirmation or correction; do not ask again for fields already stated and confirmed."
 
 
+def _bill_missing_details_message(items: list[dict]) -> str | None:
+    """Collect every missing sale fact into one owner clarification."""
+    summaries: list[str] = []
+    for index, item in enumerate(items[:30], start=1):
+        if not isinstance(item, dict):
+            continue
+        name = str(
+            item.get("product_name") or item.get("product_name_en")
+            or item.get("product_name_local") or f"item {index}"
+        ).strip()[:80]
+        missing: list[str] = []
+
+        if not name or name.casefold() in {"item", "unknown", "unknown item"}:
+            missing.append("product name")
+
+        try:
+            quantity = Decimal(str(item.get("quantity")))
+            quantity_valid = quantity.is_finite() and Decimal("0") < quantity <= Decimal("100000")
+        except (InvalidOperation, TypeError, ValueError):
+            quantity_valid = False
+        if not quantity_valid or item.get("quantity_grounded") is not True:
+            missing.append("quantity")
+        if item.get("unit_mismatch") or item.get("unit_grounded") is False:
+            missing.append("unit")
+
+        if item.get("ambiguous_candidates"):
+            missing.append("exact product or pack size")
+
+        try:
+            price = Decimal(str(item.get("unit_price")))
+            price_valid = price.is_finite() and Decimal("0") < price <= Decimal("10000000")
+        except (InvalidOperation, TypeError, ValueError):
+            price_valid = False
+        if (
+            item.get("price_missing")
+            or item.get("price_needs_confirmation")
+            or not price_valid
+        ):
+            missing.append("selling price")
+        if item.get("price_role_inferred"):
+            missing.append("whether the amount is per item or the line total")
+
+        if missing:
+            # Preserve order while avoiding duplicate field labels.
+            fields = list(dict.fromkeys(missing))
+            if len(fields) == 1:
+                detail = fields[0]
+            elif len(fields) == 2:
+                detail = f"{fields[0]} and {fields[1]}"
+            else:
+                detail = ", ".join(fields[:-1]) + f", and {fields[-1]}"
+            summaries.append(f"{name}: {detail}")
+
+    if not summaries:
+        return None
+
+    # One combined prompt replaces the previous one-question-per-item loop.
+    details = "; ".join(summaries[:12])
+    return (
+        "I have the bill items, but I need these details together before I can "
+        f"prepare the preview: {details}. Please reply once with all the missing "
+        "details (you can mention each item on the same line)."
+    )[:1200]
+
+
 async def _prepare_bill(db: Session, context: dict) -> dict:
     """Use the existing parser; produce only a persisted, expiring preview."""
     user_text = str(context.get("user_text") or "").strip()
@@ -1035,6 +1100,15 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
             "success": False,
             "needs_clarification": True,
             "message": (parsed or {}).get("clarification_question") or "I could not identify bill items. Please say the product, quantity and price again.",
+            "parser": parsed,
+        }
+
+    combined_missing_details = _bill_missing_details_message(parsed.get("items") or [])
+    if combined_missing_details:
+        return {
+            "success": False,
+            "needs_clarification": True,
+            "message": combined_missing_details,
             "parser": parsed,
         }
 
