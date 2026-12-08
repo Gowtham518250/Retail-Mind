@@ -113,7 +113,11 @@ def register_user(
     """
     try:
         # Check if email already exists
-        existing_user = db.query(User).filter(User.email == user_data.email).first()
+        from sqlalchemy import func
+        normalized_email = user_data.email.strip().lower()
+        existing_user = db.query(User).filter(
+            func.lower(User.email) == normalized_email
+        ).first()
         if existing_user:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -126,7 +130,7 @@ def register_user(
         # Create new user
         new_user = User(
             user_name=user_data.user_name,
-            email=user_data.email.strip().lower(),
+            email=normalized_email,
             password=hashed_password,
             user_type=ROLE_OWNER,
             is_active=True,
@@ -140,7 +144,7 @@ def register_user(
             ShopProfile(
                 shop_id=new_user.id,
                 shop_name=f"{user_data.user_name}'s Shop"[:200],
-                email=user_data.email.strip().lower(),
+                email=normalized_email,
             )
         )
         db.commit()
