@@ -190,7 +190,7 @@ async def run_chat_turn(
 
     try:
         result = await invoke_agent(messages, context, allow_actions=allow_actions)
-    except Exception:
+    except Exception as exc:
         # Record a visible failure turn without exposing provider diagnostics.
         # Tool code may have rolled the session back, so start a fresh transaction.
         db.rollback()
@@ -227,6 +227,15 @@ async def run_chat_turn(
                 "Your message is saved; please try again."
             )
             headers = {}
+        # Put the identifier in the JSON body as well as a header so Flutter
+        # web can recover it even when cross-origin headers are not exposed.
+        if isinstance(detail, dict):
+            detail = {**detail, "conversation_id": str(conversation_id)}
+        else:
+            detail = {
+                "message": str(detail or "The assistant request failed."),
+                "conversation_id": str(conversation_id),
+            }
         headers["X-Agent-Conversation-Id"] = str(conversation_id)
         raise HTTPException(
             status_code=status_code,
