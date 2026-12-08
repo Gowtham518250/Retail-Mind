@@ -3,7 +3,7 @@ Authentication Hardening Service
 Implements token rotation, secure session management, and enhanced authentication security.
 """
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
 from sqlalchemy import and_, or_
@@ -17,8 +17,13 @@ import secrets
 import logging
 
 from db import get_db
-from models import User, RefreshToken, SessionToken
-from security import verify_password, hash_password, get_current_user
+from models import User, RefreshToken, SessionToken, ShopProfile
+from security import (
+    verify_password, hash_password, get_current_user,
+    ROLE_OWNER, VALID_ROLES, check_login_lockout,
+    record_login_failure, record_login_success,
+)
+from rate_limiter import rate_limit_endpoint, get_client_ip, ip_rate_limiter
 
 router = APIRouter(prefix="/api/auth-hardened", tags=["authentication hardened"])
 logger = logging.getLogger(__name__)
@@ -97,8 +102,10 @@ class LogoutResponse(BaseModel):
 # ==================== AUTHENTICATION ENDPOINTS ====================
 
 @router.post("/register", response_model=LoginResponse)
+@rate_limit_endpoint(max_requests=3, window_seconds=60)
 def register_user(
     user_data: UserRegistration,
+    request: Request,
     db: Session = Depends(get_db)
 ):
     """
@@ -119,16 +126,30 @@ def register_user(
         # Create new user
         new_user = User(
             user_name=user_data.user_name,
-            email=user_data.email,
-            password=hashed_password
+            email=user_data.email.strip().lower(),
+            password=hashed_password,
+            user_type=ROLE_OWNER,
+            is_active=True,
         )
-        
+
+        # A new owner must have a shop profile before receiving an authenticated
+        # session. Create both records in the same transaction.
         db.add(new_user)
+        db.flush()
+        db.add(
+            ShopProfile(
+                shop_id=new_user.id,
+                shop_name=f"{user_data.user_name}'s Shop"[:200],
+                email=user_data.email.strip().lower(),
+            )
+        )
         db.commit()
         db.refresh(new_user)
-        
-        # Generate tokens
-        access_token, refresh_token = _create_tokens(new_user.id, new_user.email)
+
+        # Issue an access token that the shared RBAC dependencies can validate.
+        access_token, refresh_token = _create_tokens(
+            new_user.id, new_user.email, new_user.user_type
+        )
         
         # Store refresh token
         _store_refresh_token(db, new_user.id, refresh_token)
@@ -159,8 +180,10 @@ class HardenedLoginRequest(BaseModel):
     password: str
 
 @router.post("/login", response_model=LoginResponse)
+@rate_limit_endpoint(max_requests=5, window_seconds=60)
 def login_user(
     login_data: HardenedLoginRequest,
+    request: Request,
     db: Session = Depends(get_db)
 ):
     """
@@ -168,20 +191,47 @@ def login_user(
     Implements rate limiting and account lockout after failed attempts.
     """
     try:
-        # Find user by email
-        user = db.query(User).filter(User.email == login_data.email).first()
-        
+        ip = get_client_ip(request)
+        if ip_rate_limiter.is_blocked(ip):
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many failed login attempts. Please try again later.",
+            )
+        check_login_lockout(ip)
+
+        # Find user by email without case-sensitive account lookup.
+        from sqlalchemy import func
+        normalized_email = login_data.email.strip().lower()
+        user = db.query(User).filter(func.lower(User.email) == normalized_email).first()
+
         if not user or not verify_password(login_data.password, user.password):
-            # Log failed attempt (implement rate limiting here)
-            logger.warning("Failed login attempt")
+            ip_rate_limiter.record_failure(ip)
+            record_login_failure(ip)
+            logger.warning("Failed hardened login attempt")
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Incorrect email or password",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        
-        # Generate new tokens
-        access_token, refresh_token = _create_tokens(user.id, user.email)
+
+        if not user.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Account is deactivated. Please contact support.",
+            )
+
+        role = str(getattr(user, "user_type", "") or "").strip().upper()
+        if role not in VALID_ROLES:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Account role is invalid. Please contact support.",
+            )
+
+        ip_rate_limiter.record_success(ip)
+        record_login_success(ip)
+
+        # Generate role-bearing tokens accepted by the shared RBAC dependencies.
+        access_token, refresh_token = _create_tokens(user.id, user.email, role)
         
         # Store refresh token (rotation)
         _store_refresh_token(db, user.id, refresh_token)
@@ -242,17 +292,24 @@ def refresh_token(
         
         # Get user
         user = db.query(User).filter(User.id == refresh_token_record.user_id).first()
-        if not user:
+        if not user or not user.is_active:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="User not found"
+                detail="User not found or inactive"
             )
-        
-        # Invalidate old refresh token (rotation)
+
+        role = str(getattr(user, "user_type", "") or "").strip().upper()
+        if role not in VALID_ROLES:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Account role is invalid."
+            )
+
+        # Invalidate old refresh token (rotation).
         refresh_token_record.is_valid = False
-        
-        # Generate new tokens
-        new_access_token, new_refresh_token = _create_tokens(user.id, user.email)
+
+        # Generate new tokens with the current database role.
+        new_access_token, new_refresh_token = _create_tokens(user.id, user.email, role)
         
         # Store new refresh token
         _store_refresh_token(db, user.id, new_refresh_token)
@@ -361,11 +418,16 @@ def logout_all_devices(
 @router.get("/active-sessions/{user_id}")
 def get_active_sessions(
     user_id: int,
+    current_user: int = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """
-    Get all active sessions for a user.
-    """
+    """Return session metadata only to the authenticated owner who owns it."""
+    if user_id != current_user:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cannot view sessions for another user.",
+        )
+
     try:
         sessions = db.query(SessionToken).filter(
             SessionToken.user_id == user_id,
@@ -395,13 +457,19 @@ def get_active_sessions(
 
 # ==================== HELPER FUNCTIONS ====================
 
-def _create_tokens(user_id: int, email: str) -> tuple[str, str]:
-    """Create access and refresh tokens"""
+def _create_tokens(user_id: int, email: str, role: str) -> tuple[str, str]:
+    """Create role-bearing access and refresh tokens for shared RBAC validation."""
+    normalized_role = str(role or "").strip().upper()
+    if normalized_role not in VALID_ROLES:
+        raise ValueError("Cannot issue a token for an invalid account role.")
+
     # Access token
     access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     access_token_payload = {
         "sub": str(user_id),
         "email": email,
+        "role": normalized_role,
+        "user_type": normalized_role,
         "type": "access",
         "exp": datetime.utcnow() + access_token_expires
     }
@@ -412,6 +480,8 @@ def _create_tokens(user_id: int, email: str) -> tuple[str, str]:
     refresh_token_payload = {
         "sub": str(user_id),
         "email": email,
+        "role": normalized_role,
+        "user_type": normalized_role,
         "type": "refresh",
         "exp": datetime.utcnow() + refresh_token_expires,
         "jti": secrets.token_urlsafe(32)  # Unique identifier for rotation

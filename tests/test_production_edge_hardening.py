@@ -1,0 +1,100 @@
+"""Release regressions for production middleware and legacy auth edge cases."""
+from pathlib import Path
+import os
+
+import pytest
+from fastapi import HTTPException
+from starlette.requests import Request
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def source(path: str) -> str:
+    return (ROOT / path).read_text(encoding="utf-8")
+
+
+def test_cors_allows_guest_order_tracking_header():
+    app_source = source("app.py")
+    allowed_headers = app_source.split("allow_headers=[", 1)[1].split("]", 1)[0]
+    assert '"X-Guest-Tracking-Token"' in allowed_headers
+
+
+def test_order_transition_precheck_scopes_lookup_to_authenticated_shop():
+    middleware_source = source("production_hardening_middleware.py")
+    assert "def _authorized_owner_id(" in middleware_source
+    assert "owner_id = _authorized_owner_id(request)" in middleware_source
+    assert "OnlineOrder.id == order_id" in middleware_source
+    assert "OnlineOrder.shop_id == owner_id" in middleware_source
+
+
+def test_hardened_auth_tokens_include_role_claims():
+    os.environ.setdefault(
+        "SECRET_KEY",
+        "ci-production-edge-hardening-test-secret-key-1234567890",
+    )
+    import jwt
+    import auth_hardening_service as auth
+
+    access, refresh = auth._create_tokens(123, "owner@example.com", "OWNER")
+    access_payload = jwt.decode(
+        access, auth.SECRET_KEY, algorithms=[auth.ALGORITHM]
+    )
+    refresh_payload = jwt.decode(
+        refresh, auth.SECRET_KEY, algorithms=[auth.ALGORITHM]
+    )
+    assert access_payload["role"] == "OWNER"
+    assert access_payload["user_type"] == "OWNER"
+    assert access_payload["type"] == "access"
+    assert refresh_payload["role"] == "OWNER"
+    assert refresh_payload["user_type"] == "OWNER"
+    assert refresh_payload["type"] == "refresh"
+
+
+def test_hardened_active_sessions_cannot_be_read_by_another_owner():
+    os.environ.setdefault(
+        "SECRET_KEY",
+        "ci-production-edge-hardening-test-secret-key-1234567890",
+    )
+    import auth_hardening_service as auth
+
+    with pytest.raises(HTTPException) as error:
+        auth.get_active_sessions(999, current_user=123, db=object())
+    assert error.value.status_code == 403
+
+
+def test_owner_id_extractor_rejects_non_owner_and_refresh_tokens(monkeypatch):
+    import production_hardening_middleware as middleware
+
+    request = Request({
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "https",
+        "path": "/store/owner/orders/4/action",
+        "raw_path": b"/store/owner/orders/4/action",
+        "query_string": b"action=ACCEPT",
+        "headers": [(b"authorization", b"Bearer test-token")],
+        "client": ("127.0.0.1", 12345),
+        "server": ("example.test", 443),
+    })
+
+    monkeypatch.setattr(
+        middleware,
+        "decode_token",
+        lambda token: {"sub": "123", "role": "OWNER", "type": "access"},
+    )
+    assert middleware._authorized_owner_id(request) == 123
+
+    monkeypatch.setattr(
+        middleware,
+        "decode_token",
+        lambda token: {"sub": "123", "role": "CUSTOMER", "type": "access"},
+    )
+    assert middleware._authorized_owner_id(request) is None
+
+    monkeypatch.setattr(
+        middleware,
+        "decode_token",
+        lambda token: {"sub": "123", "role": "OWNER", "type": "refresh"},
+    )
+    assert middleware._authorized_owner_id(request) is None

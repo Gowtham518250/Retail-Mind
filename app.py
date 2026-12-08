@@ -499,6 +499,7 @@ api.add_middleware(
         "Accept-Language",
         "Content-Language",
         "X-Device-ID",
+        "X-Guest-Tracking-Token",
     ],
 )
 
