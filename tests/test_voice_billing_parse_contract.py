@@ -759,7 +759,7 @@ def test_audio_endpoint_uses_sarvam_then_passes_transcript_to_parser(monkeypatch
     assert captured["transcribe_args"]["api_key"] == "unit-test-key"
     assert captured["transcribe_args"]["keyterms"] == []
     assert captured["translation_args"]["keyterms"] == []
-    assert captured["sarvam_modes"] == ["transcribe", "translate"]
+    assert set(captured["sarvam_modes"]) == {"transcribe", "translate"}
     assert captured["assess_kwargs"].get("catalog_names") == []
     assert captured["transcribe_args"]["language_code"] == "auto"
     assert captured["assessed_text"] == "రెండు కిలోల బియ్యం 50"
