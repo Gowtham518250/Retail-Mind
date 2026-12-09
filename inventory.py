@@ -5634,7 +5634,7 @@ async def parse_voice_billing_audio(
     if len(audio_bytes) > 20 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="The audio recording exceeds the 20 MB limit.")
     if audio_duration_ms is not None and (
-        isinstance(audio_duration_ms, bool) or audio_duration_ms < 0 or audio_duration_ms > 30 * 60 * 1000
+        isinstance(audio_duration_ms, bool) or audio_duration_ms <= 0 or audio_duration_ms > 30 * 60 * 1000
     ):
         raise HTTPException(
             status_code=422,
