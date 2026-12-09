@@ -1080,7 +1080,7 @@ def test_telugu_bendakaya_is_okra_not_brinjal_when_llm_translation_is_wrong(monk
     )
 
     tomato_line, okra_line = result["items"]
-    assert tomato_line["product_name"] == "Tomato"
+    assert tomato_line["product_name"] == "Tomatoes"
     assert tomato_line["product_id"] == tomato.id
     assert okra_line["product_name"] == "Okra"
     assert okra_line["product_name_local"] == "బెండకాయలు"
