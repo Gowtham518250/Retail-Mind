@@ -1390,3 +1390,42 @@ def test_truncated_english_name_cannot_match_a_shorter_catalog_product(monkeypat
     assert item["product_name"].casefold() == "dragon fruit"
     assert item["product_id"] is None
     assert item["catalog_matched"] is False
+
+
+def test_truncated_native_script_name_displays_complete_source_phrase_for_any_product(monkeypatch):
+    generic_fruit = SimpleNamespace(
+        id=94,
+        product_name="Fruit",
+        sku="FRUIT-03",
+        category="Produce",
+        unit_price=20,
+        current_stock=10,
+        user_id=7,
+        is_active=True,
+        unit="kg",
+    )
+    result, _, _, _ = _run_voice_billing_endpoint(
+        monkeypatch,
+        [{
+            "product_name_en": "Fruit",
+            "product_name_local": "పండు",
+            "quantity": 2,
+            "spoken_unit": "kg",
+            "spoken_price_amount": 80,
+            "spoken_price_kind": "unit",
+            "confidence": 0.98,
+        }],
+        transcript="2 kg నుంగు పండు 80",
+        language_code="te-IN",
+        catalog_products=[generic_fruit],
+        translated_text="2 kg ice apple 80",
+    )
+
+    assert result["success"] is True
+    item = result["items"][0]
+    assert item["spoken_product_name"] == "నుంగు పండు"
+    assert item["display_name"] == "నుంగు పండు"
+    assert item["product_id"] is None
+    assert item["catalog_matched"] is False
+    assert item["name_needs_confirmation"] is True
+    assert item["needs_confirmation"] is True
