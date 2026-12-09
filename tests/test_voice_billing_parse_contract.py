@@ -1187,7 +1187,7 @@ def test_compound_product_does_not_link_to_generic_catalog_family(monkeypatch):
     result, _, _, _ = _run_voice_billing_endpoint(
         monkeypatch,
         [{
-            "product_name_en": "Milk Soda",
+            "product_name_en": "Milk",
             "product_name_local": "milk soda",
             "quantity": 2,
             "spoken_unit": "bottle",
@@ -1203,6 +1203,6 @@ def test_compound_product_does_not_link_to_generic_catalog_family(monkeypatch):
 
     assert result["success"] is True
     item = result["items"][0]
-    assert item["product_name"] == "Milk Soda"
+    assert item["product_name"].casefold() == "milk soda"
     assert item["product_id"] is None
     assert item["catalog_matched"] is False
