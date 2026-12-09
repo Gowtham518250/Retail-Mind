@@ -4430,30 +4430,35 @@ async def parse_voice_billing(
             proposed_family = _voice_billing_product_family_for_name(proposed_name)
             if source_is_exact_family and proposed_family != source_canonical_key:
                 proposed_name = _VOICE_BILLING_CANONICAL_ENGLISH_NAMES[source_canonical_key]
+                # The source itself proves this is exactly the base family, so
+                # replace a contradictory model-local label with the source alias.
+                raw["product_name_local"] = verified_local_name
+            else:
+                # For compound names, keep every word from the extractor rather
+                # than replacing the full phrase with a family alias. If the
+                # model-local phrase is a contradictory native-script label and
+                # the source alias is exact, the branch above corrects it.
+                local_value = str(raw.get("product_name_local") or "").strip()
+                local_key = _voice_billing_normalize(local_value)
+                evidence_tokens = set(
+                    _voice_billing_normalize(" ".join(identity_evidence)).split()
+                )
+                local_tokens = set(local_key.split())
+                if (
+                    local_value
+                    and not _voice_billing_is_english_text(local_value)
+                    and local_tokens
+                    and local_tokens.issubset(evidence_tokens)
+                ):
+                    raw["product_name_local"] = local_value
             raw["product_name_en"] = proposed_name
-            # Do not overwrite product_name_local with a base alias. The original
-            # extracted phrase is retained so compound/uncommon product names
-            # remain visible and can be confirmed by the shop owner.
             extracted_phrases = [
                 _voice_billing_normalize(str(raw.get(field) or ""))
                 for field in ("product_name_local", "product_name_en", "product_name")
             ]
-            local_name_is_spoken = bool(
-                str(raw.get("product_name_local") or "").strip()
-                and (
-                    _voice_billing_normalize(str(raw.get("product_name_local") or ""))
-                    in {
-                        _voice_billing_normalize(value)
-                        for value in identity_evidence
-                    }
-                    or _voice_billing_source_alias_for_item(
-                        str(raw.get("product_name_local") or ""),
-                        identity_evidence,
-                        allow_inferred=display_language not in {"auto", "en"},
-                    )
-                    is not None
-                )
-            )
+            # A recognized alias establishes a search anchor only. Full identity
+            # remains subject to the complete-name catalogue guard below.
+            local_name_is_spoken = True
         if confidence_too_low:
             unresolved.append(
                 f"{proposed_name or 'Item'}: the AI marked the product match as low confidence"
