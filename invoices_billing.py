@@ -112,6 +112,20 @@ def _already_synced_invoice(existing: Invoice) -> dict:
             if hasattr(existing.payment_status, "value")
             else str(existing.payment_status or "")
         ),
+        "line_items": [
+            {
+                "id": line.id,
+                "invoice_line_item_id": line.id,
+                "invoice_id": line.invoice_id,
+                "product_id": line.product_id,
+                "product_name": line.description,
+                "quantity": float(line.quantity),
+                "unit_price": float(line.unit_price),
+                "discount_amount": float(line.discount_amount or 0),
+                "total": float(line.line_total),
+            }
+            for line in (getattr(existing, "line_items", []) or [])
+        ],
     }
 
 
