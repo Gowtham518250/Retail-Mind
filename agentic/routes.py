@@ -23,6 +23,7 @@ from sarvam_speech import SarvamSpeechError, app_language_code, transcribe_with_
 from .registry import list_capabilities
 from .access import resolve_agent_access
 from sarvam_tts import SarvamTTSError, synthesize_with_sarvam
+from voice_audio_validation import read_validated_audio_upload
 
 from .service import (
     confirm_agent_action as confirm_agent_action_service,
@@ -455,22 +456,9 @@ async def agent_voice(
         conversation_id = _parse_conversation_id(conversation_id)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    content_type = (audio.content_type or "").split(";", 1)[0].strip().lower()
-    suffix = os.path.splitext(audio.filename or "")[1].lower()
-    allowed_suffixes = {".wav", ".mp3", ".m4a", ".mp4", ".mpeg", ".mpga", ".webm", ".ogg", ".flac"}
-    if not content_type.startswith("audio/") and suffix not in allowed_suffixes:
-        raise HTTPException(status_code=415, detail="Unsupported audio format.")
-    if not content_type.startswith("audio/"):
-        content_type = {
-            ".wav": "audio/wav", ".mp3": "audio/mpeg", ".m4a": "audio/mp4",
-            ".mp4": "audio/mp4", ".mpeg": "audio/mpeg", ".mpga": "audio/mpeg",
-            ".webm": "audio/webm", ".ogg": "audio/ogg", ".flac": "audio/flac",
-        }.get(suffix, "audio/wav")
-    payload = await audio.read(_MAX_AUDIO_BYTES + 1)
-    if not payload:
-        raise HTTPException(status_code=422, detail="The uploaded audio is empty.")
-    if len(payload) > _MAX_AUDIO_BYTES:
-        raise HTTPException(status_code=413, detail="Audio must be 8 MB or smaller.")
+    payload, filename, content_type, _duration_ms = await read_validated_audio_upload(
+        audio, max_bytes=_MAX_AUDIO_BYTES, default_filename="owner-voice.wav"
+    )
 
     try:
         # Do not bias the speech recognizer with this shop's product catalog.
@@ -482,7 +470,7 @@ async def agent_voice(
         transcription = await run_in_threadpool(
             transcribe_with_sarvam,
             audio_bytes=payload,
-            filename=(audio.filename or "owner-voice-audio")[:120],
+            filename=filename[:120],
             content_type=content_type,
             language_code=language_code,
             keyterms=[],
