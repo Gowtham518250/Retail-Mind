@@ -4453,6 +4453,39 @@ async def parse_voice_billing(
             )
         elif not identity_evidence and len(raw_items) == 1:
             identity_evidence = (source_transcript,)
+        # Recover omitted English modifiers directly from the isolated source
+        # line before catalogue lookup. This is generic phrase preservation, not
+        # a lookup against the curated product-family list.
+        spoken_identity_tokens = _voice_billing_source_line_product_tokens(identity_evidence)
+        spoken_identity_phrase = " ".join(spoken_identity_tokens)
+        evidence_phrase = " ".join(identity_evidence)
+        proposed_tokens_before_repair = set(
+            _voice_billing_normalize(proposed_name).split()
+        )
+        local_tokens_before_repair = set(
+            _voice_billing_normalize(str(raw.get("product_name_local") or "")).split()
+        )
+        source_phrase_is_english = bool(
+            spoken_identity_phrase and _voice_billing_is_english_text(evidence_phrase)
+        )
+        if (
+            source_phrase_is_english
+            and proposed_tokens_before_repair
+            and proposed_tokens_before_repair.issubset(set(spoken_identity_tokens))
+            and (
+                not local_tokens_before_repair
+                or local_tokens_before_repair.issubset(set(spoken_identity_tokens))
+            )
+            and (
+                proposed_tokens_before_repair != set(spoken_identity_tokens)
+                or local_tokens_before_repair != set(spoken_identity_tokens)
+            )
+        ):
+            recovered_full_name = spoken_identity_phrase.title()[:120]
+            proposed_name = recovered_full_name
+            raw["product_name_en"] = recovered_full_name
+            raw["product_name_local"] = recovered_full_name
+
         # When the local label is already an English phrase that was spoken
         # verbatim, restore it before catalogue lookup if the extractor shortened
         # the English field (for example "Fruit" instead of "Dragon Fruit").
