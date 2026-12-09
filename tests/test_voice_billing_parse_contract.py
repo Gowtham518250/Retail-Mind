@@ -1244,3 +1244,94 @@ def test_compound_local_name_does_not_link_to_base_family_catalog_item(monkeypat
     assert item["display_name"] == "బాదం పాలు"
     assert item["name_needs_confirmation"] is True
     assert item["needs_confirmation"] is True
+
+
+def test_unlisted_product_keeps_its_complete_source_name_without_family_glossary(monkeypatch):
+    # This deliberately uses a product absent from the curated alias map.
+    generic_fruit = SimpleNamespace(
+        id=91,
+        product_name="Fruit",
+        sku="FRUIT-01",
+        category="Produce",
+        unit_price=25,
+        current_stock=10,
+        user_id=7,
+        is_active=True,
+        unit="kg",
+    )
+    result, _, _, _ = _run_voice_billing_endpoint(
+        monkeypatch,
+        [{
+            "product_name_en": "Nungu Fruit",
+            "product_name_local": "నుంగు పండు",
+            "quantity": 2,
+            "spoken_unit": "kg",
+            "spoken_price_amount": 80,
+            "spoken_price_kind": "unit",
+            "confidence": 0.98,
+        }],
+        transcript="2 kg నుంగు పండు 80",
+        language_code="te-IN",
+        catalog_products=[generic_fruit],
+        translated_text="2 kg ice apple 80",
+    )
+
+    assert result["success"] is True
+    item = result["items"][0]
+    assert item["product_name"] == "Nungu Fruit"
+    assert item["product_name_local"] == "నుంగు పండు"
+    assert item["display_name"] == "నుంగు పండు"
+    assert item["product_id"] is None
+    assert item["catalog_matched"] is False
+    assert item["name_needs_confirmation"] is True
+    assert item["needs_confirmation"] is True
+
+
+def test_all_grounded_modifiers_survive_family_alias_resolution():
+    from inventory import _voice_billing_source_alias_for_item
+
+    phrase = "సేంద్రీయ కొబ్బరి నూనె"
+    resolved = _voice_billing_source_alias_for_item(
+        phrase,
+        (f"1 litre {phrase} 180",),
+        allow_inferred=True,
+    )
+    assert resolved == ("oil", phrase)
+
+
+def test_compound_family_translation_cannot_authorize_stock_from_shared_word(monkeypatch):
+    base_water = SimpleNamespace(
+        id=92,
+        product_name="Water",
+        sku="WATER-01",
+        category="Beverages",
+        unit_price=20,
+        current_stock=10,
+        user_id=7,
+        is_active=True,
+        unit="bottle",
+    )
+    result, _, _, _ = _run_voice_billing_endpoint(
+        monkeypatch,
+        [{
+            "product_name_en": "Water",
+            "product_name_local": "కొబ్బరి నీళ్లు",
+            "quantity": 2,
+            "spoken_unit": "bottle",
+            "spoken_price_amount": 40,
+            "spoken_price_kind": "unit",
+            "confidence": 0.98,
+        }],
+        transcript="2 bottles కొబ్బరి నీళ్లు 40",
+        language_code="te-IN",
+        catalog_products=[base_water],
+        translated_text="2 bottles coconut water 40",
+    )
+
+    assert result["success"] is True
+    item = result["items"][0]
+    assert item["product_name_local"] == "కొబ్బరి నీళ్లు"
+    assert item["display_name"] == "కొబ్బరి నీళ్లు"
+    assert item["product_id"] is None
+    assert item["catalog_matched"] is False
+    assert item["name_needs_confirmation"] is True
