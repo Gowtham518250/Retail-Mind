@@ -15,6 +15,9 @@ from inventory import (
     _voice_billing_expand_shop_aliases,
     _voice_billing_validate_alias_text,
     _voice_billing_alias_conflicts_with_catalog,
+    _voice_billing_product_identity_status,
+    _voice_billing_cache_prompt_names,
+    _voice_billing_estimated_sarvam_cost,
     router,
 )
 
@@ -1459,3 +1462,132 @@ def test_source_phrase_extraction_ignores_attached_quantity_units():
 
     assert _voice_billing_source_line_product_tokens(("500g rice 60",)) == ("rice",)
     assert _voice_billing_source_line_product_tokens(("1.5l coconut water 90",)) == ("coconut", "water")
+
+
+
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [
+        (
+            {
+                "catalog_matched": True,
+                "name_needs_confirmation": False,
+                "ambiguous_candidates": [],
+                "source_phrase_not_preserved": False,
+                "custom_name_grounded": False,
+            },
+            "verified_catalog",
+        ),
+        (
+            {
+                "catalog_matched": False,
+                "name_needs_confirmation": False,
+                "ambiguous_candidates": [],
+                "source_phrase_not_preserved": False,
+                "custom_name_grounded": True,
+            },
+            "custom_untracked",
+        ),
+        (
+            {
+                "catalog_matched": True,
+                "name_needs_confirmation": True,
+                "ambiguous_candidates": [],
+                "source_phrase_not_preserved": False,
+                "custom_name_grounded": False,
+            },
+            "needs_confirmation",
+        ),
+        (
+            {
+                "catalog_matched": True,
+                "name_needs_confirmation": False,
+                "ambiguous_candidates": [{"name": "Milk 500ml"}],
+                "source_phrase_not_preserved": False,
+                "custom_name_grounded": False,
+            },
+            "needs_confirmation",
+        ),
+        (
+            {
+                "catalog_matched": False,
+                "name_needs_confirmation": False,
+                "ambiguous_candidates": [],
+                "source_phrase_not_preserved": False,
+                "custom_name_grounded": False,
+            },
+            "needs_confirmation",
+        ),
+    ],
+)
+def test_product_identity_decision_uses_evidence_not_only_llm_confidence(kwargs, expected):
+    assert _voice_billing_product_identity_status(**kwargs) == expected
+
+
+def test_prompt_vocabulary_cache_is_shop_and_language_scoped_bounded_and_ttl_expired():
+    cache = {}
+    _voice_billing_cache_prompt_names(cache, (101, "te"), ["Boost Telugu"], now=100.0)
+    _voice_billing_cache_prompt_names(cache, (202, "te"), ["Boost Hindi"], now=100.0)
+
+    assert cache[(101, "te")][1] == ("Boost Telugu",)
+    assert cache[(202, "te")][1] == ("Boost Hindi",)
+
+    # An expired first shop entry is removed on the next cache write.
+    _voice_billing_cache_prompt_names(cache, (303, "hi"), ["Milk"], now=401.0)
+    assert (101, "te") not in cache
+    assert (202, "te") not in cache
+    assert cache[(303, "hi")][1] == ("Milk",)
+
+
+def test_prompt_vocabulary_cache_evicts_oldest_entry_at_capacity():
+    from inventory import _VOICE_BILLING_PROMPT_VOCAB_CACHE_MAX_ENTRIES
+
+    cache = {
+        (index, "en"): (float(index), (f"Product {index}",))
+        for index in range(_VOICE_BILLING_PROMPT_VOCAB_CACHE_MAX_ENTRIES)
+    }
+    _voice_billing_cache_prompt_names(cache, (99999, "te"), ["Boost"], now=2000.0)
+
+    assert len(cache) == _VOICE_BILLING_PROMPT_VOCAB_CACHE_MAX_ENTRIES
+    assert (0, "en") not in cache
+    assert cache[(99999, "te")][1] == ("Boost",)
+
+
+def test_sarvam_cost_estimate_requires_real_duration_and_configured_rates():
+    rates = {
+        "SARVAM_VOICE_BILLING_STT_COST_PER_MINUTE_INR": "0.60",
+        "SARVAM_VOICE_BILLING_TRANSLATION_COST_PER_MINUTE_INR": "0.25",
+    }
+    cost, status = _voice_billing_estimated_sarvam_cost(
+        audio_duration_ms=60000,
+        modes_attempted=["transcribe", "translate"],
+        environ=rates,
+    )
+    assert cost == pytest.approx(0.85)
+    assert status == "configured_per_minute_rates"
+
+    missing_cost, missing_status = _voice_billing_estimated_sarvam_cost(
+        audio_duration_ms=None,
+        modes_attempted=["transcribe"],
+        environ=rates,
+    )
+    assert missing_cost is None
+    assert missing_status == "duration_not_provided"
+
+    unconfigured_cost, unconfigured_status = _voice_billing_estimated_sarvam_cost(
+        audio_duration_ms=60000,
+        modes_attempted=["transcribe"],
+        environ={},
+    )
+    assert unconfigured_cost is None
+    assert unconfigured_status == "rates_not_configured"
+
+
+def test_sarvam_cost_estimate_rejects_invalid_rate_configuration():
+    cost, status = _voice_billing_estimated_sarvam_cost(
+        audio_duration_ms=60000,
+        modes_attempted=["transcribe"],
+        environ={"SARVAM_VOICE_BILLING_STT_COST_PER_MINUTE_INR": "-1"},
+    )
+    assert cost is None
+    assert status == "invalid_rate_configuration"
