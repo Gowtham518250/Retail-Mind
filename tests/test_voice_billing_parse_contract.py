@@ -18,6 +18,7 @@ from inventory import (
     _voice_billing_product_identity_status,
     _voice_billing_cache_prompt_names,
     _voice_billing_estimated_sarvam_cost,
+    _voice_billing_validate_audio_duration_ms,
     router,
 )
 
@@ -1598,3 +1599,21 @@ def test_sarvam_cost_estimate_rejects_invalid_rate_configuration():
     )
     assert cost is None
     assert status == "invalid_rate_configuration"
+
+
+
+@pytest.mark.parametrize(
+    "duration, expected",
+    [
+        (None, None),
+        (1, None),
+        (30000, None),
+        (0, "Audio duration must be greater than zero."),
+        (-1, "Audio duration must be greater than zero."),
+        (30001, "This voice-billing recording is longer than 30 seconds. Please record a shorter phrase."),
+        ("not-a-number", "Audio duration must be a whole number of milliseconds."),
+        (True, "Audio duration must be a whole number of milliseconds."),
+    ],
+)
+def test_sarvam_rest_audio_duration_validation(duration, expected):
+    assert _voice_billing_validate_audio_duration_ms(duration) == expected
