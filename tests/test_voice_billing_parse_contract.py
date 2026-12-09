@@ -110,6 +110,62 @@ def test_voice_billing_alias_expansion_does_not_choose_between_pack_sizes():
     assert result.product is None
 
 
+class _AliasReplayQuery:
+    def __init__(self, model, rows):
+        self.model = model
+        self.rows = rows
+
+    def filter(self, *conditions):
+        return self
+
+    def first(self):
+        return self.rows.get(self.model.__name__)
+
+    def all(self):
+        value = self.rows.get(self.model.__name__)
+        return value if isinstance(value, list) else []
+
+
+class _AliasReplayDb:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def query(self, model):
+        return _AliasReplayQuery(model, self.rows)
+
+
+def test_replayed_invoice_line_does_not_increment_alias_confirmation_count():
+    from models import Invoice, InvoiceLineItem, Product, ProductVoiceAlias, ProductVoiceAliasConfirmationEvent
+
+    product = SimpleNamespace(id=5, product_name="Boost 500g", is_active=True)
+    alias = SimpleNamespace(id=9, confirmation_count=2, is_active=False)
+    rows = {
+        Invoice.__name__: SimpleNamespace(id=10, user_id=7),
+        InvoiceLineItem.__name__: SimpleNamespace(id=22, invoice_id=10, product_id=5),
+        Product.__name__: [product],
+        ProductVoiceAliasConfirmationEvent.__name__: SimpleNamespace(
+            alias_id=9,
+            product_id=5,
+            normalized_alias="bubt",
+            language_code="en",
+        ),
+        ProductVoiceAlias.__name__: alias,
+    }
+    request = VoiceBillingAliasCorrectionRequest(
+        alias_text="bubt",
+        product_name="Boost 500g",
+        language_code="en",
+        invoice_id=10,
+        invoice_line_item_id=22,
+    )
+    result = asyncio.run(
+        record_voice_billing_alias(request, user_id=7, db=_AliasReplayDb(rows))
+    )
+    assert result["duplicate"] is True
+    assert result["confirmation_count"] == 2
+    assert alias.confirmation_count == 2
+
+
 def test_alias_confirmation_without_a_saved_invoice_line_does_not_count():
     request = VoiceBillingAliasCorrectionRequest(
         alias_text="bubt",
