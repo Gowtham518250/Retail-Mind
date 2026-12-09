@@ -12,6 +12,7 @@ from urllib.parse import urlencode
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
+from voice_audio_validation import read_validated_audio_upload
 from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
@@ -4022,22 +4023,10 @@ def _transcribe_audio_with_sarvam(
 
 
 async def _read_voice_upload(audio: UploadFile) -> tuple[bytes, str, str]:
-    """Validate and read an audio upload once, with a strict size cap."""
-    suffix = Path(audio.filename or "").suffix.lower()
-    content_type = (audio.content_type or "").lower()
-    if not content_type.startswith("audio/") and suffix not in VOICE_AUDIO_SUFFIXES:
-        raise HTTPException(status_code=415, detail="Upload a supported audio recording.")
-
-    content = await audio.read(VOICE_AUDIO_MAX_BYTES + 1)
-    if not content:
-        raise HTTPException(status_code=422, detail="The audio recording is empty.")
-    if len(content) > VOICE_AUDIO_MAX_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail="The audio recording exceeds the 20 MB limit.",
-        )
-    filename = Path(audio.filename or "voice-query.wav").name
-    media_type = content_type if content_type.startswith("audio/") else "audio/wav"
+    """Validate actual media duration before query transcription."""
+    content, filename, media_type, _duration_ms = await read_validated_audio_upload(
+        audio, max_bytes=VOICE_AUDIO_MAX_BYTES, default_filename="voice-query.wav"
+    )
     return content, filename, media_type
 
 

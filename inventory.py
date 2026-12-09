@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field, field_validator
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
+from voice_audio_validation import read_validated_audio_upload
 import httpx
 import re
 from typing import Any, Dict, List, Optional
@@ -34,7 +35,7 @@ from db import sessionLocal, get_db
 from security import get_current_user as check_current_user
 from models import (
     Product, ProductCreateRequest, StockMovement, ProductBatch, Notification,
-    Invoice, InvoiceLineItem, InvoiceStatus, ProductVoiceAlias,
+    Invoice, InvoiceLineItem, InvoiceStatus, ProductVoiceAlias, ProductVoiceAliasConfirmationEvent,
 )
 from growth_marketing_automation import enqueue_product_created_trigger
 from stock_service import StockService
@@ -2093,10 +2094,12 @@ class VoiceBillingParseRequest(BaseModel):
 
 
 class VoiceBillingAliasCorrectionRequest(BaseModel):
-    """Cashier-confirmed pronunciation correction for an existing catalog product."""
+    """Cashier-confirmed pronunciation correction linked to a saved invoice line."""
     alias_text: str = Field(..., min_length=1, max_length=80)
     product_name: str = Field(..., min_length=1, max_length=120)
     language_code: str = Field(default="en", min_length=2, max_length=16)
+    invoice_id: Optional[int] = Field(default=None, gt=0)
+    invoice_line_item_id: Optional[int] = Field(default=None, gt=0)
 
 
 _VOICE_BILLING_ALIASES = {
@@ -3556,133 +3559,157 @@ async def record_voice_billing_alias(
     user_id: int = Depends(check_current_user),
     db: Session = Depends(get_db),
 ):
-    """Record an explicit cashier correction for a product in the authenticated shop.
-
-    Aliases become active after three matching corrections. The client cannot
-    provide a tenant ID, and a product from another shop cannot be referenced.
-    """
+    """Learn pronunciation only from a distinct, server-persisted invoice line."""
     shop_id = int(user_id)
     language_code = _voice_billing_base_language_code(request.language_code)
     if language_code == "auto" or not re.fullmatch(r"[a-z]{2,3}", language_code):
         raise HTTPException(status_code=422, detail="Choose a supported voice language.")
+    if not request.invoice_id or not request.invoice_line_item_id:
+        return {
+            "recorded": False, "active": False, "confirmation_count": 0,
+            "minimum_confirmations": 3,
+            "reason": "A saved invoice_id and invoice_line_item_id are required to count a unique sale confirmation.",
+        }
 
     normalized_alias = _voice_billing_validate_alias_text(request.alias_text)
     canonical_name = _voice_billing_normalize(request.product_name)
-    active_products = (
-        db.query(Product)
-        .filter(Product.user_id == shop_id, Product.is_active.is_(True))
-        .all()
-    )
+    invoice = db.query(Invoice).filter(
+        Invoice.id == request.invoice_id, Invoice.user_id == shop_id
+    ).first()
+    if invoice is None:
+        raise HTTPException(status_code=404, detail="The referenced invoice was not found in this shop.")
+    invoice_line = db.query(InvoiceLineItem).filter(
+        InvoiceLineItem.id == request.invoice_line_item_id,
+        InvoiceLineItem.invoice_id == invoice.id,
+    ).first()
+    if invoice_line is None or invoice_line.product_id is None:
+        raise HTTPException(status_code=409, detail="The invoice line is not a stock-linked catalog sale.")
+
+    active_products = db.query(Product).filter(
+        Product.user_id == shop_id, Product.is_active.is_(True)
+    ).all()
     matching_products = [
-        product
-        for product in active_products
+        product for product in active_products
         if _voice_billing_normalize(product.product_name) == canonical_name
     ]
     if not matching_products:
         return {
-            "recorded": False,
-            "active": False,
-            "confirmation_count": 0,
+            "recorded": False, "active": False, "confirmation_count": 0,
             "minimum_confirmations": 3,
             "reason": "Choose the exact name of an active catalog product before saving this pronunciation.",
         }
     if len(matching_products) != 1:
-        raise HTTPException(
-            status_code=409,
-            detail="More than one catalog product has this exact name. The pronunciation was not saved.",
-        )
+        raise HTTPException(status_code=409, detail="More than one catalog product has this exact name.")
     product = matching_products[0]
-
-    if _voice_billing_alias_conflicts_with_catalog(
-        normalized_alias,
-        int(product.id),
-        active_products,
-    ):
+    if int(invoice_line.product_id) != int(product.id):
+        raise HTTPException(status_code=409, detail="The invoice line product does not match the selected catalog product.")
+    if _voice_billing_alias_conflicts_with_catalog(normalized_alias, int(product.id), active_products):
         raise HTTPException(
             status_code=409,
-            detail=(
-                "This pronunciation overlaps another product name in this shop. "
-                "Use a more distinctive spoken phrase."
-            ),
+            detail="This pronunciation overlaps another product name in this shop. Use a more distinctive phrase.",
         )
-
     canonical_phrase = _voice_billing_safe_alias_product_phrase(product.product_name)
     if not canonical_phrase:
-        raise HTTPException(
-            status_code=422,
-            detail="This catalog product does not have a safe name phrase for voice learning.",
-        )
+        raise HTTPException(status_code=422, detail="This catalog product does not have a safe name phrase for voice learning.")
     if normalized_alias == _voice_billing_normalize(canonical_phrase):
         return {
-            "recorded": False,
-            "active": False,
-            "confirmation_count": 0,
+            "recorded": False, "active": False, "confirmation_count": 0,
             "minimum_confirmations": 3,
             "reason": "The recognized phrase already matches the catalog product.",
         }
 
-    alias = (
-        db.query(ProductVoiceAlias)
-        .filter(
+    def duplicate_response(event):
+        if (
+            int(event.product_id) != int(product.id)
+            or event.normalized_alias != normalized_alias
+            or event.language_code != language_code
+        ):
+            raise HTTPException(status_code=409, detail="This invoice line has already confirmed a different voice alias.")
+        current_alias = db.query(ProductVoiceAlias).filter(
+            ProductVoiceAlias.id == event.alias_id, ProductVoiceAlias.user_id == shop_id
+        ).first()
+        return {
+            "recorded": False, "duplicate": True,
+            "active": bool(current_alias.is_active) if current_alias else False,
+            "confirmation_count": int(current_alias.confirmation_count or 0) if current_alias else 0,
+            "minimum_confirmations": 3, "language_code": language_code,
+            "product_id": int(product.id), "invoice_id": int(invoice.id),
+            "invoice_line_item_id": int(invoice_line.id),
+            "reason": "This saved invoice line was already counted.",
+        }
+
+    existing_event = db.query(ProductVoiceAliasConfirmationEvent).filter(
+        ProductVoiceAliasConfirmationEvent.user_id == shop_id,
+        ProductVoiceAliasConfirmationEvent.invoice_line_item_id == invoice_line.id,
+    ).first()
+    if existing_event is not None:
+        return duplicate_response(existing_event)
+
+    alias = None
+    for attempt in range(2):
+        alias = db.query(ProductVoiceAlias).filter(
             ProductVoiceAlias.user_id == shop_id,
             ProductVoiceAlias.language_code == language_code,
             ProductVoiceAlias.normalized_alias == normalized_alias,
-        )
-        .first()
-    )
-    if alias is not None and int(alias.product_id) != int(product.id):
-        raise HTTPException(
-            status_code=409,
-            detail="This pronunciation is already linked to a different product in this shop and language.",
-        )
-
-    if alias is None:
-        existing_count = (
-            db.query(func.count(ProductVoiceAlias.id))
-            .filter(ProductVoiceAlias.user_id == shop_id)
-            .scalar()
-            or 0
-        )
+        ).with_for_update().first()
+        if alias is not None:
+            break
+        existing_count = db.query(func.count(ProductVoiceAlias.id)).filter(
+            ProductVoiceAlias.user_id == shop_id
+        ).scalar() or 0
         if int(existing_count) >= 500:
-            raise HTTPException(
-                status_code=429,
-                detail="This shop has reached the voice-alias limit. Remove unused aliases before adding more.",
-            )
+            raise HTTPException(status_code=429, detail="This shop has reached the voice-alias limit.")
         alias = ProductVoiceAlias(
-            user_id=shop_id,
-            product_id=int(product.id),
-            alias_text=request.alias_text.strip(),
-            normalized_alias=normalized_alias,
-            language_code=language_code,
-            confirmation_count=1,
-            is_active=False,
+            user_id=shop_id, product_id=int(product.id),
+            alias_text=request.alias_text.strip(), normalized_alias=normalized_alias,
+            language_code=language_code, confirmation_count=0, is_active=False,
         )
         db.add(alias)
-    else:
-        alias.confirmation_count = min(int(alias.confirmation_count or 0) + 1, 1000000)
+        try:
+            db.flush()
+            break
+        except IntegrityError:
+            db.rollback()
+            if attempt == 1:
+                raise HTTPException(status_code=409, detail="This pronunciation was updated concurrently. Please retry.")
+
+    if alias is None:
+        raise HTTPException(status_code=409, detail="The voice alias could not be resolved.")
+    if int(alias.product_id) != int(product.id):
+        db.rollback()
+        raise HTTPException(status_code=409, detail="This pronunciation is already linked to another product in this shop and language.")
+
+    db.add(ProductVoiceAliasConfirmationEvent(
+        user_id=shop_id, alias_id=int(alias.id), product_id=int(product.id),
+        invoice_id=int(invoice.id), invoice_line_item_id=int(invoice_line.id),
+        language_code=language_code, normalized_alias=normalized_alias,
+    ))
+    try:
+        db.flush()  # unique(shop_id, invoice_line_item_id) prevents concurrent replay
+        alias.confirmation_count = int(alias.confirmation_count or 0) + 1
         alias.alias_text = request.alias_text.strip()
         alias.updated_at = datetime.now()
-
-    alias.is_active = int(alias.confirmation_count or 0) >= 3
-    try:
+        alias.is_active = alias.confirmation_count >= 3
         db.commit()
         db.refresh(alias)
     except IntegrityError as exc:
         db.rollback()
-        raise HTTPException(
-            status_code=409,
-            detail="This pronunciation was updated by another request. Please retry once.",
-        ) from exc
+        raced_event = db.query(ProductVoiceAliasConfirmationEvent).filter(
+            ProductVoiceAliasConfirmationEvent.user_id == shop_id,
+            ProductVoiceAliasConfirmationEvent.invoice_line_item_id == invoice_line.id,
+        ).first()
+        if raced_event is not None:
+            return duplicate_response(raced_event)
+        raise HTTPException(status_code=409, detail="This invoice-line confirmation conflicted with another write. Please retry.") from exc
 
     for cache_key in [key for key in _VOICE_BILLING_PROMPT_VOCAB_CACHE if key[0] == shop_id]:
         _VOICE_BILLING_PROMPT_VOCAB_CACHE.pop(cache_key, None)
     return {
-        "recorded": True,
-        "active": bool(alias.is_active),
+        "recorded": True, "duplicate": False, "active": bool(alias.is_active),
         "confirmation_count": int(alias.confirmation_count or 0),
-        "minimum_confirmations": 3,
-        "language_code": language_code,
-        "product_id": int(product.id),
+        "minimum_confirmations": 3, "language_code": language_code,
+        "product_id": int(product.id), "invoice_id": int(invoice.id),
+        "invoice_line_item_id": int(invoice_line.id),
     }
 
 
@@ -5253,14 +5280,37 @@ async def parse_voice_billing(
         if name_needs_confirmation:
             unresolved.append(f"{product_name}: product-name translation needs confirmation")
 
+        custom_identity_grounded = bool(
+            product is None
+            and not ambiguous_candidates
+            and _vb_custom_name_is_grounded(
+                [proposed_name, local_name],
+                (parser_transcript,),
+                normalize=_voice_billing_normalize,
+            )
+        )
+        product_identity_status = _voice_billing_product_identity_status(
+            catalog_matched=catalog_matched,
+            name_needs_confirmation=name_needs_confirmation,
+            ambiguous_candidates=ambiguous_candidates,
+            source_phrase_not_preserved=source_phrase_not_preserved,
+            custom_name_grounded=custom_identity_grounded,
+        )
+
+        verified_catalog_identity = product_identity_status == "verified_catalog"
         output_items.append({
-            "product_id": int(product.id) if product is not None else None,
+            # A candidate catalogue ID is not stock-authorizing until the owner
+            # confirms an unresolved product identity in the client.
+            "product_id": int(product.id) if product is not None and verified_catalog_identity else None,
+            "catalog_candidate_id": int(product.id) if product is not None else None,
             "product_name": product_name,
             "product_name_en": product_name,
             "product_name_local": local_name,
             "spoken_product_name": spoken_product_phrase,
             "display_name": display_name,
             "display_language": display_language,
+            "product_identity_status": product_identity_status,
+            "identity_requires_confirmation": product_identity_status == "needs_confirmation",
             "name_needs_confirmation": name_needs_confirmation,
             "name_warning": name_warning,
             "catalog_product_name": catalog_product_name,
@@ -5273,7 +5323,7 @@ async def parse_voice_billing(
             "unit_price": float(unit_price.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
             "price_source": price_source,
             "price_missing": price_missing,
-            "catalog_matched": catalog_matched,
+            "catalog_matched": bool(catalog_matched and verified_catalog_identity),
             "catalog_unit_price": float(catalog_price) if product is not None else None,
             "available_stock": float(available_stock) if available_stock is not None else None,
             "stock_warning": bool(product is not None and quantity > available_stock),
@@ -5381,7 +5431,115 @@ _VOICE_BILLING_WHISPER_PREFIXES = {
 
 _VOICE_BILLING_PROMPT_VOCAB_CACHE: dict[tuple[int, str], tuple[float, tuple[str, ...]]] = {}
 _VOICE_BILLING_PROMPT_VOCAB_CACHE_TTL_SECONDS = 300
+_VOICE_BILLING_PROMPT_VOCAB_CACHE_MAX_ENTRIES = 1000
 _VOICE_BILLING_PROMPT_VOCAB_LOOKBACK_DAYS = 90
+
+
+def _voice_billing_product_identity_status(
+    *,
+    catalog_matched: bool,
+    name_needs_confirmation: bool,
+    ambiguous_candidates,
+    source_phrase_not_preserved: bool,
+    custom_name_grounded: bool,
+) -> str:
+    """Classify product identity without treating an LLM confidence score as proof."""
+    if name_needs_confirmation or ambiguous_candidates or source_phrase_not_preserved:
+        return "needs_confirmation"
+    if catalog_matched:
+        return "verified_catalog"
+    if custom_name_grounded:
+        return "custom_untracked"
+    return "needs_confirmation"
+
+
+def _voice_billing_cache_prompt_names(
+    cache: dict,
+    key: tuple[int, str],
+    names: list[str],
+    *,
+    now: float,
+) -> None:
+    """Keep the shop/language prompt cache TTL-bound and bounded across workers."""
+    expired = [
+        cache_key
+        for cache_key, (cached_at, _values) in cache.items()
+        if now - cached_at >= _VOICE_BILLING_PROMPT_VOCAB_CACHE_TTL_SECONDS
+    ]
+    for cache_key in expired:
+        cache.pop(cache_key, None)
+
+    if not names:
+        cache.pop(key, None)
+        return
+
+    if key not in cache and len(cache) >= _VOICE_BILLING_PROMPT_VOCAB_CACHE_MAX_ENTRIES:
+        oldest_key = min(cache, key=lambda cache_key: cache[cache_key][0])
+        cache.pop(oldest_key, None)
+    cache[key] = (now, tuple(names))
+
+
+def _voice_billing_validate_audio_duration_ms(
+    audio_duration_ms: Optional[int],
+    *,
+    max_duration_ms: int = 30_000,
+) -> Optional[str]:
+    """Return a safe validation message for the synchronous Saaras REST limit."""
+    if audio_duration_ms is None:
+        return None
+    if isinstance(audio_duration_ms, bool):
+        return "Audio duration must be a whole number of milliseconds."
+    try:
+        duration = int(audio_duration_ms)
+    except (TypeError, ValueError, OverflowError):
+        return "Audio duration must be a whole number of milliseconds."
+    if duration != audio_duration_ms:
+        return "Audio duration must be a whole number of milliseconds."
+    if duration <= 0:
+        return "Audio duration must be greater than zero."
+    if duration > max_duration_ms:
+        return "This voice-billing recording is longer than 30 seconds. Please record a shorter phrase."
+    return None
+
+
+def _voice_billing_estimated_sarvam_cost(
+    *,
+    audio_duration_ms: Optional[int],
+    modes_attempted: list[str],
+    environ=None,
+) -> tuple[Optional[float], str]:
+    """Estimate provider spend only when duration and owner-configured rates exist.
+
+    Rates are deliberately supplied by deployment configuration; no provider price
+    is assumed or embedded in application code.
+    """
+    if audio_duration_ms is None:
+        return None, "duration_not_provided"
+    if isinstance(audio_duration_ms, bool) or audio_duration_ms <= 0:
+        return None, "invalid_duration"
+
+    env = os.environ if environ is None else environ
+    rate_names = {
+        "transcribe": "SARVAM_VOICE_BILLING_STT_COST_PER_MINUTE_INR",
+        "translate": "SARVAM_VOICE_BILLING_TRANSLATION_COST_PER_MINUTE_INR",
+    }
+    try:
+        duration_minutes = Decimal(audio_duration_ms) / Decimal(60000)
+        total = Decimal("0")
+        for mode in modes_attempted:
+            rate_name = rate_names.get(mode)
+            if not rate_name:
+                continue
+            raw_rate = str(env.get(rate_name, "") or "").strip()
+            if not raw_rate:
+                return None, "rates_not_configured"
+            rate = Decimal(raw_rate)
+            if not rate.is_finite() or rate < 0:
+                return None, "invalid_rate_configuration"
+            total += duration_minutes * rate
+        return float(total.quantize(Decimal("0.0001"))), "configured_per_minute_rates"
+    except (InvalidOperation, TypeError, ValueError, ArithmeticError):
+        return None, "invalid_rate_configuration"
 
 
 def _voice_billing_rank_prompt_names(
@@ -5464,7 +5622,12 @@ def _voice_billing_prompt_catalog_names(db: Session, user_id: int, language_code
     # first so they are not silently truncated behind a large alphabetic catalog.
     ranked_names = _voice_billing_rank_prompt_names(alias_names, catalog_names, limit=50)
     if ranked_names:
-        _VOICE_BILLING_PROMPT_VOCAB_CACHE[cache_key] = (now, tuple(ranked_names))
+        _voice_billing_cache_prompt_names(
+            _VOICE_BILLING_PROMPT_VOCAB_CACHE,
+            cache_key,
+            ranked_names,
+            now=now,
+        )
     return ranked_names
 
 
@@ -5503,22 +5666,16 @@ def _voice_billing_whisper_prompt(
 async def parse_voice_billing_audio(
     audio: UploadFile = File(...),
     language_code: str = Form("auto"),
+    audio_duration_ms: Optional[int] = Form(None),
     user_id: int = Depends(check_current_user),
     db: Session = Depends(get_db),
 ):
     """Transcribe with Saaras v4, cross-check English translation, then run the item LLM."""
     language_code = (language_code or "auto").strip().lower()
-    content_type = (audio.content_type or "").lower()
-    suffix = Path(audio.filename or "").suffix.lower()
-    allowed_suffixes = {".wav", ".mp3", ".m4a", ".mp4", ".mpeg", ".mpga", ".webm", ".ogg", ".flac"}
-    if not content_type.startswith("audio/") and suffix not in allowed_suffixes:
-        raise HTTPException(status_code=415, detail="Upload a supported audio recording.")
-
-    audio_bytes = await audio.read(20 * 1024 * 1024 + 1)
-    if not audio_bytes:
-        raise HTTPException(status_code=422, detail="The audio recording is empty.")
-    if len(audio_bytes) > 20 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="The audio recording exceeds the 20 MB limit.")
+    # The legacy duration field is ignored; measured media duration drives limits and cost.
+    audio_bytes, audio_filename, content_type, audio_duration_ms = await read_validated_audio_upload(
+        audio, max_bytes=20 * 1024 * 1024, default_filename="voice-billing.wav"
+    )
 
     api_key = (os.getenv("SARVAM_API_KEY") or "").strip()
     if not api_key:
@@ -5536,8 +5693,8 @@ async def parse_voice_billing_audio(
             result = await run_in_threadpool(
                 transcribe_with_sarvam,
                 audio_bytes=audio_bytes,
-                filename=Path(audio.filename or "voice-billing.wav").name,
-                content_type=content_type if content_type.startswith("audio/") else "audio/wav",
+                filename=audio_filename,
+                content_type=content_type,
                 language_code=language_code,
                 # Keep keyterms empty until measured testing proves catalog hints
                 # do not cause an unrelated spoken word to become a shop product.
@@ -5648,9 +5805,27 @@ async def parse_voice_billing_audio(
         "audio_endpoint_total": round((time.perf_counter() - audio_started) * 1000.0, 1),
     })
     parsed["timing_ms"] = parse_timing
+
+    modes_attempted = ["transcribe"]
+    if should_translate_audio:
+        modes_attempted.append("translate")
+    estimated_cost_inr, cost_status = _voice_billing_estimated_sarvam_cost(
+        audio_duration_ms=audio_duration_ms,
+        modes_attempted=modes_attempted,
+    )
+    usage_metrics = {
+        "audio_duration_ms": audio_duration_ms,
+        "audio_size_bytes": len(audio_bytes),
+        "sarvam_modes_attempted": modes_attempted,
+        "sarvam_api_call_count": len(modes_attempted),
+        "estimated_sarvam_cost_inr": estimated_cost_inr,
+        "cost_estimate_status": cost_status,
+    }
+    parsed["usage_metrics"] = usage_metrics
     logging.info(
-        "VOICE_BILLING_AUDIO timing_ms=%s provider=%s model=%s translation_available=%s",
+        "VOICE_BILLING_AUDIO timing_ms=%s usage_metrics=%s provider=%s model=%s translation_available=%s",
         parse_timing,
+        usage_metrics,
         transcription.get("provider"),
         transcription.get("model"),
         bool(sarvam_english_translation),

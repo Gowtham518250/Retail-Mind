@@ -1,3 +1,4 @@
+import asyncio
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -15,7 +16,13 @@ from inventory import (
     _voice_billing_expand_shop_aliases,
     _voice_billing_validate_alias_text,
     _voice_billing_alias_conflicts_with_catalog,
+    _voice_billing_product_identity_status,
+    _voice_billing_cache_prompt_names,
+    _voice_billing_estimated_sarvam_cost,
+    _voice_billing_validate_audio_duration_ms,
     router,
+    VoiceBillingAliasCorrectionRequest,
+    record_voice_billing_alias,
 )
 
 
@@ -101,6 +108,76 @@ def test_voice_billing_alias_expansion_does_not_choose_between_pack_sizes():
     assert applied == ["bubt"]
     assert result.status == "ambiguous"
     assert result.product is None
+
+
+class _AliasReplayQuery:
+    def __init__(self, model, rows):
+        self.model = model
+        self.rows = rows
+
+    def filter(self, *conditions):
+        return self
+
+    def first(self):
+        return self.rows.get(self.model.__name__)
+
+    def all(self):
+        value = self.rows.get(self.model.__name__)
+        return value if isinstance(value, list) else []
+
+
+class _AliasReplayDb:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def query(self, model):
+        return _AliasReplayQuery(model, self.rows)
+
+
+def test_replayed_invoice_line_does_not_increment_alias_confirmation_count():
+    from models import Invoice, InvoiceLineItem, Product, ProductVoiceAlias, ProductVoiceAliasConfirmationEvent
+
+    product = SimpleNamespace(id=5, product_name="Boost 500g", is_active=True)
+    alias = SimpleNamespace(id=9, confirmation_count=2, is_active=False)
+    rows = {
+        Invoice.__name__: SimpleNamespace(id=10, user_id=7),
+        InvoiceLineItem.__name__: SimpleNamespace(id=22, invoice_id=10, product_id=5),
+        Product.__name__: [product],
+        ProductVoiceAliasConfirmationEvent.__name__: SimpleNamespace(
+            alias_id=9,
+            product_id=5,
+            normalized_alias="bubt",
+            language_code="en",
+        ),
+        ProductVoiceAlias.__name__: alias,
+    }
+    request = VoiceBillingAliasCorrectionRequest(
+        alias_text="bubt",
+        product_name="Boost 500g",
+        language_code="en",
+        invoice_id=10,
+        invoice_line_item_id=22,
+    )
+    result = asyncio.run(
+        record_voice_billing_alias(request, user_id=7, db=_AliasReplayDb(rows))
+    )
+    assert result["duplicate"] is True
+    assert result["confirmation_count"] == 2
+    assert alias.confirmation_count == 2
+
+
+def test_alias_confirmation_without_a_saved_invoice_line_does_not_count():
+    request = VoiceBillingAliasCorrectionRequest(
+        alias_text="bubt",
+        product_name="Boost 500g",
+        language_code="en",
+    )
+    result = asyncio.run(
+        record_voice_billing_alias(request, user_id=7, db=object())
+    )
+    assert result["recorded"] is False
+    assert result["confirmation_count"] == 0
+    assert "invoice_line_item_id" in result["reason"]
 
 
 def test_voice_billing_parse_endpoints_are_registered():
@@ -636,6 +713,8 @@ def test_empty_inventory_can_still_parse_custom_sale_item(monkeypatch):
     assert result["catalog_candidates"] == 0
     assert result["items"][0]["product_id"] is None
     assert result["items"][0]["product_name"] == "Chicken Biryani"
+    assert result["items"][0]["product_identity_status"] == "custom_untracked"
+    assert result["items"][0]["identity_requires_confirmation"] is False
     assert result["items"][0]["unit_price"] == 80.0
 
 
@@ -697,6 +776,39 @@ def test_voice_parser_requires_english_normalization_when_language_is_auto():
 
 
 
+def test_audio_endpoint_ignores_short_client_duration_for_long_media(monkeypatch):
+    import asyncio
+    import io
+    import wave
+    import inventory as inventory_module
+    from fastapi import UploadFile
+    from starlette.datastructures import Headers
+
+    wav_buffer = io.BytesIO()
+    with wave.open(wav_buffer, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(8000)
+        wav_file.writeframes(b"\x00\x00" * (31 * 8000))
+    audio = UploadFile(
+        filename="long.wav",
+        file=io.BytesIO(wav_buffer.getvalue()),
+        headers=Headers({"content-type": "audio/wav"}),
+    )
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(
+            inventory_module.parse_voice_billing_audio(
+                audio=audio,
+                language_code="en",
+                audio_duration_ms=1000,
+                user_id=7,
+                db=object(),
+            )
+        )
+    assert exc.value.status_code == 422
+    assert "30 seconds" in exc.value.detail
+
+
 def test_audio_endpoint_uses_sarvam_then_passes_transcript_to_parser(monkeypatch):
     import asyncio
     import io
@@ -744,15 +856,23 @@ def test_audio_endpoint_uses_sarvam_then_passes_transcript_to_parser(monkeypatch
     monkeypatch.setattr(inventory_module, "_assess_transcription", fake_assess)
     monkeypatch.setattr(inventory_module, "parse_voice_billing", fake_parse)
 
+    import wave
+    wav_buffer = io.BytesIO()
+    with wave.open(wav_buffer, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(8000)
+        wav_file.writeframes(b"\x00\x00" * 8000)
     audio = UploadFile(
         filename="voice-billing.wav",
-        file=io.BytesIO(b"RIFF-fake-test-audio"),
+        file=io.BytesIO(wav_buffer.getvalue()),
         headers=Headers({"content-type": "audio/wav"}),
     )
     result = asyncio.run(
         inventory_module.parse_voice_billing_audio(
             audio=audio,
             language_code="auto",
+            audio_duration_ms=None,
             user_id=7,
             db=object(),
         )
@@ -1043,7 +1163,10 @@ def test_product_outside_ai_shortlist_resolves_against_full_active_catalog(monke
     )
 
     assert result["items"][0]["product_id"] == 9876
+    assert result["items"][0]["catalog_candidate_id"] == 9876
     assert result["items"][0]["catalog_matched"] is True
+    assert result["items"][0]["product_identity_status"] == "verified_catalog"
+    assert result["items"][0]["identity_requires_confirmation"] is False
     assert result["items"][0]["product_name"] == "Nandini GoodLife Milk"
     assert result["items"][0]["quantity"] == 2.0
     assert result["items"][0]["unit_price"] == 80.0
@@ -1242,6 +1365,8 @@ def test_compound_local_name_does_not_link_to_base_family_catalog_item(monkeypat
     assert item["catalog_matched"] is False
     assert item["display_name"] == "బాదం పాలు"
     assert item["name_needs_confirmation"] is True
+    assert item["product_identity_status"] == "needs_confirmation"
+    assert item["identity_requires_confirmation"] is True
     assert item["needs_confirmation"] is True
 
 
@@ -1459,3 +1584,150 @@ def test_source_phrase_extraction_ignores_attached_quantity_units():
 
     assert _voice_billing_source_line_product_tokens(("500g rice 60",)) == ("rice",)
     assert _voice_billing_source_line_product_tokens(("1.5l coconut water 90",)) == ("coconut", "water")
+
+
+
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [
+        (
+            {
+                "catalog_matched": True,
+                "name_needs_confirmation": False,
+                "ambiguous_candidates": [],
+                "source_phrase_not_preserved": False,
+                "custom_name_grounded": False,
+            },
+            "verified_catalog",
+        ),
+        (
+            {
+                "catalog_matched": False,
+                "name_needs_confirmation": False,
+                "ambiguous_candidates": [],
+                "source_phrase_not_preserved": False,
+                "custom_name_grounded": True,
+            },
+            "custom_untracked",
+        ),
+        (
+            {
+                "catalog_matched": True,
+                "name_needs_confirmation": True,
+                "ambiguous_candidates": [],
+                "source_phrase_not_preserved": False,
+                "custom_name_grounded": False,
+            },
+            "needs_confirmation",
+        ),
+        (
+            {
+                "catalog_matched": True,
+                "name_needs_confirmation": False,
+                "ambiguous_candidates": [{"name": "Milk 500ml"}],
+                "source_phrase_not_preserved": False,
+                "custom_name_grounded": False,
+            },
+            "needs_confirmation",
+        ),
+        (
+            {
+                "catalog_matched": False,
+                "name_needs_confirmation": False,
+                "ambiguous_candidates": [],
+                "source_phrase_not_preserved": False,
+                "custom_name_grounded": False,
+            },
+            "needs_confirmation",
+        ),
+    ],
+)
+def test_product_identity_decision_uses_evidence_not_only_llm_confidence(kwargs, expected):
+    assert _voice_billing_product_identity_status(**kwargs) == expected
+
+
+def test_prompt_vocabulary_cache_is_shop_and_language_scoped_bounded_and_ttl_expired():
+    cache = {}
+    _voice_billing_cache_prompt_names(cache, (101, "te"), ["Boost Telugu"], now=100.0)
+    _voice_billing_cache_prompt_names(cache, (202, "te"), ["Boost Hindi"], now=100.0)
+
+    assert cache[(101, "te")][1] == ("Boost Telugu",)
+    assert cache[(202, "te")][1] == ("Boost Hindi",)
+
+    # An expired first shop entry is removed on the next cache write.
+    _voice_billing_cache_prompt_names(cache, (303, "hi"), ["Milk"], now=401.0)
+    assert (101, "te") not in cache
+    assert (202, "te") not in cache
+    assert cache[(303, "hi")][1] == ("Milk",)
+
+
+def test_prompt_vocabulary_cache_evicts_oldest_entry_at_capacity():
+    from inventory import _VOICE_BILLING_PROMPT_VOCAB_CACHE_MAX_ENTRIES
+
+    cache = {
+        (index, "en"): (100.0 + (index / 10000.0), (f"Product {index}",))
+        for index in range(_VOICE_BILLING_PROMPT_VOCAB_CACHE_MAX_ENTRIES)
+    }
+    _voice_billing_cache_prompt_names(cache, (99999, "te"), ["Boost"], now=200.0)
+
+    assert len(cache) == _VOICE_BILLING_PROMPT_VOCAB_CACHE_MAX_ENTRIES
+    assert (0, "en") not in cache
+    assert cache[(99999, "te")][1] == ("Boost",)
+
+
+def test_sarvam_cost_estimate_requires_real_duration_and_configured_rates():
+    rates = {
+        "SARVAM_VOICE_BILLING_STT_COST_PER_MINUTE_INR": "0.60",
+        "SARVAM_VOICE_BILLING_TRANSLATION_COST_PER_MINUTE_INR": "0.25",
+    }
+    cost, status = _voice_billing_estimated_sarvam_cost(
+        audio_duration_ms=60000,
+        modes_attempted=["transcribe", "translate"],
+        environ=rates,
+    )
+    assert cost == pytest.approx(0.85)
+    assert status == "configured_per_minute_rates"
+
+    missing_cost, missing_status = _voice_billing_estimated_sarvam_cost(
+        audio_duration_ms=None,
+        modes_attempted=["transcribe"],
+        environ=rates,
+    )
+    assert missing_cost is None
+    assert missing_status == "duration_not_provided"
+
+    unconfigured_cost, unconfigured_status = _voice_billing_estimated_sarvam_cost(
+        audio_duration_ms=60000,
+        modes_attempted=["transcribe"],
+        environ={},
+    )
+    assert unconfigured_cost is None
+    assert unconfigured_status == "rates_not_configured"
+
+
+def test_sarvam_cost_estimate_rejects_invalid_rate_configuration():
+    cost, status = _voice_billing_estimated_sarvam_cost(
+        audio_duration_ms=60000,
+        modes_attempted=["transcribe"],
+        environ={"SARVAM_VOICE_BILLING_STT_COST_PER_MINUTE_INR": "-1"},
+    )
+    assert cost is None
+    assert status == "invalid_rate_configuration"
+
+
+
+@pytest.mark.parametrize(
+    "duration, expected",
+    [
+        (None, None),
+        (1, None),
+        (30000, None),
+        (0, "Audio duration must be greater than zero."),
+        (-1, "Audio duration must be greater than zero."),
+        (30001, "This voice-billing recording is longer than 30 seconds. Please record a shorter phrase."),
+        ("not-a-number", "Audio duration must be a whole number of milliseconds."),
+        (True, "Audio duration must be a whole number of milliseconds."),
+    ],
+)
+def test_sarvam_rest_audio_duration_validation(duration, expected):
+    assert _voice_billing_validate_audio_duration_ms(duration) == expected

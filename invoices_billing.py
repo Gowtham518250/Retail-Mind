@@ -8,7 +8,7 @@ Covers:
   - GST extraction and filtering
 """
 
-from typing import Optional, List
+from typing import Optional, List, Any
 import re
 import hashlib
 import hmac
@@ -112,6 +112,20 @@ def _already_synced_invoice(existing: Invoice) -> dict:
             if hasattr(existing.payment_status, "value")
             else str(existing.payment_status or "")
         ),
+        "line_items": [
+            {
+                "id": line.id,
+                "invoice_line_item_id": line.id,
+                "invoice_id": line.invoice_id,
+                "product_id": line.product_id,
+                "product_name": line.description,
+                "quantity": float(line.quantity),
+                "unit_price": float(line.unit_price),
+                "discount_amount": float(line.discount_amount or 0),
+                "total": float(line.line_total),
+            }
+            for line in (getattr(existing, "line_items", []) or [])
+        ],
     }
 
 
@@ -182,7 +196,7 @@ def _resolve_invoice_sync_payment_state(
 # SCHEMAS
 # =====================
 class InvoiceLineItemCreate(BaseModel):
-    product_id: Optional[int] = None
+    product_id: Optional[int] = Field(default=None, gt=0)
     product_name: str
     # False marks a cashier-reviewed custom line that must never affect stock.
     # Default true preserves behaviour for clients that do not send this field.
@@ -194,6 +208,58 @@ class InvoiceLineItemCreate(BaseModel):
     discount_amount: Decimal = Field(Decimal("0"), ge=0)
     discount_reason: Optional[str] = Field(default=None, max_length=120)
     discount_source: Optional[str] = Field(default=None, max_length=50)
+
+
+def _normalize_invoice_product_identity_name(value: Any) -> str:
+    """Normalize case and whitespace only; retain pack-size identity tokens."""
+    return re.sub(r"\s+", " ", str(value or "")).strip().casefold()
+
+
+def _assert_invoice_product_identity(product: Product, submitted_name: str) -> None:
+    canonical = _normalize_invoice_product_identity_name(product.product_name)
+    submitted = _normalize_invoice_product_identity_name(submitted_name)
+    if not canonical or canonical != submitted:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "The selected product ID does not match the product name on this invoice line. "
+                "Choose the exact catalog item again; stock was not changed."
+            ),
+        )
+
+
+def _resolve_invoice_stock_product(
+    db: Session,
+    shop_id: int,
+    item: InvoiceLineItemCreate,
+    *,
+    allow_name_fallback: bool = True,
+) -> Optional[Product]:
+    """Resolve shop-owned stock and reject explicit product-ID/name mismatches."""
+    if item.product_id is not None:
+        product = (
+            db.query(Product)
+            .filter(Product.id == item.product_id, Product.user_id == shop_id)
+            .first()
+        )
+        if product is None:
+            raise HTTPException(
+                status_code=409,
+                detail="The selected product is not available in this shop. Stock was not changed.",
+            )
+        _assert_invoice_product_identity(product, item.product_name)
+        return product
+    if not allow_name_fallback:
+        return None
+    return (
+        db.query(Product)
+        .filter(
+            func.lower(Product.product_name) == item.product_name.lower().strip(),
+            Product.user_id == shop_id,
+        )
+        .first()
+    )
+
 
 class InvoiceSyncCreate(BaseModel):
     invoice_number: str
@@ -961,28 +1027,10 @@ def sync_offline_invoice(
 
                 flash_discount = Decimal("0")
                 flash_reason = ""
-                product = None
-
-                if item.stock_tracked:
-                    if item.product_id:
-                        product = (
-                            db.query(Product)
-                            .filter(
-                                Product.id == item.product_id,
-                                Product.user_id == shop_id,
-                            )
-                            .first()
-                        )
-                    if product is None:
-                        product = (
-                            db.query(Product)
-                            .filter(
-                                func.lower(Product.product_name) ==
-                                item.product_name.lower().strip(),
-                                Product.user_id == shop_id,
-                            )
-                            .first()
-                        )
+                product = (
+                    _resolve_invoice_stock_product(db, shop_id, item)
+                    if item.stock_tracked else None
+                )
 
                 if active_flash_sale and product:
                     sale_category = (
@@ -1289,6 +1337,9 @@ def sync_offline_invoice(
             "sale_loss_total": float(sale_loss_total),
             "line_items": [
                 {
+                    "id": li.id,
+                    "invoice_line_item_id": li.id,
+                    "invoice_id": li.invoice_id,
                     "product_id": li.product_id,
                     "product_name": li.description,
                     "quantity": float(li.quantity),
@@ -1538,26 +1589,13 @@ def create_invoice(
 
             flash_discount = Decimal("0")
             flash_reason = ""
-            product = None
-
-            if item.stock_tracked and item.product_id:
-                product = (
-                    db.query(Product)
-                    .filter(
-                        Product.id == item.product_id,
-                        Product.user_id == shop_id,
-                    )
-                    .first()
+            product = (
+                _resolve_invoice_stock_product(
+                    db, shop_id, item,
+                    allow_name_fallback=not ai_assistant_invoice,
                 )
-            if item.stock_tracked and product is None and not ai_assistant_invoice:
-                product = (
-                    db.query(Product)
-                    .filter(
-                        func.lower(Product.product_name) == item.product_name.lower().strip(),
-                        Product.user_id == shop_id,
-                    )
-                    .first()
-                )
+                if item.stock_tracked else None
+            )
 
             if active_flash_sale and product:
                 sale_category = (active_flash_sale.category or "").strip().lower()
@@ -1849,6 +1887,9 @@ def create_invoice(
         "sale_loss_total": float(sale_loss_total),
         "line_items": [
             {
+                "id": li.id,
+                "invoice_line_item_id": li.id,
+                "invoice_id": li.invoice_id,
                 "product_id": li.product_id,
                 "product_name": li.description,
                 "quantity": float(li.quantity),
@@ -2529,6 +2570,9 @@ def update_invoice(
         "updated_at": invoice.updated_at.isoformat() if invoice.updated_at else None,
         "line_items": [
             {
+                "id": li.id,
+                "invoice_line_item_id": li.id,
+                "invoice_id": li.invoice_id,
                 "product_id": li.product_id,
                 "product_name": li.description,
                 "quantity": float(li.quantity),

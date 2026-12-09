@@ -1,0 +1,42 @@
+name: Staging Voice Billing Real-Audio Evaluation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  evaluate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      STAGING_BASE_URL: ${{ secrets.STAGING_BASE_URL }}
+      STAGING_TEST_EMAIL: ${{ secrets.STAGING_TEST_EMAIL }}
+      STAGING_TEST_PASSWORD: ${{ secrets.STAGING_TEST_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install evaluator dependency
+        run: python -m pip install --upgrade requests
+      - name: Require isolated staging credentials and real audio cases
+        shell: bash
+        run: |
+          test -n "$STAGING_BASE_URL" || (echo "::error::Configure STAGING_BASE_URL."; exit 1)
+          test -n "$STAGING_TEST_EMAIL" || (echo "::error::Configure STAGING_TEST_EMAIL."; exit 1)
+          test -n "$STAGING_TEST_PASSWORD" || (echo "::error::Configure STAGING_TEST_PASSWORD."; exit 1)
+          test -s tests/fixtures/voice_billing_audio/manifest.json || (echo "::error::Add reviewed real audio fixtures and manifest before running this workflow."; exit 1)
+      - name: Run read-only real-audio voice billing evaluation
+        run: |
+          python tools/run_staging_voice_billing_eval.py \
+            --manifest tests/fixtures/voice_billing_audio/manifest.json \
+            --output voice-billing-staging-eval.json
+      - name: Upload transcript-free evaluation summary
+        if: always() && hashFiles('voice-billing-staging-eval.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: voice-billing-real-audio-evaluation
+          path: voice-billing-staging-eval.json
+          if-no-files-found: error
