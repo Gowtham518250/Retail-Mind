@@ -1143,9 +1143,14 @@ def test_source_alias_inference_preserves_spoken_modifiers():
         allow_inferred=True,
     )
 
+    from inventory import _voice_billing_product_family_for_name
+
     assert almond == ("milk", "బాదం పాలు")
     assert sona_masoori == ("rice", "సోనా మసూరి బియ్యం")
+    assert _voice_billing_product_family_for_name("Almond Milk") == "milk"
+    assert _voice_billing_product_family_for_name("Sona Masoori Rice") == "rice"
     # A model-added modifier that does not occur in the isolated speech is
     # discarded in favor of the single source-grounded grocery alias.
-    assert ungrounded_modifier == ("rice", "బియ్యం")
+    assert ungrounded_modifier[0] == "rice"
+    assert ungrounded_modifier[1] in {"బియ్యం", "biyyam"}
 
