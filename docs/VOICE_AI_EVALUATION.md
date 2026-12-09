@@ -81,3 +81,39 @@ unit may appear as `కేజీ`, `కేజీలు`, or `కేజీల`; g
 also occur with inflected endings. These forms must be canonicalized before
 per-line quantity evidence is segmented. Regression coverage includes a
 multi-item utterance with a quantity and line total on each product line.
+
+
+## Voice product identity states
+
+Every parsed line exposes a categorical `product_identity_status`:
+
+- `verified_catalog`: complete product identity has sufficient transcript/catalogue evidence.
+- `custom_untracked`: the full custom product name is supported by the source transcript but no catalogue product is linked.
+- `needs_confirmation`: identity is ambiguous or its translation/source phrase is not verified.
+
+`identity_requires_confirmation` mirrors the third state. When identity is unresolved, `product_id` is deliberately null; `catalog_candidate_id` is only a candidate and must not be used for stock deduction until the cashier explicitly reviews the product name. Quantity/unit grounding and price grounding remain separate fields and must be reviewed independently.
+
+## Shop alias cache and correction learning
+
+Shop pronunciation aliases remain scoped by authenticated shop ID and language. An alias is activated only after three matching owner/cashier confirmations and only if it does not conflict with another active catalogue name. The in-process prompt-vocabulary cache is TTL-bound and size-bounded; it is a performance cache, not a source of truth. The database alias record remains authoritative.
+
+The Flutter sales-entry flow should submit an alias correction only after a sale containing that reviewed line has successfully saved. Failed or abandoned drafts must not teach the recognizer. Alias sync is best-effort and must never roll back a completed sale.
+
+## Sarvam latency and cost telemetry
+
+The audio parse response includes `timing_ms` and `usage_metrics` with audio byte count, optional duration, attempted Sarvam modes and call count. Cost is estimated only when the duration is supplied and the deployment configures the applicable per-minute rates:
+
+- `SARVAM_VOICE_BILLING_STT_COST_PER_MINUTE_INR`
+- `SARVAM_VOICE_BILLING_TRANSLATION_COST_PER_MINUTE_INR`
+
+These values must be copied from the shop owner's current Sarvam plan/invoice configuration. The application deliberately contains no assumed provider prices. Without a duration or the required configured rate, the response reports a null estimate and an explicit status instead of manufacturing a cost.
+
+The `audio_duration_ms` multipart field is optional for older clients. Updated Flutter voice recording sends the recorded duration when it has it. Metrics exclude transcripts, audio contents, filenames and customer identifiers.
+
+## Real-audio staging evaluation
+
+Run the dedicated manual workflow `.github/workflows/staging-voice-billing-audio.yml` only against a dedicated staging deployment. Set `STAGING_BASE_URL`, `STAGING_TEST_EMAIL`, and `STAGING_TEST_PASSWORD` as Actions secrets. The URL guard rejects known production hosts.
+
+Before the workflow can pass, add a reviewed manifest and recording files under `tests/fixtures/voice_billing_audio/`. Each manifest case defines its language, clip file, expected canonical product names, quantities and spoken prices, plus optional expected display names and identity states. The evaluator calls only the voice parse endpoint, not invoice or stock mutation endpoints. It compares each returned line to the labelled expected lines and uploads only sanitized case IDs and pass/fail metrics.
+
+Do not include customer names, phone numbers, payment data, or other private conversation content in fixture recordings. Use recordings made with the speaker's informed permission. No sample recordings are fabricated or included by this change. Until a real labelled dataset and staging credentials are supplied and the workflow passes, real-audio accuracy remains unverified.
