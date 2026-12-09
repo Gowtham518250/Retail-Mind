@@ -55,6 +55,11 @@ def test_agent_voice_uses_catalog_blind_asr_and_preserves_detected_language(monk
         }
         return {"success": True, "response": "Draft received"}
 
+    async def fake_validated_upload(upload, *, max_bytes, default_filename):
+        assert max_bytes == routes_module._MAX_AUDIO_BYTES
+        return b"fake-audio-bytes", "owner-voice.wav", "audio/wav", 1200
+
+    monkeypatch.setattr(routes_module, "read_validated_audio_upload", fake_validated_upload)
     monkeypatch.setattr(routes_module, "run_in_threadpool", fake_run_in_threadpool)
     monkeypatch.setattr(voice_asr_guard, "assess_transcription", fake_assess)
     monkeypatch.setattr(routes_module, "run_chat_turn", fake_chat_turn)
