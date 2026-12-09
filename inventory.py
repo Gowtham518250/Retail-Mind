@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field, field_validator
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
+from voice_audio_validation import read_validated_audio_upload
 import httpx
 import re
 from typing import Any, Dict, List, Optional
@@ -5645,20 +5646,10 @@ async def parse_voice_billing_audio(
 ):
     """Transcribe with Saaras v4, cross-check English translation, then run the item LLM."""
     language_code = (language_code or "auto").strip().lower()
-    content_type = (audio.content_type or "").lower()
-    suffix = Path(audio.filename or "").suffix.lower()
-    allowed_suffixes = {".wav", ".mp3", ".m4a", ".mp4", ".mpeg", ".mpga", ".webm", ".ogg", ".flac"}
-    if not content_type.startswith("audio/") and suffix not in allowed_suffixes:
-        raise HTTPException(status_code=415, detail="Upload a supported audio recording.")
-
-    audio_bytes = await audio.read(20 * 1024 * 1024 + 1)
-    if not audio_bytes:
-        raise HTTPException(status_code=422, detail="The audio recording is empty.")
-    if len(audio_bytes) > 20 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="The audio recording exceeds the 20 MB limit.")
-    duration_error = _voice_billing_validate_audio_duration_ms(audio_duration_ms)
-    if duration_error:
-        raise HTTPException(status_code=422, detail=duration_error)
+    # The legacy duration field is ignored; measured media duration drives limits and cost.
+    audio_bytes, audio_filename, content_type, audio_duration_ms = await read_validated_audio_upload(
+        audio, max_bytes=20 * 1024 * 1024, default_filename="voice-billing.wav"
+    )
 
     api_key = (os.getenv("SARVAM_API_KEY") or "").strip()
     if not api_key:
@@ -5676,8 +5667,8 @@ async def parse_voice_billing_audio(
             result = await run_in_threadpool(
                 transcribe_with_sarvam,
                 audio_bytes=audio_bytes,
-                filename=Path(audio.filename or "voice-billing.wav").name,
-                content_type=content_type if content_type.startswith("audio/") else "audio/wav",
+                filename=audio_filename,
+                content_type=content_type,
                 language_code=language_code,
                 # Keep keyterms empty until measured testing proves catalog hints
                 # do not cause an unrelated spoken word to become a shop product.
