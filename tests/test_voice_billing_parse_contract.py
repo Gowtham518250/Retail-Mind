@@ -1122,3 +1122,30 @@ def test_voice_billing_source_glossary_keeps_vegetable_families_distinct():
     ]
     assert tamarind[0]["canonical_key"] == "tamarind"
     assert tamarind[0]["canonical_product_name"] == "Tamarind"
+
+
+def test_source_alias_inference_preserves_spoken_modifiers():
+    from inventory import _voice_billing_source_alias_for_item
+
+    almond = _voice_billing_source_alias_for_item(
+        "బాదం పాలు",
+        ("2 litres బాదం పాలు 120",),
+        allow_inferred=True,
+    )
+    sona_masoori = _voice_billing_source_alias_for_item(
+        "సోనా మసూరి బియ్యం",
+        ("2 kg సోనా మసూరి బియ్యం 120",),
+        allow_inferred=True,
+    )
+    ungrounded_modifier = _voice_billing_source_alias_for_item(
+        "సోనా మసూరి బియ్యం",
+        ("2 kg బియ్యం 120",),
+        allow_inferred=True,
+    )
+
+    assert almond == ("milk", "బాదం పాలు")
+    assert sona_masoori == ("rice", "సోనా మసూరి బియ్యం")
+    # A model-added modifier that does not occur in the isolated speech is
+    # discarded in favor of the single source-grounded grocery alias.
+    assert ungrounded_modifier == ("rice", "బియ్యం")
+
