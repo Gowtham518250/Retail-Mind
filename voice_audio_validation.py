@@ -42,6 +42,14 @@ def _wav_duration_seconds(data: bytes) -> float | None:
         chunk_size = struct.unpack_from("<I", data, offset + 4)[0]
         chunk_start = offset + 8
         chunk_end = chunk_start + chunk_size
+        if chunk_id == b"data" and chunk_size == 0 and chunk_start < len(data):
+            # Some recorders upload a WAV whose RIFF/data sizes were never
+            # finalized. If the data chunk is last, use the actual bounded
+            # bytes remaining in the uploaded file rather than treating it
+            # as a zero-length recording.
+            saw_data = True
+            data_bytes += len(data) - chunk_start
+            break
         if chunk_end > len(data):
             return None
 
@@ -110,7 +118,7 @@ def _webm_duration(data: bytes) -> float | None:
     return None
 
 
-def measure_audio(payload: bytes, filename: str) -> tuple[int, str, str]:
+def measure_audio(payload: bytes, filename: str, declared_content_type: str | None = None) -> tuple[int, str, str]:
     suffix = Path(filename).suffix.lower()
     if suffix and suffix not in ALLOWED_AUDIO_SUFFIXES:
         raise HTTPException(status_code=415, detail="Upload a supported audio recording.")
@@ -198,6 +206,12 @@ def measure_audio(payload: bytes, filename: str) -> tuple[int, str, str]:
     # extension supplied by the client.
     if Path(safe_name).suffix.lower() != detected_suffix:
         safe_name = str(Path(safe_name).with_suffix(detected_suffix))
+    logger.info(
+        "VOICE_AUDIO_VALIDATED duration_ms=%d bytes=%d suffix=%s declared_mime=%s detected_mime=%s parser=%s",
+        duration_ms, len(payload), suffix or "none",
+        (declared_content_type or "unknown").split(";", 1)[0].strip().lower(),
+        mime, parser_name,
+    )
     return duration_ms, mime, safe_name
 
 
@@ -210,5 +224,7 @@ async def read_validated_audio_upload(upload: Any, *, max_bytes: int, default_fi
     if len(content) > int(max_bytes):
         limit_mb = max(1, int(max_bytes / (1024 * 1024)))
         raise HTTPException(status_code=413, detail=f"The audio recording exceeds the {limit_mb} MB limit.")
-    duration_ms, mime, safe_name = measure_audio(content, filename)
+    duration_ms, mime, safe_name = measure_audio(
+        content, filename, getattr(upload, "content_type", None)
+    )
     return content, safe_name, mime, duration_ms
