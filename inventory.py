@@ -5270,8 +5270,12 @@ async def parse_voice_billing(
             custom_name_grounded=custom_identity_grounded,
         )
 
+        verified_catalog_identity = product_identity_status == "verified_catalog"
         output_items.append({
-            "product_id": int(product.id) if product is not None else None,
+            # A candidate catalogue ID is not stock-authorizing until the owner
+            # confirms an unresolved product identity in the client.
+            "product_id": int(product.id) if product is not None and verified_catalog_identity else None,
+            "catalog_candidate_id": int(product.id) if product is not None else None,
             "product_name": product_name,
             "product_name_en": product_name,
             "product_name_local": local_name,
@@ -5292,7 +5296,7 @@ async def parse_voice_billing(
             "unit_price": float(unit_price.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
             "price_source": price_source,
             "price_missing": price_missing,
-            "catalog_matched": catalog_matched,
+            "catalog_matched": bool(catalog_matched and verified_catalog_identity),
             "catalog_unit_price": float(catalog_price) if product is not None else None,
             "available_stock": float(available_stock) if available_stock is not None else None,
             "stock_warning": bool(product is not None and quantity > available_stock),
