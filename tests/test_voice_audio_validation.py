@@ -20,7 +20,7 @@ def wav_bytes(seconds: float) -> bytes:
         wav_file.setnchannels(1)
         wav_file.setsampwidth(2)
         wav_file.setframerate(8000)
-        wav_file.writeframes(b"\\x00\\x00" * int(8000 * seconds))
+        wav_file.writeframes(b"\x00\x00" * int(8000 * seconds))
     return buffer.getvalue()
 
 
