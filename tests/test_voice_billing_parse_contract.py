@@ -1543,10 +1543,10 @@ def test_prompt_vocabulary_cache_evicts_oldest_entry_at_capacity():
     from inventory import _VOICE_BILLING_PROMPT_VOCAB_CACHE_MAX_ENTRIES
 
     cache = {
-        (index, "en"): (float(index), (f"Product {index}",))
+        (index, "en"): (100.0 + (index / 10000.0), (f"Product {index}",))
         for index in range(_VOICE_BILLING_PROMPT_VOCAB_CACHE_MAX_ENTRIES)
     }
-    _voice_billing_cache_prompt_names(cache, (99999, "te"), ["Boost"], now=2000.0)
+    _voice_billing_cache_prompt_names(cache, (99999, "te"), ["Boost"], now=200.0)
 
     assert len(cache) == _VOICE_BILLING_PROMPT_VOCAB_CACHE_MAX_ENTRIES
     assert (0, "en") not in cache
