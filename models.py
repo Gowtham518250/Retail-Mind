@@ -408,6 +408,32 @@ class ProductVoiceAlias(Base):
         Index("ix_product_voice_alias_shop_language_active", "user_id", "language_code", "is_active"),
     )
 
+class ProductVoiceAliasConfirmationEvent(Base):
+    """One alias confirmation per persisted shop invoice line; replay-safe."""
+    __tablename__ = "product_voice_alias_confirmation_events"
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("user_details.id", ondelete="CASCADE"), nullable=False, index=True)
+    alias_id = Column(Integer, ForeignKey("product_voice_aliases.id", ondelete="CASCADE"), nullable=False, index=True)
+    product_id = Column(Integer, ForeignKey("products.id", ondelete="CASCADE"), nullable=False, index=True)
+    invoice_id = Column(Integer, ForeignKey("invoices.id", ondelete="CASCADE"), nullable=False, index=True)
+    invoice_line_item_id = Column(Integer, ForeignKey("invoice_line_items.id", ondelete="CASCADE"), nullable=False)
+    language_code = Column(String(16), nullable=False)
+    normalized_alias = Column(String(120), nullable=False)
+    created_at = Column(DateTime, nullable=False, server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id", "invoice_line_item_id",
+            name="uq_voice_alias_confirmation_shop_invoice_line",
+        ),
+        Index(
+            "ix_voice_alias_confirmation_shop_alias_created",
+            "user_id", "alias_id", "created_at",
+        ),
+    )
+
+
 class ProductCreateRequest(Base):
     """Idempotency ledger for product-create operations synced by offline clients."""
     __tablename__ = "product_create_requests"
