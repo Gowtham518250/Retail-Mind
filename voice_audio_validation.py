@@ -118,6 +118,74 @@ def _webm_duration(data: bytes) -> float | None:
     return None
 
 
+def _mp4_boxes(data: bytes, start: int, end: int):
+    """Iterate bounded ISO-BMFF boxes, including extended and to-end sizes."""
+    pos = start
+    while pos + 8 <= end:
+        size = struct.unpack_from(">I", data, pos)[0]
+        kind = data[pos + 4:pos + 8]
+        header = 8
+        if size == 1:
+            if pos + 16 > end:
+                return
+            size = struct.unpack_from(">Q", data, pos + 8)[0]
+            header = 16
+        elif size == 0:
+            size = end - pos
+        if size < header or pos + size > end:
+            return
+        yield kind, pos + header, pos + size
+        pos += size
+
+
+def _mp4_duration_seconds(data: bytes) -> float | None:
+    """Recover duration from MP4 media headers/sample tables when header length is zero."""
+    if len(data) < 16 or data[4:8] != b"ftyp":
+        return None
+    containers = {b"moov", b"trak", b"mdia", b"minf", b"stbl", b"moof", b"traf", b"mvex"}
+    durations: list[float] = []
+
+    def walk(start: int, end: int, depth: int = 0, media_scale: int = 0):
+        if depth > 12:
+            return
+        for kind, pstart, pend in _mp4_boxes(data, start, end):
+            payload = data[pstart:pend]
+            if kind in containers:
+                walk(pstart, pend, depth + 1, media_scale)
+            elif kind == b"mdhd":
+                if not payload:
+                    continue
+                version = payload[0]
+                if version == 1 and len(payload) >= 32:
+                    scale = struct.unpack_from(">I", payload, 20)[0]
+                    ticks = struct.unpack_from(">Q", payload, 24)[0]
+                elif version == 0 and len(payload) >= 20:
+                    scale = struct.unpack_from(">I", payload, 12)[0]
+                    ticks = struct.unpack_from(">I", payload, 16)[0]
+                else:
+                    continue
+                if scale > 0:
+                    media_scale = scale
+                    if ticks > 0:
+                        durations.append(ticks / float(scale))
+            elif kind == b"stts" and len(payload) >= 8 and media_scale > 0:
+                count = struct.unpack_from(">I", payload, 4)[0]
+                if count > 100_000 or 8 + count * 8 > len(payload):
+                    continue
+                ticks = 0
+                for index in range(count):
+                    samples, delta = struct.unpack_from(">II", payload, 8 + index * 8)
+                    ticks += samples * delta
+                if ticks > 0:
+                    durations.append(ticks / float(media_scale))
+
+    try:
+        walk(0, len(data))
+    except (ValueError, struct.error, OverflowError):
+        return None
+    valid = [value for value in durations if math.isfinite(value) and value > 0]
+    return max(valid) if valid else None
+
 def measure_audio(payload: bytes, filename: str, declared_content_type: str | None = None) -> tuple[int, str, str]:
     suffix = Path(filename).suffix.lower()
     declared_mime = (declared_content_type or "unknown").split(";", 1)[0].strip().lower()
@@ -175,6 +243,12 @@ def measure_audio(payload: bytes, filename: str, declared_content_type: str | No
         if webm_seconds is not None and (seconds is None or seconds <= 0):
             seconds, mime = webm_seconds, "audio/webm"
 
+    # Some Android M4A/MP4 recorders leave container duration fields at zero
+    # while writing valid AAC sample timing into the stts table.
+    if payload[4:8] == b"ftyp" and (seconds is None or seconds <= 0):
+        mp4_seconds = _mp4_duration_seconds(payload)
+        if mp4_seconds is not None:
+            seconds, mime = mp4_seconds, "audio/mp4"
     if seconds is None or not math.isfinite(seconds):
         logger.warning(
             "VOICE_AUDIO_REJECT reason=duration_unverified bytes=%d suffix=%s declared_mime=%s parser=%s parser_error=%s",
