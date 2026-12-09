@@ -3174,7 +3174,10 @@ def _voice_billing_source_line_product_tokens(
     """Remove quantity, unit and price tokens, leaving the spoken item phrase."""
     ignored = {
         "of", "and", "at", "per", "each", "only", "total", "price", "cost",
-        "rs", "inr", "rupee", "rupees", "rupay", "rupaye", "₹", "$",
+        "add", "give", "want", "need", "put", "please", "bill", "create",
+        "prepare", "make", "show", "send", "take", "buy", "for", "the",
+        "a", "an", "me", "to", "rs", "inr", "rupee", "rupees", "rupay",
+        "rupaye", "₹", "$",
         "రూ", "ரூ", "ರೂ", "રૂપ", "रु", "ரூபாய்", "ரூபாய்கள்",
         "రూపాయి", "రూపాయలు", "रुपया", "रुपये", "ರೂಪಾಯಿ",
         "ರೂಪಾಯಿಗಳು", "રૂપિયા", "রুপি", "টাকা",
