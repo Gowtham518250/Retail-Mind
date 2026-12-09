@@ -6,6 +6,8 @@ This module implements idempotency checking for all critical operations.
 Prevents duplicate sales, invoices, and stock deductions.
 """
 
+
+import logging
 from functools import wraps
 from datetime import datetime, timedelta
 from typing import Any, Dict, Callable
@@ -446,7 +448,8 @@ async def sync_invoice_production_safe(
     except Exception as e:
         db.rollback()
         print(f"❌ Invoice creation failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Error creating invoice: {str(e)}")
+        logging.getLogger(__name__).exception('Error creating invoice')
+        raise HTTPException(status_code=500, detail="Error creating invoice. Please try again.")
 
 
 def _determine_payment_status(paid_amount: float, total_amount: float) -> str:

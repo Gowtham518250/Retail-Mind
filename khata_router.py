@@ -120,7 +120,8 @@ def get_khata_pending_summary(
         }
     except Exception as e:
         logger.error(f"Error fetching khata summary: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
+        logging.getLogger(__name__).exception('Internal server error')
+        raise HTTPException(status_code=500, detail="Internal server error. Please try again.")
 
 
 @router.get("/pending-customers")
@@ -235,7 +236,8 @@ def get_pending_khata_customers(
         }
     except Exception as e:
         logger.error(f"Error fetching pending khata customers: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
+        logging.getLogger(__name__).exception('Internal server error')
+        raise HTTPException(status_code=500, detail="Internal server error. Please try again.")
 
 
 @router.post("/record-payment")
@@ -620,4 +622,5 @@ def get_whatsapp_batch_reminders(
         }
     except Exception as e:
         logger.error(f"Error building whatsapp reminders: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
+        logging.getLogger(__name__).exception('Internal server error')
+        raise HTTPException(status_code=500, detail="Internal server error. Please try again.")

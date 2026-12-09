@@ -249,7 +249,8 @@ def correct_stock_manually(
     except Exception as e:
         db.rollback()
         logger.error(f"Stock correction failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Correction failed: {str(e)}")
+        logging.getLogger(__name__).exception('Correction failed')
+        raise HTTPException(status_code=500, detail="Correction failed. Please try again.")
 
 
 @router.get("/audit-trail/{product_id}")
@@ -303,7 +304,8 @@ def get_stock_audit_trail(
         raise
     except Exception as e:
         logger.error(f"Audit trail retrieval failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Audit retrieval failed: {str(e)}")
+        logging.getLogger(__name__).exception('Audit retrieval failed')
+        raise HTTPException(status_code=500, detail="Audit retrieval failed. Please try again.")
 
 
 @router.post("/auto-fix-discrepancies")
@@ -353,7 +355,8 @@ def auto_fix_discrepancies(
         
     except Exception as e:
         logger.error(f"Auto-fix failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Auto-fix failed: {str(e)}")
+        logging.getLogger(__name__).exception('Auto-fix failed')
+        raise HTTPException(status_code=500, detail="Auto-fix failed. Please try again.")
 
 
 # ==================== HELPER FUNCTIONS ====================

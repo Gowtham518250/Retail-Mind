@@ -195,7 +195,8 @@ async def _handle_create_sale(
     except Exception as e:
         db.rollback()
         logger.exception(f"Failed to create sale: {e}")
-        raise HTTPException(status_code=500, detail=f"Sale creation failed: {str(e)}")
+        logging.getLogger(__name__).exception('Sale creation failed')
+        raise HTTPException(status_code=500, detail="Sale creation failed. Please try again.")
 
 async def _handle_update_sale(
     db: Session, 
@@ -233,7 +234,8 @@ async def _handle_update_sale(
         db.refresh(sale)
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Sale update failed: {str(e)}")
+        logging.getLogger(__name__).exception('Sale update failed')
+        raise HTTPException(status_code=500, detail="Sale update failed. Please try again.")
     
     return {"uuid": sale.uuid, "version": sale.version}
 
@@ -262,7 +264,8 @@ async def _handle_delete_sale(
         db.commit()
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Sale deletion failed: {str(e)}")
+        logging.getLogger(__name__).exception('Sale deletion failed')
+        raise HTTPException(status_code=500, detail="Sale deletion failed. Please try again.")
     
     return {"uuid": sale.uuid, "deleted": True}
 
@@ -296,7 +299,8 @@ async def _handle_update_stock(
         db.refresh(product)
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Stock update failed: {str(e)}")
+        logging.getLogger(__name__).exception('Stock update failed')
+        raise HTTPException(status_code=500, detail="Stock update failed. Please try again.")
     
     logger.info(f"Stock updated: {product_uuid} from {old_quantity} to {new_quantity}")
     
@@ -340,7 +344,8 @@ async def _handle_create_customer(
         db.refresh(customer)
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Customer creation failed: {str(e)}")
+        logging.getLogger(__name__).exception('Customer creation failed')
+        raise HTTPException(status_code=500, detail="Customer creation failed. Please try again.")
     
     return {"uuid": customer.uuid, "name": customer.name}
 

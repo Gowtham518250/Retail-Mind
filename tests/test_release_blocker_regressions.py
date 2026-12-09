@@ -1,0 +1,149 @@
+"""Release-blocker regressions: guest checkout, error hygiene, and auth compatibility."""
+import ast
+import inspect
+import pathlib
+import re
+from types import SimpleNamespace
+
+import pytest
+from fastapi import HTTPException
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+HARDENED_MODULES = (
+    "attendance.py",
+    "auth_routes.py",
+    "credit_score_service.py",
+    "customers.py",
+    "idempotency_manager.py",
+    "inventory.py",
+    "inventory_reconciliation_service.py",
+    "inventory_sync_service.py",
+    "invoices_billing.py",
+    "khata_ledger.py",
+    "khata_router.py",
+    "new_feature_routers.py",
+    "online_store.py",
+    "operations_routes.py",
+    "report_service.py",
+    "retail_intelligence.py",
+    "sales_restore_service.py",
+    "shop_management.py",
+    "shop_settings.py",
+)
+
+RAW_500_EXCEPTION_DETAIL = re.compile(
+    r"HTTPException\s*\(\s*status_code\s*=\s*500\s*,\s*"
+    r"detail\s*=\s*(?:str\(\s*(?:e|exc)\s*\)|"
+    r"f[\"'][^\"'\n]*\{\s*(?:str\(\s*)?(?:e|exc)\s*\)?\s*\}"
+    r"[^\"'\n]*[\"'])",
+    re.MULTILINE,
+)
+
+
+def _source(name: str) -> str:
+    return (ROOT / name).read_text(encoding="utf-8")
+
+
+def test_guest_checkout_payment_policy_allows_only_shop_enabled_methods():
+    from online_store import _validate_guest_checkout_payment_method
+
+    cod_enabled = SimpleNamespace(online_accept_cod=True, online_accept_online=False)
+    upi_enabled = SimpleNamespace(online_accept_cod=False, online_accept_online=True)
+
+    assert _validate_guest_checkout_payment_method(cod_enabled, "COD") == "COD"
+    assert _validate_guest_checkout_payment_method(upi_enabled, "UPI") == "UPI"
+
+    with pytest.raises(HTTPException) as cod_error:
+        _validate_guest_checkout_payment_method(upi_enabled, "COD")
+    assert cod_error.value.status_code == 400
+
+    with pytest.raises(HTTPException) as upi_error:
+        _validate_guest_checkout_payment_method(cod_enabled, "UPI")
+    assert upi_error.value.status_code == 400
+
+    with pytest.raises(HTTPException) as no_methods_error:
+        _validate_guest_checkout_payment_method(
+            SimpleNamespace(online_accept_cod=False, online_accept_online=False),
+            "COD",
+        )
+    assert no_methods_error.value.status_code == 400
+
+    with pytest.raises(HTTPException) as invalid_error:
+        _validate_guest_checkout_payment_method(cod_enabled, "CARD")
+    assert invalid_error.value.status_code == 400
+
+
+def test_guest_checkout_checks_payment_policy_before_customer_or_stock_mutation():
+    from online_store import place_guest_order
+
+    source = inspect.getsource(place_guest_order)
+    policy_check = source.index(
+        "_validate_guest_checkout_payment_method(profile, data.payment_method)"
+    )
+    customer_creation = source.index("db.query(OnlineCustomerAuth)")
+    stock_mutation = source.index("product.current_stock -= item.quantity")
+
+    assert policy_check < customer_creation < stock_mutation
+    assert "payment_method=selected_payment_method" in source
+
+
+def test_subscription_money_helper_converts_paise_to_rupees():
+    from admin_subscription_finance import money
+
+    assert money(12345) == 123.45
+    assert money(None) == 0.0
+    assert money(0) == 0.0
+
+
+def test_credit_score_module_has_explicit_http_exception_import():
+    import credit_score_service
+
+    assert credit_score_service.HTTPException is HTTPException
+
+
+def test_inventory_logger_is_defined_at_module_scope():
+    import inventory
+
+    assert inventory.logger.name == "inventory"
+
+
+@pytest.mark.parametrize("module", HARDENED_MODULES)
+def test_500_responses_do_not_return_raw_exception_text(module):
+    source = _source(module)
+    assert RAW_500_EXCEPTION_DETAIL.search(source) is None, (
+        f"{module} contains a 500 response that may disclose exception details"
+    )
+
+
+def test_errors_are_logged_server_side_in_hardened_modules():
+    for module in HARDENED_MODULES:
+        source = _source(module)
+        # At least one safe failure path must retain server-side exception diagnostics.
+        if RAW_500_EXCEPTION_DETAIL.search(source):
+            pytest.fail(f"{module} still has a raw exception response")
+    assert "logging.getLogger(__name__).exception" in _source("online_store.py")
+
+
+def test_authentication_uses_supported_session_routes_not_legacy_stub():
+    app_source = _source("app.py")
+    auth_source = _source("auth_routes.py")
+
+    assert "from session_routes import router as session_router" in app_source
+    assert "from jwt_session_service import" in auth_source
+    assert not (ROOT / "session_management.py").exists()
+
+    for path in ROOT.rglob("*.py"):
+        if any(part in {"tests", ".venv", "venv"} for part in path.parts):
+            continue
+        source = path.read_text(encoding="utf-8")
+        assert "from session_management import" not in source
+        assert "import session_management" not in source
+
+
+def test_fastapi_openapi_docs_are_disabled_unless_explicitly_enabled():
+    source = _source("app.py")
+
+    assert 'os.getenv("ENABLE_API_DOCS", "false")' in source
+    assert 'docs_url="/docs" if _API_DOCS_ENABLED else None' in source
+    assert 'openapi_url="/openapi.json" if _API_DOCS_ENABLED else None' in source

@@ -3,6 +3,8 @@ Customer Management Router
 Customer CRUD, contact preferences, credit profiles
 """
 
+
+import logging
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from pydantic import BaseModel, Field, EmailStr, validator
@@ -137,7 +139,8 @@ def create_customer(
         db.refresh(db_customer)
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Customer creation failed: {str(e)}")
+        logging.getLogger(__name__).exception('Customer creation failed')
+        raise HTTPException(status_code=500, detail="Customer creation failed. Please try again.")
     
     return db_customer
 
@@ -205,7 +208,8 @@ def update_customer(
         db.refresh(db_customer)
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Customer update failed: {str(e)}")
+        logging.getLogger(__name__).exception('Customer update failed')
+        raise HTTPException(status_code=500, detail="Customer update failed. Please try again.")
     
     return db_customer
 
@@ -229,7 +233,8 @@ def delete_customer(
         db.commit()
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Customer archive failed: {str(e)}")
+        logging.getLogger(__name__).exception('Customer archive failed')
+        raise HTTPException(status_code=500, detail="Customer archive failed. Please try again.")
     
     return {"message": f"Customer '{customer.customer_name}' archived. Khata and invoice history preserved."}
 
@@ -257,7 +262,8 @@ def set_contact_preference(
         db.commit()
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to update contact preference: {str(e)}")
+        logging.getLogger(__name__).exception('Failed to update contact preference')
+        raise HTTPException(status_code=500, detail="Failed to update contact preference. Please try again.")
     
     return {"message": f"Contact preference set to {preference}"}
 

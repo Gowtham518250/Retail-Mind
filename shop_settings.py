@@ -7,6 +7,8 @@ Covers:
   - Get QR code data for UPI payment
 """
 
+
+import logging
 import os
 import qrcode
 import base64
@@ -169,7 +171,8 @@ def create_shop_profile(
         db.refresh(profile)
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to create shop profile: {str(e)}")
+        logging.getLogger(__name__).exception('Failed to create shop profile')
+        raise HTTPException(status_code=500, detail="Failed to create shop profile. Please try again.")
     return profile
 
 
@@ -211,7 +214,8 @@ def update_shop_profile(
         db.refresh(profile)
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to update shop profile: {str(e)}")
+        logging.getLogger(__name__).exception('Failed to update shop profile')
+        raise HTTPException(status_code=500, detail="Failed to update shop profile. Please try again.")
     return profile
 
 
@@ -266,7 +270,8 @@ def toggle_online_store(
         db.commit()
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to toggle online store: {str(e)}")
+        logging.getLogger(__name__).exception('Failed to toggle online store')
+        raise HTTPException(status_code=500, detail="Failed to toggle online store. Please try again.")
     return {
         "message": f"Online store {'ENABLED' if enable else 'DISABLED'} successfully.",
         "is_online_store_enabled": enable,

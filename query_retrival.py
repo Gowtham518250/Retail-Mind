@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 import os
 import calendar
@@ -13,7 +14,7 @@ from functools import lru_cache
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-logger = logging.getLogger(__name__) if "logging" in globals() else __import__("logging").getLogger(__name__)
+logger = logging.getLogger(__name__)
 
 from fastapi import Form, File, UploadFile, HTTPException, Depends, APIRouter, Body
 from fastapi.concurrency import run_in_threadpool

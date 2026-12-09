@@ -3,6 +3,8 @@ Shop Profile & Settings Management Service
 Handles all shop profile operations: CRUD, validation, sync
 """
 
+
+import logging
 from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Request
 from sqlalchemy.orm import Session
 from typing import Optional, Dict, Any
@@ -401,7 +403,8 @@ def get_profile(request: Request, user_id: int = Depends(check_current_user), db
         }
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to load shop profile: {str(e)}")
+        logging.getLogger(__name__).exception('Failed to load shop profile')
+        raise HTTPException(status_code=500, detail="Failed to load shop profile. Please try again.")
 
 
 @router.put("/profile")
@@ -437,7 +440,8 @@ def update_profile(data: dict, request: Request, user_id: int = Depends(check_cu
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to persist shop profile: {str(e)}")
+        logging.getLogger(__name__).exception('Failed to persist shop profile')
+        raise HTTPException(status_code=500, detail="Failed to persist shop profile. Please try again.")
 
 
 @router.delete("/profile")
@@ -662,7 +666,8 @@ def get_online_settings(user_id: int = Depends(check_current_user), db: Session 
             "accept_online": bool(getattr(profile, "online_accept_online", False)),
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to load online settings: {str(e)}")
+        logging.getLogger(__name__).exception('Failed to load online settings')
+        raise HTTPException(status_code=500, detail="Failed to load online settings. Please try again.")
 
 
 @router.put("/online-settings")
@@ -766,7 +771,8 @@ def set_online_settings(
         raise
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to update online settings: {str(e)}")
+        logging.getLogger(__name__).exception('Failed to update online settings')
+        raise HTTPException(status_code=500, detail="Failed to update online settings. Please try again.")
 
 
 @router.get("/publish-status")
@@ -795,7 +801,8 @@ def set_publish_status(data: dict, user_id: int = Depends(check_current_user), d
             db.commit()
         except Exception as e:
             db.rollback()
-            raise HTTPException(status_code=500, detail=f"Failed to update publish status: {str(e)}")
+            logging.getLogger(__name__).exception('Failed to update publish status')
+            raise HTTPException(status_code=500, detail="Failed to update publish status. Please try again.")
         return {
             "success": True, 
             "is_published": is_published, 
@@ -822,7 +829,8 @@ def publish_marketplace(data: dict, user_id: int = Depends(check_current_user), 
             db.commit()
         except Exception as e:
             db.rollback()
-            raise HTTPException(status_code=500, detail=f"Failed to publish marketplace: {str(e)}")
+            logging.getLogger(__name__).exception('Failed to publish marketplace')
+            raise HTTPException(status_code=500, detail="Failed to publish marketplace. Please try again.")
         slug = profile.shop_name.lower().replace(" ", "-") if profile.shop_name else str(profile.id)
         return {
             "success": True,
@@ -844,7 +852,8 @@ def unpublish_marketplace(user_id: int = Depends(check_current_user), db: Sessio
             db.commit()
         except Exception as e:
             db.rollback()
-            raise HTTPException(status_code=500, detail=f"Failed to unpublish: {str(e)}")
+            logging.getLogger(__name__).exception('Failed to unpublish')
+            raise HTTPException(status_code=500, detail="Failed to unpublish. Please try again.")
         return {
             "success": True,
             "message": "Your shop is no longer visible to customers."

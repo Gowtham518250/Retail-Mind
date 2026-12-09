@@ -3,6 +3,8 @@ Daily Report Service (Feature 16)
 Generate daily WhatsApp reports with revenue, expenses, profit, top product
 """
 
+
+import logging
 from sqlalchemy.orm import Session
 from models import DailyReport, Invoice, Payment, Product, StockMovement
 from sqlalchemy import func
@@ -119,7 +121,8 @@ class ReportService:
             db.commit()
         except Exception as e:
             db.rollback()
-            raise HTTPException(status_code=500, detail=f"Failed to save daily report: {str(e)}")
+            logging.getLogger(__name__).exception('Failed to save daily report')
+            raise HTTPException(status_code=500, detail="Failed to save daily report. Please try again.")
         
         return {
             "report_id": report.id,
@@ -204,7 +207,8 @@ Generated: {datetime.now().strftime('%I:%M %p')}"""
             db.commit()
         except Exception as e:
             db.rollback()
-            raise HTTPException(status_code=500, detail=f"Failed to mark report as sent: {str(e)}")
+            logging.getLogger(__name__).exception('Failed to mark report as sent')
+            raise HTTPException(status_code=500, detail="Failed to mark report as sent. Please try again.")
         
         return {
             "status": "ready_to_send",

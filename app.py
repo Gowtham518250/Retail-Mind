@@ -139,6 +139,8 @@ from models import ShopProfile, Product
 # ========================
 # APP CREATION
 # ========================
+_API_DOCS_ENABLED = os.getenv("ENABLE_API_DOCS", "false").strip().lower() == "true"
+
 api = FastAPI(
     title="AI Shop Pro Enterprise Backend",
     description=(
@@ -148,8 +150,9 @@ api = FastAPI(
         "Worker Management, Expense Tracker, Enterprise P&L, Retail Intelligence."
     ),
     version="3.0.0",
-    docs_url="/docs",
-    redoc_url="/redoc",
+    docs_url="/docs" if _API_DOCS_ENABLED else None,
+    redoc_url="/redoc" if _API_DOCS_ENABLED else None,
+    openapi_url="/openapi.json" if _API_DOCS_ENABLED else None,
 )
 
 # Enforce paid entitlements on owner-only management APIs. Customer storefront and
