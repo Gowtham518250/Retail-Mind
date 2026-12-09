@@ -120,6 +120,7 @@ def _webm_duration(data: bytes) -> float | None:
 
 def measure_audio(payload: bytes, filename: str, declared_content_type: str | None = None) -> tuple[int, str, str]:
     suffix = Path(filename).suffix.lower()
+    declared_mime = (declared_content_type or "unknown").split(";", 1)[0].strip().lower()
     if suffix and suffix not in ALLOWED_AUDIO_SUFFIXES:
         raise HTTPException(status_code=415, detail="Upload a supported audio recording.")
 
@@ -176,21 +177,21 @@ def measure_audio(payload: bytes, filename: str, declared_content_type: str | No
 
     if seconds is None or not math.isfinite(seconds):
         logger.warning(
-            "VOICE_AUDIO_REJECT reason=duration_unverified bytes=%d suffix=%s parser=%s parser_error=%s",
-            len(payload), suffix or "none", parser_name, parser_error or "none",
+            "VOICE_AUDIO_REJECT reason=duration_unverified bytes=%d suffix=%s declared_mime=%s parser=%s parser_error=%s",
+            len(payload), suffix or "none", declared_mime, parser_name, parser_error or "none",
         )
         raise HTTPException(status_code=422, detail="The audio duration could not be verified from the recording. Please record again.")
     if seconds <= 0:
         logger.warning(
-            "VOICE_AUDIO_REJECT reason=nonpositive_duration bytes=%d suffix=%s parser=%s mime=%s",
-            len(payload), suffix or "none", parser_name, mime or "unknown",
+            "VOICE_AUDIO_REJECT reason=nonpositive_duration bytes=%d suffix=%s declared_mime=%s parser=%s detected_mime=%s",
+            len(payload), suffix or "none", declared_mime, parser_name, mime or "unknown",
         )
         raise HTTPException(status_code=422, detail="Audio duration must be greater than zero.")
     duration_ms = int(round(seconds * 1000))
     if duration_ms > MAX_VOICE_AUDIO_DURATION_MS:
         logger.warning(
-            "VOICE_AUDIO_REJECT reason=duration_limit duration_ms=%d bytes=%d suffix=%s parser=%s",
-            duration_ms, len(payload), suffix or "none", parser_name,
+            "VOICE_AUDIO_REJECT reason=duration_limit duration_ms=%d bytes=%d suffix=%s declared_mime=%s parser=%s",
+            duration_ms, len(payload), suffix or "none", declared_mime, parser_name,
         )
         raise HTTPException(status_code=422, detail="This voice recording is longer than 30 seconds. Please record a shorter phrase.")
 
@@ -209,8 +210,7 @@ def measure_audio(payload: bytes, filename: str, declared_content_type: str | No
     logger.info(
         "VOICE_AUDIO_VALIDATED duration_ms=%d bytes=%d suffix=%s declared_mime=%s detected_mime=%s parser=%s",
         duration_ms, len(payload), suffix or "none",
-        (declared_content_type or "unknown").split(";", 1)[0].strip().lower(),
-        mime, parser_name,
+        declared_mime, mime, parser_name,
     )
     return duration_ms, mime, safe_name
 
