@@ -4663,6 +4663,15 @@ async def parse_voice_billing(
                 for evidence in identity_evidence
             )
         )
+        # If the source transcript itself contains a fuller English item
+        # phrase than the extractor's shortened English label, retain the full
+        # spoken phrase (e.g. "Milk Soda", not merely "Milk").
+        if local_name_source_grounded and _voice_billing_is_english_text(local_name):
+            local_tokens = set(_voice_billing_normalize(local_name).split())
+            proposed_tokens = set(_voice_billing_normalize(proposed_name).split())
+            if local_tokens and proposed_tokens and proposed_tokens.issubset(local_tokens):
+                proposed_name = local_name
+
         # In a non-English billing session, an unverified product translation
         # must never appear as if it were confirmed, even when the model's local
         # label is missing or does not match this item's source-language phrase.
