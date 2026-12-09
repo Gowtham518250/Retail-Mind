@@ -3188,6 +3188,16 @@ def _voice_billing_product_identity_tokens(value: str) -> set[str]:
             result.add(token)
     return result
 
+def _voice_billing_display_case_spoken_phrase(value: str) -> str:
+    """Title-case plain lowercase words while preserving mixed-case brands."""
+    words: list[str] = []
+    for word in str(value or "").split():
+        if word.islower() or word.isupper():
+            words.append(word[:1].upper() + word[1:].lower())
+        else:
+            words.append(word)
+    return " ".join(words)
+
 def _voice_billing_source_line_product_tokens(
     evidence_transcripts: tuple[str, ...] | list[str],
     *,
@@ -4529,7 +4539,9 @@ async def parse_voice_billing(
         ):
             # Keep spelling/casing from the source transcript. title() corrupts
             # brands such as "GoodLife" into "Goodlife".
-            recovered_full_name = spoken_identity_phrase[:120]
+            recovered_full_name = _voice_billing_display_case_spoken_phrase(
+                spoken_identity_phrase
+            )[:120]
             proposed_name = recovered_full_name
             raw["product_name_en"] = recovered_full_name
             raw["product_name_local"] = recovered_full_name
