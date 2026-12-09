@@ -3156,6 +3156,18 @@ def _voice_billing_product_family_for_name(value: str) -> Optional[str]:
     return next(iter(families)) if len(families) == 1 else None
 
 
+def _voice_billing_is_exact_family_alias(value: str, canonical_key: Optional[str]) -> bool:
+    """Only localize a family label when the entire name is that exact alias."""
+    normalized = _voice_billing_normalize(str(value or ""))
+    if not normalized or not canonical_key:
+        return False
+    return any(
+        normalized == _voice_billing_normalize(alias)
+        for alias in _VOICE_BILLING_ALIASES.get(canonical_key, set())
+        if _voice_billing_normalize(alias)
+    )
+
+
 def _voice_billing_source_alias_for_item(
     local_name: str,
     evidence_transcripts: tuple[str, ...] | list[str],
@@ -4938,14 +4950,9 @@ async def parse_voice_billing(
         # A family translation (for example Milk -> పాలు) is safe only when
         # the complete spoken item is exactly that family alias. Never use it
         # for compounds such as Milk Soda, Almond Milk or Milk Powder.
-        exact_family_alias = False
-        if source_canonical_key and local_name:
-            local_key = _voice_billing_normalize(local_name)
-            exact_family_alias = any(
-                local_key == _voice_billing_normalize(alias)
-                for alias in _VOICE_BILLING_ALIASES.get(source_canonical_key, set())
-                if _voice_billing_normalize(alias)
-            )
+        exact_family_alias = _voice_billing_is_exact_family_alias(
+            local_name, source_canonical_key
+        )
         if (
             not localized_name
             and source_canonical_key
