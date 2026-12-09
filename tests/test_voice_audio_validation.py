@@ -59,6 +59,15 @@ def test_wav_duration_is_derived_from_data_chunk_and_byte_rate():
     assert _wav_duration_seconds(wav_bytes(1.5)) == pytest.approx(1.5)
 
 
+
+def test_unfinalized_wav_zero_data_size_uses_uploaded_audio_bytes():
+    data = bytearray(wav_bytes(1.25))
+    # Simulate a recorder that wrote audio frames but did not patch the
+    # RIFF/data chunk sizes before upload.
+    data[4:8] = (36).to_bytes(4, "little")
+    data[40:44] = (0).to_bytes(4, "little")
+    assert _wav_duration_seconds(bytes(data)) == pytest.approx(1.25)
+
 def test_truncated_wav_data_chunk_is_not_treated_as_valid_audio():
     data = wav_bytes(1.0)[:-20]
     assert _wav_duration_seconds(data) is None
