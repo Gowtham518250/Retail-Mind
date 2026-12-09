@@ -1170,3 +1170,39 @@ def test_family_localization_requires_exact_full_product_alias():
 def test_family_localization_does_not_treat_compound_names_as_base_products():
     assert _voice_billing_is_exact_family_alias("బియ్యం", "rice")
     assert not _voice_billing_is_exact_family_alias("సోనా మసూరి బియ్యం", "rice")
+
+
+def test_compound_product_does_not_link_to_generic_catalog_family(monkeypatch):
+    generic_milk = SimpleNamespace(
+        id=77,
+        product_name="Milk",
+        sku="MILK-01",
+        category="Dairy",
+        unit_price=30,
+        current_stock=20,
+        user_id=7,
+        is_active=True,
+        unit="bottle",
+    )
+    result, _, _, _ = _run_voice_billing_endpoint(
+        monkeypatch,
+        [{
+            "product_name_en": "Milk Soda",
+            "product_name_local": "milk soda",
+            "quantity": 2,
+            "spoken_unit": "bottle",
+            "spoken_price_amount": 40,
+            "spoken_price_kind": "unit",
+            "confidence": 0.98,
+        }],
+        transcript="2 bottles milk soda 40",
+        language_code="en-IN",
+        catalog_products=[generic_milk],
+        translated_text="2 bottles milk soda 40",
+    )
+
+    assert result["success"] is True
+    item = result["items"][0]
+    assert item["product_name"] == "Milk Soda"
+    assert item["product_id"] is None
+    assert item["catalog_matched"] is False
