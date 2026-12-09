@@ -823,9 +823,16 @@ def test_audio_endpoint_uses_sarvam_then_passes_transcript_to_parser(monkeypatch
     monkeypatch.setattr(inventory_module, "_assess_transcription", fake_assess)
     monkeypatch.setattr(inventory_module, "parse_voice_billing", fake_parse)
 
+    import wave
+    wav_buffer = io.BytesIO()
+    with wave.open(wav_buffer, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(8000)
+        wav_file.writeframes(b"\x00\x00" * 8000)
     audio = UploadFile(
         filename="voice-billing.wav",
-        file=io.BytesIO(b"RIFF-fake-test-audio"),
+        file=io.BytesIO(wav_buffer.getvalue()),
         headers=Headers({"content-type": "audio/wav"}),
     )
     result = asyncio.run(
