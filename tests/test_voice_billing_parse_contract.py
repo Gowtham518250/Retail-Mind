@@ -1035,3 +1035,78 @@ def test_product_outside_ai_shortlist_resolves_against_full_active_catalog(monke
     assert result["items"][0]["quantity"] == 2.0
     assert result["items"][0]["unit_price"] == 80.0
     assert capture["request"]["messages"]
+
+
+def test_telugu_bendakaya_is_okra_not_brinjal_when_llm_translation_is_wrong(monkeypatch):
+    okra = SimpleNamespace(
+        id=71, product_name="Okra", sku="OKRA-01", category="Vegetables",
+        unit="kg", unit_price=30, current_stock=25, user_id=7, is_active=True,
+    )
+    brinjal = SimpleNamespace(
+        id=72, product_name="Brinjal", sku="BRINJAL-01", category="Vegetables",
+        unit="kg", unit_price=35, current_stock=25, user_id=7, is_active=True,
+    )
+    tomato = SimpleNamespace(
+        id=73, product_name="Tomato", sku="TOMATO-01", category="Vegetables",
+        unit="kg", unit_price=25, current_stock=25, user_id=7, is_active=True,
+    )
+    result, capture, _, _ = _run_voice_billing_endpoint(
+        monkeypatch,
+        [
+            {
+                "product_name_en": "Tomatoes",
+                "product_name_local": "టమాటాలు",
+                "quantity": 2,
+                "spoken_unit": "kg",
+                "spoken_price_amount": 40,
+                "spoken_price_kind": "line_total",
+                "confidence": 0.99,
+            },
+            {
+                # The LLM mistranslates both fields. The source speech is authoritative.
+                "product_name_en": "Brinjals",
+                "product_name_local": "వంకాయలు",
+                "quantity": 3,
+                "spoken_unit": "kg",
+                "spoken_price_amount": 60,
+                "spoken_price_kind": "line_total",
+                "confidence": 0.99,
+            },
+        ],
+        transcript="2 kg టమాటాలు 40, 3 kg బెండకాయలు 60",
+        language_code="te-IN",
+        translated_text="2 kg tomatoes 40; 3 kg brinjals 60",
+        catalog_products=[tomato, okra, brinjal],
+    )
+
+    tomato_line, okra_line = result["items"]
+    assert tomato_line["product_name"] == "Tomato"
+    assert tomato_line["product_id"] == tomato.id
+    assert okra_line["product_name"] == "Okra"
+    assert okra_line["product_name_local"] == "బెండకాయలు"
+    assert okra_line["display_name"] == "బెండకాయలు"
+    assert okra_line["display_language"] == "te"
+    assert okra_line["product_id"] == okra.id
+    assert okra_line["catalog_matched"] is True
+    assert okra_line["quantity"] == 3.0
+    assert okra_line["unit_price"] == 20.0
+    assert okra_line["needs_confirmation"] is False
+    assert "బెండకాయలు" in capture["request"]["messages"][1]["content"]
+    assert "Okra" in capture["request"]["messages"][1]["content"]
+
+
+def test_voice_billing_source_glossary_keeps_vegetable_families_distinct():
+    from inventory import _voice_billing_spoken_product_glossary
+
+    okra = _voice_billing_spoken_product_glossary("3 kg బెండకాయలు 60")
+    brinjal = _voice_billing_spoken_product_glossary("2 kg వంకాయలు 40")
+    tamarind = _voice_billing_spoken_product_glossary("చింతపండు 30")
+
+    assert [(row["canonical_key"], row["canonical_product_name"]) for row in okra] == [
+        ("okra", "Okra")
+    ]
+    assert [(row["canonical_key"], row["canonical_product_name"]) for row in brinjal] == [
+        ("brinjal", "Brinjal")
+    ]
+    assert tamarind[0]["canonical_key"] == "tamarind"
+    assert tamarind[0]["canonical_product_name"] == "Tamarind"
