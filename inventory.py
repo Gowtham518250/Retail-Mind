@@ -4415,7 +4415,16 @@ async def parse_voice_billing(
                 _voice_billing_normalize(str(raw.get(field) or ""))
                 for field in ("product_name_local", "product_name_en", "product_name")
             ]
-            local_name_is_spoken = True
+            verified_local_key = _voice_billing_normalize(verified_local_name)
+            # Family inference alone must not authorize a stock match. Only the
+            # full returned local phrase, including any modifiers, may do that.
+            local_name_is_spoken = bool(
+                verified_local_key
+                and any(
+                    f" {verified_local_key} " in f" {_voice_billing_normalize(evidence)} "
+                    for evidence in identity_evidence
+                )
+            )
         if confidence_too_low:
             unresolved.append(
                 f"{proposed_name or 'Item'}: the AI marked the product match as low confidence"
