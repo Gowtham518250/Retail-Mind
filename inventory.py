@@ -4457,17 +4457,18 @@ async def parse_voice_billing(
         )
         alias_verified = source_alias is not None
         source_canonical_key = None
+        exact_source_family_alias = False
         if source_alias:
             source_canonical_key, verified_local_name = source_alias
             # A glossary family may correct a translation only when the entire
             # spoken product phrase is exactly that alias. If the phrase has any
             # extra words, keep the extractor's complete candidate name and ask
             # for confirmation rather than reducing it to a generic family.
-            source_is_exact_family = _voice_billing_source_line_is_exact_family_alias(
+            exact_source_family_alias = _voice_billing_source_line_is_exact_family_alias(
                 identity_evidence, source_canonical_key
             )
             proposed_family = _voice_billing_product_family_for_name(proposed_name)
-            if source_is_exact_family and proposed_family != source_canonical_key:
+            if exact_source_family_alias and proposed_family != source_canonical_key:
                 proposed_name = _VOICE_BILLING_CANONICAL_ENGLISH_NAMES[source_canonical_key]
                 # The source itself proves this is exactly the base family, so
                 # replace a contradictory model-local label with the source alias.
@@ -4621,7 +4622,7 @@ async def parse_voice_billing(
             )
             unverified_localized_identity = bool(
                 display_language not in {"auto", "en"}
-                and not exact_family_alias
+                and not exact_source_family_alias
                 and not complete_proposed_name_spoken
             )
             unverified_compound_translation = bool(
@@ -5069,9 +5070,7 @@ async def parse_voice_billing(
         # A family translation (for example Milk -> పాలు) is safe only when
         # the complete spoken item is exactly that family alias. Never use it
         # for compounds such as Milk Soda, Almond Milk or Milk Powder.
-        exact_family_alias = _voice_billing_source_line_is_exact_family_alias(
-            identity_evidence, source_canonical_key
-        )
+        exact_family_alias = exact_source_family_alias
         if (
             display_language not in {"auto", "en"}
             and source_canonical_key
