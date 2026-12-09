@@ -32,8 +32,8 @@ def test_guest_order_enforces_shop_payment_settings_before_stock_changes():
     assert "Cash on delivery is disabled for this shop." in body
     assert "Online UPI payment is not enabled for this shop." in body
     # Settings are validated before stock is deducted.
-    assert body.index("Cash on delivery is disabled") < body.index("customer = db.query(OnlineCustomerAuth")
-    assert body.index("Online UPI payment is not enabled") < body.index("customer = db.query(OnlineCustomerAuth")
+    assert body.index("Cash on delivery is disabled") < body.index("customer = OnlineCustomerAuth(")
+    assert body.index("Online UPI payment is not enabled") < body.index("customer = OnlineCustomerAuth(")
     assert body.index("Cash on delivery is disabled") < body.index("product.current_stock -= item.quantity")
 
 
