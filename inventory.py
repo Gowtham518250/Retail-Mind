@@ -4559,6 +4559,19 @@ async def parse_voice_billing(
             # A recognized alias establishes a search anchor only. Full identity
             # remains subject to the complete-name catalogue guard below.
             local_name_is_spoken = True
+        spoken_product_tokens = set(
+            _voice_billing_source_line_product_tokens(identity_evidence)
+        )
+        extracted_identity_tokens = set(
+            _voice_billing_normalize(proposed_name).split()
+        ) | set(
+            _voice_billing_normalize(str(raw.get("product_name_local") or "")).split()
+        )
+        source_phrase_not_preserved = bool(
+            spoken_product_tokens
+            and not spoken_product_tokens.issubset(extracted_identity_tokens)
+            and not exact_source_family_alias
+        )
         if confidence_too_low:
             unresolved.append(
                 f"{proposed_name or 'Item'}: the AI marked the product match as low confidence"
@@ -4687,20 +4700,6 @@ async def parse_voice_billing(
             )
             unverified_compound_translation = bool(
                 source_name_is_compound and not complete_proposed_name_spoken
-            )
-            spoken_product_tokens = set(
-                _voice_billing_source_line_product_tokens(identity_evidence)
-            )
-            extracted_identity_tokens = set(
-                _voice_billing_normalize(proposed_name).split()
-            ) | set(
-                _voice_billing_normalize(extracted_local_name).split()
-                if extracted_local_name else []
-            )
-            source_phrase_not_preserved = bool(
-                spoken_product_tokens
-                and not spoken_product_tokens.issubset(extracted_identity_tokens)
-                and not exact_source_family_alias
             )
             if (
                 not full_identity_is_covered
@@ -4854,8 +4853,8 @@ async def parse_voice_billing(
         # must never appear as if it were confirmed, even when the model's local
         # label is missing or does not match this item's source-language phrase.
         name_needs_confirmation = bool(
-            display_language not in {"auto", "en"}
-            and not alias_verified
+            (display_language not in {"auto", "en"} and not alias_verified)
+            or source_phrase_not_preserved
         )
         name_warning = (
             _VOICE_BILLING_LOCALIZED_NAME_WARNINGS.get(display_language)
