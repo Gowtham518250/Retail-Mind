@@ -2192,7 +2192,7 @@ _VOICE_BILLING_ALIASES["okra"].update({
     "bendakayalu", "bendakayala", "bendakayaalu", "బెండకాయలు", "బెండకాయల",
 })
 _VOICE_BILLING_ALIASES["brinjal"].update({
-    "vankayalu", "vankayala", "వంకాయలు", "వంకాయల",
+    "vankayalu", "vankayala", "brinjals", "eggplants", "వంకాయలు", "వంకాయల",
 })
 _VOICE_BILLING_ALIASES["atta"].update({
     "పిండి", "గోధుమపిండి", "godhuma pindi", "wheat flour",
@@ -3145,33 +3145,48 @@ def _voice_billing_spoken_product_glossary(transcript: str) -> list[dict[str, st
     )[:80]
 
 
+def _voice_billing_product_family_for_name(value: str) -> Optional[str]:
+    """Identify a single known base product family inside an English item label."""
+    rows = _voice_billing_spoken_product_glossary(str(value or ""))
+    families = {row["canonical_key"] for row in rows}
+    return next(iter(families)) if len(families) == 1 else None
+
+
 def _voice_billing_source_alias_for_item(
     local_name: str,
     evidence_transcripts: tuple[str, ...] | list[str],
+    *,
+    allow_inferred: bool = False,
 ) -> Optional[tuple[str, str]]:
     """Resolve a known source-language product alias without trusting LLM translation."""
+    local_value = str(local_name or "").strip()
+    # An empty model label is not evidence for a product. Never manufacture an
+    # item name from a generic word elsewhere in the utterance.
+    if not local_value:
+        return None
     evidence = tuple(str(value or "") for value in evidence_transcripts if str(value or "").strip())
     if not evidence:
         return None
     glossary = _voice_billing_spoken_product_glossary(" ".join(evidence))
-    local_key = _voice_billing_normalize(local_name)
-    if local_key:
-        exact = [
-            row for row in glossary
-            if _voice_billing_normalize(row["spoken_phrase"]) == local_key
-        ]
-        if len(exact) == 1:
-            return exact[0]["canonical_key"], str(local_name).strip()
+    local_key = _voice_billing_normalize(local_value)
+    exact = [
+        row for row in glossary
+        if _voice_billing_normalize(row["spoken_phrase"]) == local_key
+    ]
+    if len(exact) == 1:
+        return exact[0]["canonical_key"], local_value
+
+    # Only infer a source phrase when a non-English display session has a
+    # translated/incorrect model label and this item's isolated source evidence
+    # contains exactly one known product family. English labels in English
+    # sessions must not collapse variants such as "Black Rice" into "Rice".
+    if not allow_inferred:
+        return None
     canonical_keys = {row["canonical_key"] for row in glossary}
     if len(canonical_keys) != 1:
         return None
     row = next(row for row in glossary if row["canonical_key"] in canonical_keys)
-    source_phrase = str(local_name).strip() if (
-        local_key and any(
-            f" {local_key} " in f" {_voice_billing_normalize(value)} "
-            for value in evidence
-        )
-    ) else row["spoken_phrase"]
+    source_phrase = row["spoken_phrase"]
     return row["canonical_key"], source_phrase
 
 
@@ -4338,12 +4353,18 @@ async def parse_voice_billing(
         source_alias = _voice_billing_source_alias_for_item(
             str(raw.get("product_name_local") or ""),
             identity_evidence,
+            allow_inferred=display_language not in {"auto", "en"},
         )
         alias_verified = source_alias is not None
         source_canonical_key = None
         if source_alias:
             source_canonical_key, verified_local_name = source_alias
-            proposed_name = _VOICE_BILLING_CANONICAL_ENGLISH_NAMES[source_canonical_key]
+            # Preserve an accurate English variant ("Sona Masoori Rice",
+            # "Brinjals") when it belongs to the same base family. Correct only
+            # a conflicting/unknown translation grounded against source speech.
+            proposed_family = _voice_billing_product_family_for_name(proposed_name)
+            if proposed_family != source_canonical_key:
+                proposed_name = _VOICE_BILLING_CANONICAL_ENGLISH_NAMES[source_canonical_key]
             raw["product_name_en"] = proposed_name
             raw["product_name_local"] = verified_local_name
             extracted_phrases = [
@@ -4953,13 +4974,9 @@ async def parse_voice_billing(
         "catalog_candidates": len(candidates),
         "display_language": display_language,
     }
-    if result["needs_clarification"] and display_language not in {"auto", "en"}:
-        result["clarification_question"] = await _voice_billing_translate_clarification(
-            result.get("clarification_question") or "",
-            display_language,
-            api_key,
-            model,
-        )
+    # The extraction prompt already requests a cashier-language clarification.
+    # Do not make a second bill-time LLM request just to translate its response;
+    # localized per-item warnings are returned separately for clients to display.
     return result
 
 
