@@ -4450,6 +4450,30 @@ async def parse_voice_billing(
             )
         elif not identity_evidence and len(raw_items) == 1:
             identity_evidence = (source_transcript,)
+        # When the local label is already an English phrase that was spoken
+        # verbatim, restore it before catalogue lookup if the extractor shortened
+        # the English field (for example "Fruit" instead of "Dragon Fruit").
+        local_name_candidate = str(raw.get("product_name_local") or "").strip()
+        local_name_candidate_key = _voice_billing_normalize(local_name_candidate)
+        proposed_name_key = _voice_billing_normalize(proposed_name)
+        local_name_is_full_english_phrase = bool(
+            local_name_candidate
+            and _voice_billing_is_english_text(local_name_candidate)
+            and local_name_candidate_key
+            and any(
+                f" {local_name_candidate_key} " in
+                f" {_voice_billing_normalize(evidence)} "
+                for evidence in identity_evidence
+            )
+        )
+        if (
+            local_name_is_full_english_phrase
+            and proposed_name_key
+            and set(proposed_name_key.split()).issubset(set(local_name_candidate_key.split()))
+        ):
+            proposed_name = local_name_candidate
+            raw["product_name_en"] = proposed_name
+
         source_alias = _voice_billing_source_alias_for_item(
             str(raw.get("product_name_local") or ""),
             identity_evidence,
@@ -4628,11 +4652,26 @@ async def parse_voice_billing(
             unverified_compound_translation = bool(
                 source_name_is_compound and not complete_proposed_name_spoken
             )
+            spoken_product_tokens = set(
+                _voice_billing_source_line_product_tokens(identity_evidence)
+            )
+            extracted_identity_tokens = set(
+                _voice_billing_normalize(proposed_name).split()
+            ) | set(
+                _voice_billing_normalize(extracted_local_name).split()
+                if extracted_local_name else []
+            )
+            source_phrase_not_preserved = bool(
+                spoken_product_tokens
+                and not spoken_product_tokens.issubset(extracted_identity_tokens)
+                and not exact_source_family_alias
+            )
             if (
                 not full_identity_is_covered
                 or proposed_is_only_family
                 or unverified_compound_translation
                 or unverified_localized_identity
+                or source_phrase_not_preserved
             ):
                 product = None
                 match_reasons = ["complete product identity is not verified against the spoken phrase"]
