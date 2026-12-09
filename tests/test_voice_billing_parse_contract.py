@@ -1431,12 +1431,21 @@ def test_truncated_native_script_name_displays_complete_source_phrase_for_any_pr
     assert item["needs_confirmation"] is True
 
 
+
+def test_source_phrase_display_preserves_brand_casing():
+    from inventory import _voice_billing_source_line_product_tokens
+
+    assert _voice_billing_source_line_product_tokens(
+        ("2 litre Nandini GoodLife Milk 80",), preserve_case=True
+    ) == ("Nandini", "GoodLife", "Milk")
+
 def test_general_identity_token_matching_handles_plural_variants_and_case():
-    from inventory import _voice_billing_product_identity_tokens
+    from inventory import _voice_billing_expanded_tokens, _voice_billing_product_identity_tokens
 
     assert _voice_billing_product_identity_tokens("Tomatoes") == _voice_billing_product_identity_tokens("Tomato")
     assert _voice_billing_product_identity_tokens("Brinjals") == _voice_billing_product_identity_tokens("Brinjal")
     assert _voice_billing_product_identity_tokens("Nandini GoodLife Milk") == _voice_billing_product_identity_tokens("Nandini Goodlife Milk")
+    assert "tomato" in _voice_billing_expanded_tokens("Tomatoes")
 
 
 def test_source_phrase_extraction_ignores_attached_quantity_units():
