@@ -1433,11 +1433,17 @@ def test_truncated_native_script_name_displays_complete_source_phrase_for_any_pr
 
 
 def test_source_phrase_display_preserves_brand_casing():
-    from inventory import _voice_billing_source_line_product_tokens
+    from inventory import (
+        _voice_billing_display_case_spoken_phrase,
+        _voice_billing_source_line_product_tokens,
+    )
 
     assert _voice_billing_source_line_product_tokens(
         ("2 litre Nandini GoodLife Milk 80",), preserve_case=True
     ) == ("Nandini", "GoodLife", "Milk")
+    assert _voice_billing_display_case_spoken_phrase("dragon fruit") == "Dragon Fruit"
+    assert _voice_billing_display_case_spoken_phrase("Nandini GoodLife Milk") == "Nandini GoodLife Milk"
+    assert _voice_billing_display_case_spoken_phrase("టమాటాలు") == "టమాటాలు"
 
 def test_general_identity_token_matching_handles_plural_variants_and_case():
     from inventory import _voice_billing_expanded_tokens, _voice_billing_product_identity_tokens
