@@ -4532,7 +4532,8 @@ async def parse_voice_billing(
         if (
             local_name_is_full_english_phrase
             and proposed_name_key
-            and set(proposed_name_key.split()).issubset(set(local_name_candidate_key.split()))
+            and _voice_billing_product_identity_tokens(proposed_name)
+            < _voice_billing_product_identity_tokens(local_name_candidate)
         ):
             proposed_name = local_name_candidate
             raw["product_name_en"] = proposed_name
