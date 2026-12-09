@@ -1,5 +1,4 @@
 """Release-blocker regressions: guest checkout, error hygiene, and auth compatibility."""
-import ast
 import inspect
 import pathlib
 import re
@@ -119,10 +118,12 @@ def test_500_responses_do_not_return_raw_exception_text(module):
 def test_errors_are_logged_server_side_in_hardened_modules():
     for module in HARDENED_MODULES:
         source = _source(module)
-        # At least one safe failure path must retain server-side exception diagnostics.
-        if RAW_500_EXCEPTION_DETAIL.search(source):
-            pytest.fail(f"{module} still has a raw exception response")
-    assert "logging.getLogger(__name__).exception" in _source("online_store.py")
+        assert RAW_500_EXCEPTION_DETAIL.search(source) is None, (
+            f"{module} still returns raw exception details"
+        )
+        assert "logging.getLogger(__name__).exception" in source, (
+            f"{module} must log server-side exception diagnostics"
+        )
 
 
 def test_authentication_uses_supported_session_routes_not_legacy_stub():

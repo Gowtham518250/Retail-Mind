@@ -10,7 +10,6 @@ __pycache__/
 .pytest_cache
 tests/
 load-tests/
-*.md
 *.log
 error.log
 git_push_cmd_output.txt
