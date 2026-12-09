@@ -4089,9 +4089,11 @@ async def parse_voice_billing(
                 "success": False,
                 "items": [],
                 "needs_clarification": True,
-                "clarification_question": (
-                    "I could not reliably translate the spoken product into English, so I did not add it. "
-                    "Please repeat the item or type its English name."
+                "clarification_question": await _voice_billing_translate_clarification(
+                    "I could not reliably identify the spoken product. Please repeat the item or type its English name.",
+                    request.language_code or "auto",
+                    api_key,
+                    model,
                 ),
                 "transcript": transcript,
                 "interpreted_text_en": "",
@@ -4539,11 +4541,17 @@ async def parse_voice_billing(
         local_name = re.sub(r"[\r\n\t]+", " ", str(raw.get("product_name_local") or "")).strip()[:120]
         local_name_source_grounded = bool(
             local_name
-            and f" {_voice_billing_normalize(local_name)} " in f" {source_text} "
+            and any(
+                f" {_voice_billing_normalize(local_name)} "
+                in f" {_voice_billing_normalize(evidence)} "
+                for evidence in identity_evidence
+            )
         )
+        # In a non-English billing session, an unverified product translation
+        # must never appear as if it were confirmed, even when the model's local
+        # label is missing or does not match this item's source-language phrase.
         name_needs_confirmation = bool(
             display_language not in {"auto", "en"}
-            and local_name_source_grounded
             and not alias_verified
         )
         name_warning = (
@@ -4848,7 +4856,7 @@ async def parse_voice_billing(
         localized_name = (
             local_name
             if display_language not in {"auto", "en"}
-            and local_name
+            and local_name_source_grounded
             and not _voice_billing_is_english_text(local_name)
             else None
         )
