@@ -42,13 +42,21 @@ def upgrade() -> None:
         item["name"]
         for item in sa.inspect(bind).get_indexes("product_voice_alias_confirmation_events")
     }
-    if "ix_voice_alias_confirmation_shop_alias_created" not in indexes:
-        op.create_index(
-            "ix_voice_alias_confirmation_shop_alias_created",
-            "product_voice_alias_confirmation_events",
-            ["user_id", "alias_id", "created_at"],
-            unique=False,
-        )
+    expected_indexes = (
+        ("ix_product_voice_alias_confirmation_events_user_id", ["user_id"]),
+        ("ix_product_voice_alias_confirmation_events_alias_id", ["alias_id"]),
+        ("ix_product_voice_alias_confirmation_events_product_id", ["product_id"]),
+        ("ix_product_voice_alias_confirmation_events_invoice_id", ["invoice_id"]),
+        ("ix_voice_alias_confirmation_shop_alias_created", ["user_id", "alias_id", "created_at"]),
+    )
+    for index_name, columns in expected_indexes:
+        if index_name not in indexes:
+            op.create_index(
+                index_name,
+                "product_voice_alias_confirmation_events",
+                columns,
+                unique=False,
+            )
 
     # Historical counters have no event IDs, so they cannot be trusted to
     # represent three distinct saved sales. Keep phrases but require re-learning.
