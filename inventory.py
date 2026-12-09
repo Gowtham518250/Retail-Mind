@@ -4571,9 +4571,25 @@ async def parse_voice_billing(
                     _VOICE_BILLING_CANONICAL_ENGLISH_NAMES.get(source_canonical_key, "")
                 )
             )
-            if not full_identity_is_covered or proposed_is_only_family:
+            # A compound name in a non-English transcript cannot be linked to
+            # stock solely because its translated base word overlaps a product.
+            # Permit a link only when the complete proposed name was itself
+            # spoken in the source transcript; otherwise keep the full local
+            # phrase and require the owner to verify its translation.
+            complete_proposed_name_spoken = bool(
+                proposed_key
+                and f" {proposed_key} " in f" {source_text} "
+            )
+            unverified_compound_translation = bool(
+                source_name_is_compound and not complete_proposed_name_spoken
+            )
+            if (
+                not full_identity_is_covered
+                or proposed_is_only_family
+                or unverified_compound_translation
+            ):
                 product = None
-                match_reasons = ["catalogue candidate matched only a partial product family"]
+                match_reasons = ["complete product identity is not verified against the spoken phrase"]
                 catalog_matched = False
 
         # Numeric evidence must come from the original/source-language
