@@ -707,13 +707,20 @@ def test_audio_endpoint_uses_sarvam_then_passes_transcript_to_parser(monkeypatch
     captured = {}
 
     def fake_transcribe(**kwargs):
-        captured["transcribe_args"] = kwargs
+        mode = kwargs.get("mode", "transcribe")
+        captured.setdefault("sarvam_modes", []).append(mode)
+        captured[f"{mode}_args"] = kwargs
         return {
-            "transcript": "2 kg rice 50",
-            "language_code": "en-IN",
-            "request_id": "test-request",
+            "transcript": (
+                "2 kg rice 50"
+                if mode == "translate"
+                else "రెండు కిలోల బియ్యం 50"
+            ),
+            "language_code": "te-IN",
+            "request_id": f"test-request-{mode}",
             "model": "saaras:v4",
             "provider": "Sarvam AI",
+            "mode": mode,
         }
 
     def fake_assess(payload, **kwargs):
@@ -727,6 +734,7 @@ def test_audio_endpoint_uses_sarvam_then_passes_transcript_to_parser(monkeypatch
     async def fake_parse(request, *, user_id, db):
         captured["transcript"] = request.transcript
         captured["language_code"] = request.language_code
+        captured["english_translation"] = request.english_translation
         captured["user_id"] = user_id
         return {"success": True, "items": [], "needs_clarification": False}
 
@@ -750,11 +758,14 @@ def test_audio_endpoint_uses_sarvam_then_passes_transcript_to_parser(monkeypatch
 
     assert captured["transcribe_args"]["api_key"] == "unit-test-key"
     assert captured["transcribe_args"]["keyterms"] == []
+    assert captured["translation_args"]["keyterms"] == []
+    assert captured["sarvam_modes"] == ["transcribe", "translate"]
     assert captured["assess_kwargs"].get("catalog_names") == []
     assert captured["transcribe_args"]["language_code"] == "auto"
-    assert captured["assessed_text"] == "2 kg rice 50"
-    assert captured["transcript"] == "2 kg rice 50"
-    assert captured["language_code"] == "en"
+    assert captured["assessed_text"] == "రెండు కిలోల బియ్యం 50"
+    assert captured["transcript"] == "రెండు కిలోల బియ్యం 50"
+    assert captured["english_translation"] == "2 kg rice 50"
+    assert captured["language_code"] == "te"
     assert captured["user_id"] == 7
     assert result["transcription_provider"] == "Sarvam AI"
     assert result["transcription_model"] == "saaras:v4"
