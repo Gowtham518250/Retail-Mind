@@ -759,6 +759,7 @@ def test_audio_endpoint_uses_sarvam_then_passes_transcript_to_parser(monkeypatch
         inventory_module.parse_voice_billing_audio(
             audio=audio,
             language_code="auto",
+            audio_duration_ms=None,
             user_id=7,
             db=object(),
         )
