@@ -2929,20 +2929,23 @@ def _voice_billing_normalize_spoken_scales(value: str) -> str:
 
 @lru_cache(maxsize=16384)
 def _voice_billing_expanded_tokens_cached(value: str) -> frozenset:
-    tokens = set(_voice_billing_normalize(value).split())
-    # Fold plurals before alias lookup as well as after it. Otherwise a spoken
-    # Telugu alias such as "వంకాయలు" expands to "brinjal", but catalog name
-    # "Brinjals" does not expand to the same alias family until too late.
-    tokens.update(_vb_stem_token(token) for token in list(tokens))
+    raw_tokens = set(_voice_billing_normalize(value).split())
+    # Use the same conservative plural folding for alias lookup and catalog
+    # identity. The old trailing-"s" stemmer turned "tomatoes" into "tomatoe",
+    # so valid plural names could not resolve to their singular catalog entry.
+    tokens: set[str] = set()
+    for token in raw_tokens:
+        tokens.update(_voice_billing_product_identity_tokens(token))
+    alias_lookup_tokens = raw_tokens | tokens
     expanded = set(tokens)
     for canonical, aliases in _VOICE_BILLING_ALIASES.items():
-        if tokens.intersection(aliases):
+        if alias_lookup_tokens.intersection(aliases):
             expanded.add(canonical)
             expanded.update(aliases)
-    # Keep stems for aliases introduced by the canonical expansion too.
-    expanded.update(_vb_stem_token(token) for token in list(expanded))
+    # Normalize aliases introduced by family expansion as well.
+    for token in list(expanded):
+        expanded.update(_voice_billing_product_identity_tokens(token))
     return frozenset(expanded)
-
 
 def _voice_billing_expanded_tokens(value: str) -> set[str]:
     # Product names repeat on every request; the alias scan is pure, so memoize it.
@@ -3169,25 +3172,28 @@ def _voice_billing_is_exact_family_alias(value: str, canonical_key: Optional[str
 
 
 def _voice_billing_product_identity_tokens(value: str) -> set[str]:
-    """Tokenize a complete product name with conservative English plural folding."""
+    """Return canonical identity tokens with conservative English plural folding."""
     tokens = set(_voice_billing_normalize(str(value or "")).split())
-    result = set(tokens)
+    result: set[str] = set()
     for token in tokens:
         if not token.isascii() or len(token) <= 3:
-            continue
-        if token.endswith("ies") and len(token) > 4:
+            result.add(token)
+        elif token.endswith("ies") and len(token) > 4:
             result.add(token[:-3] + "y")
         elif token.endswith(("ches", "shes", "xes", "zes", "sses", "oes")):
             result.add(token[:-2])
-        elif token.endswith("s") and not token.endswith("ss"):
+        elif token.endswith("s") and not token.endswith(("ss", "us", "is")):
             result.add(token[:-1])
+        else:
+            result.add(token)
     return result
-
 
 def _voice_billing_source_line_product_tokens(
     evidence_transcripts: tuple[str, ...] | list[str],
+    *,
+    preserve_case: bool = False,
 ) -> tuple[str, ...]:
-    """Remove quantity, unit and price tokens, leaving the spoken item phrase."""
+    """Remove quantity, unit and price tokens, optionally retaining spoken casing."""
     ignored = {
         "of", "and", "at", "per", "each", "only", "total", "price", "cost",
         "add", "give", "want", "need", "put", "please", "bill", "create",
@@ -3200,25 +3206,34 @@ def _voice_billing_source_line_product_tokens(
     }
     product_tokens: list[str] = []
     for evidence in evidence_transcripts:
-        for token in _voice_billing_normalize(str(evidence or "")).split():
-            if token in ignored or token in _VOICE_BILLING_NUMBER_WORDS or token in _VOICE_BILLING_SCALE_WORDS:
-                continue
-            if re.fullmatch(r"[₹$]?\d+(?:[.,]\d+)?", token):
-                continue
-            # Speech recognizers often attach units to quantities (500g, 1.5l).
-            # These are sale quantities, not product-name modifiers.
-            if re.fullmatch(
-                r"\d+(?:\.\d+)?(?:kg|kgs|g|gm|gms|gram|grams|ml|l|lt|ltr|ltrs|"
-                r"litre|liter|litres|liters|pc|pcs|piece|pieces|packet|packets|"
-                r"bottle|bottles|box|boxes)",
-                token,
-            ):
-                continue
-            if _vb_canonical_unit(token) is not None:
-                continue
-            product_tokens.append(token)
+        for raw_token in str(evidence or "").split():
+            normalized_tokens = _voice_billing_normalize(raw_token).split()
+            for token in normalized_tokens:
+                if token in ignored or token in _VOICE_BILLING_NUMBER_WORDS or token in _VOICE_BILLING_SCALE_WORDS:
+                    continue
+                if re.fullmatch(r"[₹$]?\d+(?:[.,]\d+)?", token):
+                    continue
+                # Speech recognizers often attach units to quantities (500g, 1.5l).
+                # These are sale quantities, not product-name modifiers.
+                if re.fullmatch(
+                    r"\d+(?:\.\d+)?(?:kg|kgs|g|gm|gms|gram|grams|ml|l|lt|ltr|ltrs|"
+                    r"litre|liter|litres|liters|pc|pcs|piece|pieces|packet|packets|"
+                    r"bottle|bottles|box|boxes)",
+                    token,
+                ):
+                    continue
+                if _vb_canonical_unit(token) is not None:
+                    continue
+                display_token = token
+                if preserve_case and len(normalized_tokens) == 1:
+                    source_spelling = "".join(
+                        char for char in raw_token
+                        if unicodedata.category(char)[0] in {"L", "M", "N"}
+                    )
+                    if source_spelling:
+                        display_token = source_spelling
+                product_tokens.append(display_token)
     return tuple(product_tokens)
-
 
 def _voice_billing_source_line_is_exact_family_alias(
     evidence_transcripts: tuple[str, ...] | list[str],
@@ -4479,12 +4494,16 @@ async def parse_voice_billing(
         elif not identity_evidence and len(raw_items) == 1:
             identity_evidence = (source_transcript,)
         spoken_product_tokens = _voice_billing_source_line_product_tokens(identity_evidence)
-        spoken_product_phrase = " ".join(spoken_product_tokens)[:120]
+        spoken_product_phrase = " ".join(
+            _voice_billing_source_line_product_tokens(identity_evidence, preserve_case=True)
+        )[:120]
         # Recover omitted English modifiers directly from the isolated source
         # line before catalogue lookup. This is generic phrase preservation, not
         # a lookup against the curated product-family list.
         spoken_identity_tokens = _voice_billing_source_line_product_tokens(identity_evidence)
-        spoken_identity_phrase = " ".join(spoken_identity_tokens)
+        spoken_identity_phrase = " ".join(
+            _voice_billing_source_line_product_tokens(identity_evidence, preserve_case=True)
+        )
         evidence_phrase = " ".join(identity_evidence)
         proposed_tokens_before_repair = set(
             _voice_billing_normalize(proposed_name).split()
@@ -4508,7 +4527,9 @@ async def parse_voice_billing(
                 or local_tokens_before_repair != set(spoken_identity_tokens)
             )
         ):
-            recovered_full_name = spoken_identity_phrase.title()[:120]
+            # Keep spelling/casing from the source transcript. title() corrupts
+            # brands such as "GoodLife" into "Goodlife".
+            recovered_full_name = spoken_identity_phrase[:120]
             proposed_name = recovered_full_name
             raw["product_name_en"] = recovered_full_name
             raw["product_name_local"] = recovered_full_name
