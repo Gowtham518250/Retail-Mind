@@ -4971,6 +4971,20 @@ async def parse_voice_billing(
             local_name, source_canonical_key
         )
         if (
+            display_language not in {"auto", "en"}
+            and source_canonical_key
+            and not exact_family_alias
+        ):
+            # The base family is known, but the spoken phrase contains extra
+            # identity words. Keep the complete source-language label and ask
+            # for confirmation rather than claiming the family translation
+            # (or an unverified LLM translation) is the exact product name.
+            name_needs_confirmation = True
+            name_warning = (
+                _VOICE_BILLING_LOCALIZED_NAME_WARNINGS.get(display_language)
+                or "The complete product name is preserved, but its translation needs confirmation."
+            )
+        if (
             not localized_name
             and source_canonical_key
             and exact_family_alias
