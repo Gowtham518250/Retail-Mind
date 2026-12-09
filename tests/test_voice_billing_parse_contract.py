@@ -1334,3 +1334,59 @@ def test_compound_family_translation_cannot_authorize_stock_from_shared_word(mon
     assert item["product_id"] is None
     assert item["catalog_matched"] is False
     assert item["name_needs_confirmation"] is True
+
+
+def test_family_alias_verification_checks_the_entire_spoken_product_phrase():
+    from inventory import _voice_billing_source_line_is_exact_family_alias
+
+    assert _voice_billing_source_line_is_exact_family_alias(
+        ("2 kg పాలు 40",), "milk"
+    )
+    assert not _voice_billing_source_line_is_exact_family_alias(
+        ("2 kg బాదం పాలు 120",), "milk"
+    )
+    assert not _voice_billing_source_line_is_exact_family_alias(
+        ("1 litre అమూల్ పాలు 60",), "milk"
+    )
+    assert _voice_billing_source_line_is_exact_family_alias(
+        ("3 kg biyyam 90",), "rice"
+    )
+    assert not _voice_billing_source_line_is_exact_family_alias(
+        ("3 kg black rice 90",), "rice"
+    )
+
+
+def test_truncated_english_name_cannot_match_a_shorter_catalog_product(monkeypatch):
+    generic_fruit = SimpleNamespace(
+        id=93,
+        product_name="Fruit",
+        sku="FRUIT-02",
+        category="Produce",
+        unit_price=20,
+        current_stock=10,
+        user_id=7,
+        is_active=True,
+        unit="kg",
+    )
+    result, _, _, _ = _run_voice_billing_endpoint(
+        monkeypatch,
+        [{
+            "product_name_en": "Fruit",
+            "product_name_local": "dragon fruit",
+            "quantity": 2,
+            "spoken_unit": "kg",
+            "spoken_price_amount": 80,
+            "spoken_price_kind": "unit",
+            "confidence": 0.98,
+        }],
+        transcript="2 kg dragon fruit 80",
+        language_code="en-IN",
+        catalog_products=[generic_fruit],
+        translated_text="2 kg dragon fruit 80",
+    )
+
+    assert result["success"] is True
+    item = result["items"][0]
+    assert item["product_name"].casefold() == "dragon fruit"
+    assert item["product_id"] is None
+    assert item["catalog_matched"] is False
