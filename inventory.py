@@ -4453,6 +4453,8 @@ async def parse_voice_billing(
             )
         elif not identity_evidence and len(raw_items) == 1:
             identity_evidence = (source_transcript,)
+        spoken_product_tokens = _voice_billing_source_line_product_tokens(identity_evidence)
+        spoken_product_phrase = " ".join(spoken_product_tokens)[:120]
         # Recover omitted English modifiers directly from the isolated source
         # line before catalogue lookup. This is generic phrase preservation, not
         # a lookup against the curated product-family list.
@@ -4559,17 +4561,15 @@ async def parse_voice_billing(
             # A recognized alias establishes a search anchor only. Full identity
             # remains subject to the complete-name catalogue guard below.
             local_name_is_spoken = True
-        spoken_product_tokens = set(
-            _voice_billing_source_line_product_tokens(identity_evidence)
-        )
+        spoken_product_token_set = set(spoken_product_tokens)
         extracted_identity_tokens = set(
             _voice_billing_normalize(proposed_name).split()
         ) | set(
             _voice_billing_normalize(str(raw.get("product_name_local") or "")).split()
         )
         source_phrase_not_preserved = bool(
-            spoken_product_tokens
-            and not spoken_product_tokens.issubset(extracted_identity_tokens)
+            spoken_product_token_set
+            and not spoken_product_token_set.issubset(extracted_identity_tokens)
             and not exact_source_family_alias
         )
         if confidence_too_low:
@@ -4832,8 +4832,11 @@ async def parse_voice_billing(
 
         catalog_matched = product is not None
         local_name = re.sub(r"[\r\n\t]+", " ", str(raw.get("product_name_local") or "")).strip()[:120]
+        local_name_tokens = set(_voice_billing_normalize(local_name).split())
         local_name_source_grounded = bool(
             local_name
+            and spoken_product_token_set
+            and spoken_product_token_set.issubset(local_name_tokens)
             and any(
                 f" {_voice_billing_normalize(local_name)} "
                 in f" {_voice_billing_normalize(evidence)} "
@@ -5177,7 +5180,13 @@ async def parse_voice_billing(
         # Prefer the complete source-language/model-local phrase even when it
         # needs confirmation. Never display a shortened canonical family name
         # merely because its base word appears in the transcript.
-        display_name = localized_name or local_name or product_name
+        display_name = (
+            localized_name
+            or (local_name if local_name_source_grounded else None)
+            or spoken_product_phrase
+            or local_name
+            or product_name
+        )
         if name_needs_confirmation:
             unresolved.append(f"{product_name}: product-name translation needs confirmation")
 
@@ -5186,6 +5195,7 @@ async def parse_voice_billing(
             "product_name": product_name,
             "product_name_en": product_name,
             "product_name_local": local_name,
+            "spoken_product_name": spoken_product_phrase,
             "display_name": display_name,
             "display_language": display_language,
             "name_needs_confirmation": name_needs_confirmation,
