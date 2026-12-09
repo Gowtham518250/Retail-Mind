@@ -1429,3 +1429,18 @@ def test_truncated_native_script_name_displays_complete_source_phrase_for_any_pr
     assert item["catalog_matched"] is False
     assert item["name_needs_confirmation"] is True
     assert item["needs_confirmation"] is True
+
+
+def test_general_identity_token_matching_handles_plural_variants_and_case():
+    from inventory import _voice_billing_product_identity_tokens
+
+    assert _voice_billing_product_identity_tokens("Tomatoes") == _voice_billing_product_identity_tokens("Tomato")
+    assert _voice_billing_product_identity_tokens("Brinjals") == _voice_billing_product_identity_tokens("Brinjal")
+    assert _voice_billing_product_identity_tokens("Nandini GoodLife Milk") == _voice_billing_product_identity_tokens("Nandini Goodlife Milk")
+
+
+def test_source_phrase_extraction_ignores_attached_quantity_units():
+    from inventory import _voice_billing_source_line_product_tokens
+
+    assert _voice_billing_source_line_product_tokens(("500g rice 60",)) == ("rice",)
+    assert _voice_billing_source_line_product_tokens(("1.5l coconut water 90",)) == ("coconut", "water")
