@@ -91,7 +91,7 @@ def _elements(data: bytes, start: int, end: int):
 
 
 def _webm_duration(data: bytes) -> float | None:
-    if not data.startswith(b"\\x1a\\x45\\xdf\\xa3"):
+    if not data.startswith(b"\x1a\x45\xdf\xa3"):
         return None
     for eid, start, end in _elements(data, 0, len(data)):
         if eid != 0x18538067:
@@ -148,7 +148,7 @@ def measure_audio(payload: bytes, filename: str) -> tuple[int, str, str]:
                 mime = "audio/ogg"
             elif "aac" in class_name:
                 mime = "audio/aac"
-    elif payload.startswith(b"\\x1a\\x45\\xdf\\xa3"):
+    elif payload.startswith(b"\x1a\x45\xdf\xa3"):
         mime = "audio/webm"
 
     # Prefer the byte-derived WAV measurement when the metadata parser reports
@@ -161,7 +161,7 @@ def measure_audio(payload: bytes, filename: str) -> tuple[int, str, str]:
 
     # Mutagen may recognize a container but still return no usable duration.
     # In that case, try the existing WebM container-duration fallback too.
-    if payload.startswith(b"\\x1a\\x45\\xdf\\xa3"):
+    if payload.startswith(b"\x1a\x45\xdf\xa3"):
         webm_seconds = _webm_duration(payload)
         if webm_seconds is not None and (seconds is None or seconds <= 0):
             seconds, mime = webm_seconds, "audio/webm"
