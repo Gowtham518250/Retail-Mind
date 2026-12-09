@@ -4503,6 +4503,18 @@ async def parse_voice_billing(
                 ]
                 match_reasons = list(resolution.reasons)
 
+        # A shared family token is retrieval evidence, not proof of product
+        # identity. Do not link "Milk Soda" to a catalogue item named only
+        # "Milk" (or "Milk Powder" to "Milk"). Every meaningful token in the
+        # extracted full product name must be represented by the candidate name.
+        if product is not None:
+            proposed_tokens = set(_voice_billing_normalize(proposed_name).split())
+            catalog_tokens = set(_voice_billing_normalize(str(product.product_name or "")).split())
+            if proposed_tokens and not proposed_tokens.issubset(catalog_tokens):
+                product = None
+                match_reasons = ["catalogue candidate matched only a partial product family"]
+                catalog_matched = False
+
         # Numeric evidence must come from the original/source-language
         # transcript only. The English translation is allowed to help identify
         # products, never to validate quantities or prices.
@@ -4923,11 +4935,35 @@ async def parse_voice_billing(
             and not _voice_billing_is_english_text(local_name)
             else None
         )
-        if not localized_name and source_canonical_key:
+        # A family translation (for example Milk -> పాలు) is safe only when
+        # the complete spoken item is exactly that family alias. Never use it
+        # for compounds such as Milk Soda, Almond Milk or Milk Powder.
+        exact_family_alias = False
+        if source_canonical_key and local_name:
+            local_key = _voice_billing_normalize(local_name)
+            exact_family_alias = any(
+                local_key == _voice_billing_normalize(alias)
+                for alias in _VOICE_BILLING_ALIASES.get(source_canonical_key, set())
+                if _voice_billing_normalize(alias)
+            )
+        if (
+            not localized_name
+            and source_canonical_key
+            and exact_family_alias
+            and display_language not in {"auto", "en"}
+        ):
             localized_name = _VOICE_BILLING_LOCALIZED_PRODUCT_NAMES.get(
                 display_language, {}
             ).get(source_canonical_key)
-        display_name = localized_name or product_name
+        if display_language not in {"auto", "en"} and not localized_name:
+            name_needs_confirmation = True
+            name_warning = (
+                _VOICE_BILLING_LOCALIZED_NAME_WARNINGS.get(display_language)
+                or "The full spoken product name is preserved, but its translation is not verified. Please check it before saving."
+            )
+        display_name = localized_name or (
+            local_name if local_name_source_grounded else product_name
+        )
         if name_needs_confirmation:
             unresolved.append(f"{product_name}: product-name translation needs confirmation")
 
