@@ -5253,6 +5253,23 @@ async def parse_voice_billing(
         if name_needs_confirmation:
             unresolved.append(f"{product_name}: product-name translation needs confirmation")
 
+        custom_identity_grounded = bool(
+            product is None
+            and not ambiguous_candidates
+            and _vb_custom_name_is_grounded(
+                [proposed_name, local_name],
+                (parser_transcript,),
+                normalize=_voice_billing_normalize,
+            )
+        )
+        product_identity_status = _voice_billing_product_identity_status(
+            catalog_matched=catalog_matched,
+            name_needs_confirmation=name_needs_confirmation,
+            ambiguous_candidates=ambiguous_candidates,
+            source_phrase_not_preserved=source_phrase_not_preserved,
+            custom_name_grounded=custom_identity_grounded,
+        )
+
         output_items.append({
             "product_id": int(product.id) if product is not None else None,
             "product_name": product_name,
@@ -5261,6 +5278,8 @@ async def parse_voice_billing(
             "spoken_product_name": spoken_product_phrase,
             "display_name": display_name,
             "display_language": display_language,
+            "product_identity_status": product_identity_status,
+            "identity_requires_confirmation": product_identity_status == "needs_confirmation",
             "name_needs_confirmation": name_needs_confirmation,
             "name_warning": name_warning,
             "catalog_product_name": catalog_product_name,
@@ -5381,7 +5400,92 @@ _VOICE_BILLING_WHISPER_PREFIXES = {
 
 _VOICE_BILLING_PROMPT_VOCAB_CACHE: dict[tuple[int, str], tuple[float, tuple[str, ...]]] = {}
 _VOICE_BILLING_PROMPT_VOCAB_CACHE_TTL_SECONDS = 300
+_VOICE_BILLING_PROMPT_VOCAB_CACHE_MAX_ENTRIES = 1000
 _VOICE_BILLING_PROMPT_VOCAB_LOOKBACK_DAYS = 90
+
+
+def _voice_billing_product_identity_status(
+    *,
+    catalog_matched: bool,
+    name_needs_confirmation: bool,
+    ambiguous_candidates,
+    source_phrase_not_preserved: bool,
+    custom_name_grounded: bool,
+) -> str:
+    """Classify product identity without treating an LLM confidence score as proof."""
+    if name_needs_confirmation or ambiguous_candidates or source_phrase_not_preserved:
+        return "needs_confirmation"
+    if catalog_matched:
+        return "verified_catalog"
+    if custom_name_grounded:
+        return "custom_untracked"
+    return "needs_confirmation"
+
+
+def _voice_billing_cache_prompt_names(
+    cache: dict,
+    key: tuple[int, str],
+    names: list[str],
+    *,
+    now: float,
+) -> None:
+    """Keep the shop/language prompt cache TTL-bound and bounded across workers."""
+    expired = [
+        cache_key
+        for cache_key, (cached_at, _values) in cache.items()
+        if now - cached_at >= _VOICE_BILLING_PROMPT_VOCAB_CACHE_TTL_SECONDS
+    ]
+    for cache_key in expired:
+        cache.pop(cache_key, None)
+
+    if not names:
+        cache.pop(key, None)
+        return
+
+    if key not in cache and len(cache) >= _VOICE_BILLING_PROMPT_VOCAB_CACHE_MAX_ENTRIES:
+        oldest_key = min(cache, key=lambda cache_key: cache[cache_key][0])
+        cache.pop(oldest_key, None)
+    cache[key] = (now, tuple(names))
+
+
+def _voice_billing_estimated_sarvam_cost(
+    *,
+    audio_duration_ms: Optional[int],
+    modes_attempted: list[str],
+    environ=None,
+) -> tuple[Optional[float], str]:
+    """Estimate provider spend only when duration and owner-configured rates exist.
+
+    Rates are deliberately supplied by deployment configuration; no provider price
+    is assumed or embedded in application code.
+    """
+    if audio_duration_ms is None:
+        return None, "duration_not_provided"
+    if isinstance(audio_duration_ms, bool) or audio_duration_ms <= 0:
+        return None, "invalid_duration"
+
+    env = os.environ if environ is None else environ
+    rate_names = {
+        "transcribe": "SARVAM_VOICE_BILLING_STT_COST_PER_MINUTE_INR",
+        "translate": "SARVAM_VOICE_BILLING_TRANSLATION_COST_PER_MINUTE_INR",
+    }
+    try:
+        duration_minutes = Decimal(audio_duration_ms) / Decimal(60000)
+        total = Decimal("0")
+        for mode in modes_attempted:
+            rate_name = rate_names.get(mode)
+            if not rate_name:
+                continue
+            raw_rate = str(env.get(rate_name, "") or "").strip()
+            if not raw_rate:
+                return None, "rates_not_configured"
+            rate = Decimal(raw_rate)
+            if not rate.is_finite() or rate < 0:
+                return None, "invalid_rate_configuration"
+            total += duration_minutes * rate
+        return float(total.quantize(Decimal("0.0001"))), "configured_per_minute_rates"
+    except (InvalidOperation, TypeError, ValueError, ArithmeticError):
+        return None, "invalid_rate_configuration"
 
 
 def _voice_billing_rank_prompt_names(
@@ -5464,7 +5568,12 @@ def _voice_billing_prompt_catalog_names(db: Session, user_id: int, language_code
     # first so they are not silently truncated behind a large alphabetic catalog.
     ranked_names = _voice_billing_rank_prompt_names(alias_names, catalog_names, limit=50)
     if ranked_names:
-        _VOICE_BILLING_PROMPT_VOCAB_CACHE[cache_key] = (now, tuple(ranked_names))
+        _voice_billing_cache_prompt_names(
+            _VOICE_BILLING_PROMPT_VOCAB_CACHE,
+            cache_key,
+            ranked_names,
+            now=now,
+        )
     return ranked_names
 
 
@@ -5503,6 +5612,7 @@ def _voice_billing_whisper_prompt(
 async def parse_voice_billing_audio(
     audio: UploadFile = File(...),
     language_code: str = Form("auto"),
+    audio_duration_ms: Optional[int] = Form(None),
     user_id: int = Depends(check_current_user),
     db: Session = Depends(get_db),
 ):
@@ -5519,6 +5629,13 @@ async def parse_voice_billing_audio(
         raise HTTPException(status_code=422, detail="The audio recording is empty.")
     if len(audio_bytes) > 20 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="The audio recording exceeds the 20 MB limit.")
+    if audio_duration_ms is not None and (
+        isinstance(audio_duration_ms, bool) or audio_duration_ms < 0 or audio_duration_ms > 30 * 60 * 1000
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="Audio duration must be between 1 millisecond and 30 minutes.",
+        )
 
     api_key = (os.getenv("SARVAM_API_KEY") or "").strip()
     if not api_key:
@@ -5648,9 +5765,27 @@ async def parse_voice_billing_audio(
         "audio_endpoint_total": round((time.perf_counter() - audio_started) * 1000.0, 1),
     })
     parsed["timing_ms"] = parse_timing
+
+    modes_attempted = ["transcribe"]
+    if should_translate_audio:
+        modes_attempted.append("translate")
+    estimated_cost_inr, cost_status = _voice_billing_estimated_sarvam_cost(
+        audio_duration_ms=audio_duration_ms,
+        modes_attempted=modes_attempted,
+    )
+    usage_metrics = {
+        "audio_duration_ms": audio_duration_ms,
+        "audio_size_bytes": len(audio_bytes),
+        "sarvam_modes_attempted": modes_attempted,
+        "sarvam_api_call_count": len(modes_attempted),
+        "estimated_sarvam_cost_inr": estimated_cost_inr,
+        "cost_estimate_status": cost_status,
+    }
+    parsed["usage_metrics"] = usage_metrics
     logging.info(
-        "VOICE_BILLING_AUDIO timing_ms=%s provider=%s model=%s translation_available=%s",
+        "VOICE_BILLING_AUDIO timing_ms=%s usage_metrics=%s provider=%s model=%s translation_available=%s",
         parse_timing,
+        usage_metrics,
         transcription.get("provider"),
         transcription.get("model"),
         bool(sarvam_english_translation),
