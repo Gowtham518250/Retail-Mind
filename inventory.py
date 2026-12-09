@@ -3205,12 +3205,21 @@ def _voice_billing_source_alias_for_item(
     canonical_key = row["canonical_key"]
     source_phrase = row["spoken_phrase"]
 
-    # If the extractor retained a fuller local-language name, preserve it only
-    # when it contains a known alias from this family and every additional word
-    # also occurs in the isolated source evidence. This keeps modifiers such as
-    # Sona Masoori / almond while preventing ungrounded model-added modifiers.
+    # Keep the full extracted phrase whenever its words are present in this
+    # isolated source line. This is language-agnostic: it works for catalogued,
+    # uncommon, regional and newly introduced product names, not only aliases
+    # in the curated glossary.
     local_key = _voice_billing_normalize(local_value)
     evidence_key = _voice_billing_normalize(" ".join(evidence))
+    local_tokens = set(local_key.split())
+    evidence_tokens = set(evidence_key.split())
+    if local_tokens and local_tokens.issubset(evidence_tokens):
+        return canonical_key, local_value
+
+    # An English/localized extraction may not share the source script. Retain
+    # it as an unverified candidate when it contains a known family word; the
+    # caller must not use that family word to replace the complete name or link
+    # stock unless the entire source phrase is exactly the family alias.
     local_aliases = [
         _voice_billing_normalize(alias)
         for alias in _VOICE_BILLING_ALIASES.get(canonical_key, set())
@@ -3220,17 +3229,11 @@ def _voice_billing_source_alias_for_item(
         if alias and f" {alias} " in f" {local_key} "
     ]
     if local_aliases:
-        matched_alias = max(
-            set(local_aliases),
-            key=lambda phrase: (len(phrase.split()), len(phrase)),
-        )
-        modifier_tokens = set(local_key.split()) - set(matched_alias.split())
-        evidence_tokens = set(evidence_key.split())
-        if modifier_tokens.issubset(evidence_tokens):
-            return canonical_key, local_value
+        return canonical_key, local_value
 
-    # The model label did not retain a source-grounded modifier. Fall back to
-    # the exact known source alias rather than trusting the model's wording.
+    # The family alias only proves a base family, not the whole extracted name.
+    # Return the source alias as identity evidence, without treating it as a
+    # replacement for the caller's full model phrase.
     return canonical_key, source_phrase
 
 
@@ -4415,22 +4418,42 @@ async def parse_voice_billing(
         source_canonical_key = None
         if source_alias:
             source_canonical_key, verified_local_name = source_alias
-            # Preserve an accurate English variant ("Sona Masoori Rice",
-            # "Brinjals") when it belongs to the same base family. Correct only
-            # a conflicting/unknown translation grounded against source speech.
+            # A glossary family may correct a translation only when the entire
+            # spoken product phrase is exactly that alias. If the phrase has any
+            # extra words, keep the extractor's complete candidate name and ask
+            # for confirmation rather than reducing it to a generic family.
+            source_is_exact_family = _voice_billing_is_exact_family_alias(
+                str(raw.get("product_name_local") or ""), source_canonical_key
+            ) or _voice_billing_is_exact_family_alias(
+                verified_local_name, source_canonical_key
+            )
             proposed_family = _voice_billing_product_family_for_name(proposed_name)
-            if proposed_family != source_canonical_key:
+            if source_is_exact_family and proposed_family != source_canonical_key:
                 proposed_name = _VOICE_BILLING_CANONICAL_ENGLISH_NAMES[source_canonical_key]
             raw["product_name_en"] = proposed_name
-            raw["product_name_local"] = verified_local_name
+            # Do not overwrite product_name_local with a base alias. The original
+            # extracted phrase is retained so compound/uncommon product names
+            # remain visible and can be confirmed by the shop owner.
             extracted_phrases = [
                 _voice_billing_normalize(str(raw.get(field) or ""))
                 for field in ("product_name_local", "product_name_en", "product_name")
             ]
-            # The helper only returns a source phrase found in the isolated
-            # transcript, or a fuller local phrase whose modifiers are all
-            # independently present there. Keep the normal source-alias gate.
-            local_name_is_spoken = True
+            local_name_is_spoken = bool(
+                str(raw.get("product_name_local") or "").strip()
+                and (
+                    _voice_billing_normalize(str(raw.get("product_name_local") or ""))
+                    in {
+                        _voice_billing_normalize(value)
+                        for value in identity_evidence
+                    }
+                    or _voice_billing_source_alias_for_item(
+                        str(raw.get("product_name_local") or ""),
+                        identity_evidence,
+                        allow_inferred=display_language not in {"auto", "en"},
+                    )
+                    is not None
+                )
+            )
         if confidence_too_low:
             unresolved.append(
                 f"{proposed_name or 'Item'}: the AI marked the product match as low confidence"
@@ -5010,11 +5033,12 @@ async def parse_voice_billing(
             name_needs_confirmation = True
             name_warning = (
                 _VOICE_BILLING_LOCALIZED_NAME_WARNINGS.get(display_language)
-                or "The full spoken product name is preserved, but its translation is not verified. Please check it before saving."
+                or "The full product name is preserved, but its translation is not verified. Please check it before saving."
             )
-        display_name = localized_name or (
-            local_name if local_name_source_grounded else product_name
-        )
+        # Prefer the complete source-language/model-local phrase even when it
+        # needs confirmation. Never display a shortened canonical family name
+        # merely because its base word appears in the transcript.
+        display_name = localized_name or local_name or product_name
         if name_needs_confirmation:
             unresolved.append(f"{product_name}: product-name translation needs confirmation")
 
