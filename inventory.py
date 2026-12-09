@@ -3168,6 +3168,22 @@ def _voice_billing_is_exact_family_alias(value: str, canonical_key: Optional[str
     )
 
 
+def _voice_billing_product_identity_tokens(value: str) -> set[str]:
+    """Tokenize a complete product name with conservative English plural folding."""
+    tokens = set(_voice_billing_normalize(str(value or "")).split())
+    result = set(tokens)
+    for token in tokens:
+        if not token.isascii() or len(token) <= 3:
+            continue
+        if token.endswith("ies") and len(token) > 4:
+            result.add(token[:-3] + "y")
+        elif token.endswith(("ches", "shes", "xes", "zes", "sses", "oes")):
+            result.add(token[:-2])
+        elif token.endswith("s") and not token.endswith("ss"):
+            result.add(token[:-1])
+    return result
+
+
 def _voice_billing_source_line_product_tokens(
     evidence_transcripts: tuple[str, ...] | list[str],
 ) -> tuple[str, ...]:
@@ -3188,6 +3204,15 @@ def _voice_billing_source_line_product_tokens(
             if token in ignored or token in _VOICE_BILLING_NUMBER_WORDS or token in _VOICE_BILLING_SCALE_WORDS:
                 continue
             if re.fullmatch(r"[₹$]?\d+(?:[.,]\d+)?", token):
+                continue
+            # Speech recognizers often attach units to quantities (500g, 1.5l).
+            # These are sale quantities, not product-name modifiers.
+            if re.fullmatch(
+                r"\d+(?:\.\d+)?(?:kg|kgs|g|gm|gms|gram|grams|ml|l|lt|ltr|ltrs|"
+                r"litre|liter|litres|liters|pc|pcs|piece|pieces|packet|packets|"
+                r"bottle|bottles|box|boxes)",
+                token,
+            ):
                 continue
             if _vb_canonical_unit(token) is not None:
                 continue
@@ -4530,11 +4555,13 @@ async def parse_voice_billing(
                 identity_evidence, source_canonical_key
             )
             proposed_family = _voice_billing_product_family_for_name(proposed_name)
-            if exact_source_family_alias and proposed_family != source_canonical_key:
-                proposed_name = _VOICE_BILLING_CANONICAL_ENGLISH_NAMES[source_canonical_key]
-                # The source itself proves this is exactly the base family, so
-                # replace a contradictory model-local label with the source alias.
-                raw["product_name_local"] = verified_local_name
+            if exact_source_family_alias:
+                # The entire source line proves the family alias. Always display
+                # the exact source words, never an English LLM fallback such as
+                # "Brinjals" in the local-name field.
+                raw["product_name_local"] = spoken_product_phrase or verified_local_name
+                if proposed_family != source_canonical_key:
+                    proposed_name = _VOICE_BILLING_CANONICAL_ENGLISH_NAMES[source_canonical_key]
             else:
                 # For compound names, keep every word from the extractor rather
                 # than replacing the full phrase with a family alias. If the
@@ -4661,13 +4688,15 @@ async def parse_voice_billing(
         # "Milk" (or "Milk Powder" to "Milk"). Every meaningful token in the
         # extracted full product name must be represented by the candidate name.
         if product is not None:
-            catalog_tokens = set(_voice_billing_normalize(str(product.product_name or "")).split())
+            catalog_tokens = _voice_billing_product_identity_tokens(
+                str(product.product_name or "")
+            )
             identity_phrases = [proposed_name]
             extracted_local_name = str(raw.get("product_name_local") or "").strip()
             if extracted_local_name and _voice_billing_is_english_text(extracted_local_name):
                 identity_phrases.append(extracted_local_name)
             full_identity_is_covered = all(
-                not (tokens := set(_voice_billing_normalize(phrase).split()))
+                not (tokens := _voice_billing_product_identity_tokens(phrase))
                 or tokens.issubset(catalog_tokens)
                 for phrase in identity_phrases
             )
@@ -4847,9 +4876,9 @@ async def parse_voice_billing(
         # phrase than the extractor's shortened English label, retain the full
         # spoken phrase (e.g. "Milk Soda", not merely "Milk").
         if local_name_source_grounded and _voice_billing_is_english_text(local_name):
-            local_tokens = set(_voice_billing_normalize(local_name).split())
-            proposed_tokens = set(_voice_billing_normalize(proposed_name).split())
-            if local_tokens and proposed_tokens and proposed_tokens.issubset(local_tokens):
+            local_tokens = _voice_billing_product_identity_tokens(local_name)
+            proposed_tokens = _voice_billing_product_identity_tokens(proposed_name)
+            if proposed_tokens and proposed_tokens < local_tokens:
                 proposed_name = local_name
 
         # In a non-English billing session, an unverified product translation
