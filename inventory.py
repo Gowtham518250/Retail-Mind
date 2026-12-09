@@ -5452,6 +5452,29 @@ def _voice_billing_cache_prompt_names(
     cache[key] = (now, tuple(names))
 
 
+def _voice_billing_validate_audio_duration_ms(
+    audio_duration_ms: Optional[int],
+    *,
+    max_duration_ms: int = 30_000,
+) -> Optional[str]:
+    """Return a safe validation message for the synchronous Saaras REST limit."""
+    if audio_duration_ms is None:
+        return None
+    if isinstance(audio_duration_ms, bool):
+        return "Audio duration must be a whole number of milliseconds."
+    try:
+        duration = int(audio_duration_ms)
+    except (TypeError, ValueError, OverflowError):
+        return "Audio duration must be a whole number of milliseconds."
+    if duration != audio_duration_ms:
+        return "Audio duration must be a whole number of milliseconds."
+    if duration <= 0:
+        return "Audio duration must be greater than zero."
+    if duration > max_duration_ms:
+        return "This voice-billing recording is longer than 30 seconds. Please record a shorter phrase."
+    return None
+
+
 def _voice_billing_estimated_sarvam_cost(
     *,
     audio_duration_ms: Optional[int],
@@ -5633,13 +5656,9 @@ async def parse_voice_billing_audio(
         raise HTTPException(status_code=422, detail="The audio recording is empty.")
     if len(audio_bytes) > 20 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="The audio recording exceeds the 20 MB limit.")
-    if audio_duration_ms is not None and (
-        isinstance(audio_duration_ms, bool) or audio_duration_ms <= 0 or audio_duration_ms > 30 * 60 * 1000
-    ):
-        raise HTTPException(
-            status_code=422,
-            detail="Audio duration must be between 1 millisecond and 30 minutes.",
-        )
+    duration_error = _voice_billing_validate_audio_duration_ms(audio_duration_ms)
+    if duration_error:
+        raise HTTPException(status_code=422, detail=duration_error)
 
     api_key = (os.getenv("SARVAM_API_KEY") or "").strip()
     if not api_key:
