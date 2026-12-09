@@ -117,3 +117,8 @@ Run the dedicated manual workflow `.github/workflows/staging-voice-billing-audio
 Before the workflow can pass, add a reviewed manifest and recording files under `tests/fixtures/voice_billing_audio/`. Each manifest case defines its language, clip file, expected canonical product names, quantities and spoken prices, plus optional expected display names and identity states. The evaluator calls only the voice parse endpoint, not invoice or stock mutation endpoints. It compares each returned line to the labelled expected lines and uploads only sanitized case IDs and pass/fail metrics.
 
 Do not include customer names, phone numbers, payment data, or other private conversation content in fixture recordings. Use recordings made with the speaker's informed permission. No sample recordings are fabricated or included by this change. Until a real labelled dataset and staging credentials are supplied and the workflow passes, real-audio accuracy remains unverified.
+
+
+## Synchronous recording length
+
+The current audio route uses Sarvam's synchronous Saaras REST endpoint, which accepts clips up to 30 seconds. Updated Flutter recording screens stop at about 29 seconds and send the measured duration. The backend rejects a reported duration above 30 seconds before calling Sarvam. Longer audio is not silently truncated or sent through an unsupported REST request; it requires a separately implemented Batch or Realtime integration before the UI should offer longer recordings.
