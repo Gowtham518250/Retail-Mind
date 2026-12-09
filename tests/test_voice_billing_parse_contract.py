@@ -1206,3 +1206,41 @@ def test_compound_product_does_not_link_to_generic_catalog_family(monkeypatch):
     assert item["product_name"].casefold() == "milk soda"
     assert item["product_id"] is None
     assert item["catalog_matched"] is False
+
+
+def test_compound_local_name_does_not_link_to_base_family_catalog_item(monkeypatch):
+    generic_milk = SimpleNamespace(
+        id=78,
+        product_name="Milk",
+        sku="MILK-01",
+        category="Dairy",
+        unit_price=60,
+        current_stock=20,
+        user_id=7,
+        is_active=True,
+        unit="litre",
+    )
+    result, _, _, _ = _run_voice_billing_endpoint(
+        monkeypatch,
+        [{
+            "product_name_en": "Milk",
+            "product_name_local": "బాదం పాలు",
+            "quantity": 2,
+            "spoken_unit": "litre",
+            "spoken_price_amount": 120,
+            "spoken_price_kind": "unit",
+            "confidence": 0.98,
+        }],
+        transcript="2 litres బాదం పాలు 120",
+        language_code="te-IN",
+        catalog_products=[generic_milk],
+        translated_text="2 litres almond milk 120",
+    )
+
+    assert result["success"] is True
+    item = result["items"][0]
+    assert item["product_id"] is None
+    assert item["catalog_matched"] is False
+    assert item["display_name"] == "బాదం పాలు"
+    assert item["name_needs_confirmation"] is True
+    assert item["needs_confirmation"] is True
