@@ -5147,10 +5147,36 @@ def _voice_billing_whisper_prompt(
 
 @router.post("/voice-billing/parse-audio")
 async def parse_voice_billing_audio(
-    audio: UploadFile = F    audio_started = time.perf_counter()
+    audio: UploadFile = File(...),
+    language_code: str = Form("auto"),
+    user_id: int = Depends(check_current_user),
+    db: Session = Depends(get_db),
+):
+    """Transcribe with Saaras v4, cross-check English translation, then run the item LLM."""
+    language_code = (language_code or "auto").strip().lower()
+    content_type = (audio.content_type or "").lower()
+    suffix = Path(audio.filename or "").suffix.lower()
+    allowed_suffixes = {".wav", ".mp3", ".m4a", ".mp4", ".mpeg", ".mpga", ".webm", ".ogg", ".flac"}
+    if not content_type.startswith("audio/") and suffix not in allowed_suffixes:
+        raise HTTPException(status_code=415, detail="Upload a supported audio recording.")
+
+    audio_bytes = await audio.read(20 * 1024 * 1024 + 1)
+    if not audio_bytes:
+        raise HTTPException(status_code=422, detail="The audio recording is empty.")
+    if len(audio_bytes) > 20 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="The audio recording exceeds the 20 MB limit.")
+
+    api_key = (os.getenv("SARVAM_API_KEY") or "").strip()
+    if not api_key:
+        raise HTTPException(
+            status_code=503,
+            detail="Voice billing speech recognition is not configured. Set SARVAM_API_KEY on the backend.",
+        )
+
+    audio_started = time.perf_counter()
 
     async def _call_sarvam(mode: str):
-        """Run one Saaras v4 mode without blocking the async route."""
+        """Run one Saaras v4 output mode without blocking the async route."""
         started = time.perf_counter()
         try:
             result = await run_in_threadpool(
@@ -5159,8 +5185,8 @@ async def parse_voice_billing_audio(
                 filename=Path(audio.filename or "voice-billing.wav").name,
                 content_type=content_type if content_type.startswith("audio/") else "audio/wav",
                 language_code=language_code,
-                # Keep keyterms empty until a measured evaluation proves that
-                # catalog hints do not cause product substitutions.
+                # Keep keyterms empty until measured testing proves catalog hints
+                # do not cause an unrelated spoken word to become a shop product.
                 keyterms=[],
                 api_key=api_key,
                 mode=mode,
@@ -5173,10 +5199,9 @@ async def parse_voice_billing_audio(
         "0", "false", "no", "off",
     }
     should_translate_audio = dual_pass_enabled and language_code not in {"en", "en-in", "english"}
-    asr_started = time.perf_counter()
     if should_translate_audio:
-        # Same audio, two independent Saaras v4 output modes. Run concurrently
-        # so the extra semantic cross-check adds little wall-clock latency.
+        # Send the same clip through native transcription and English translation.
+        # Concurrent calls keep the additional cross-check latency low.
         (transcription, asr_ms), (sarvam_translation, speech_translation_ms) = await asyncio.gather(
             _call_sarvam("transcribe"),
             _call_sarvam("translate"),
@@ -5213,7 +5238,24 @@ async def parse_voice_billing_audio(
         )
         sarvam_translation = None
 
-    asr_ms = asr_ms or (time.perf_counter() - asr_started) * 1000.0
+    detected_language = app_language_code(transcription.get("language_code")) or ""
+    translation_detected_language = (
+        app_language_code(sarvam_translation.get("language_code")) or ""
+        if isinstance(sarvam_translation, dict) else ""
+    )
+    if (
+        detected_language
+        and translation_detected_language
+        and detected_language != translation_detected_language
+    ):
+        # If Saaras reports different source languages for the two modes, do not
+        # pass a potentially unrelated English translation into the item LLM.
+        logging.warning(
+            "Sarvam voice billing modes disagreed on source language: transcribe=%s translate=%s",
+            detected_language, translation_detected_language,
+        )
+        sarvam_translation = None
+
     sarvam_english_translation = (
         _normalize_voice_transcript(sarvam_translation.get("transcript") or "")[:2400]
         if isinstance(sarvam_translation, dict)
@@ -5222,7 +5264,7 @@ async def parse_voice_billing_audio(
 
     verdict = _assess_transcription({"text": transcription["transcript"]}, catalog_names=[])
     if not verdict.accepted:
-        # Never log the transcript itself (customer speech); the reason code is enough to tune thresholds.
+        # Never log the transcript itself (customer speech); the reason code is enough.
         logging.info(
             "voice-billing ASR rejected: reason=%s kept=%s dropped=%s max_no_speech=%s",
             verdict.reason, verdict.kept_segments, verdict.dropped_segments, verdict.max_no_speech_prob,
@@ -5230,7 +5272,6 @@ async def parse_voice_billing_audio(
         raise HTTPException(status_code=422, detail=_ASR_NO_SPEECH_MESSAGE)
     transcript = verdict.text
 
-    detected_language = app_language_code(transcription.get("language_code")) or ""
     effective_language = language_code
     if language_code in {"", "auto", "und"} and detected_language:
         # Use Sarvam's detected locale when the UI requested automatic detection.
@@ -5255,7 +5296,9 @@ async def parse_voice_billing_audio(
     parsed["timing_ms"] = parse_timing
     logging.info(
         "VOICE_BILLING_AUDIO timing_ms=%s provider=%s model=%s translation_available=%s",
-        parse_timing, transcription.get("provider"), transcription.get("model"),
+        parse_timing,
+        transcription.get("provider"),
+        transcription.get("model"),
         bool(sarvam_english_translation),
     )
     parsed["transcription_provider"] = transcription["provider"]
@@ -5266,35 +5309,6 @@ async def parse_voice_billing_audio(
     parsed["speech_translation_model"] = (
         sarvam_translation.get("model") if isinstance(sarvam_translation, dict) else None
     )
-    parsed["detected_language"] = detected_language or None
-    parsed["speech_quality"] = verdict.public()
-    return parsedion.get("language_code")) or ""
-    effective_language = language_code
-    if language_code in {"", "auto", "und"} and detected_language:
-        # Use Sarvam's detected locale when the UI requested automatic detection.
-        effective_language = detected_language
-
-    parsed = await parse_voice_billing(
-        VoiceBillingParseRequest(
-            transcript=transcript,
-            language_code=effective_language,
-        ),
-        user_id=user_id,
-        db=db,
-    )
-    parsed["transcript"] = transcript
-    parse_timing = parsed.get("timing_ms") if isinstance(parsed.get("timing_ms"), dict) else {}
-    parse_timing.update({
-        "speech_recognition": round(asr_ms, 1),
-        "audio_endpoint_total": round((time.perf_counter() - audio_started) * 1000.0, 1),
-    })
-    parsed["timing_ms"] = parse_timing
-    logging.info(
-        "VOICE_BILLING_AUDIO timing_ms=%s provider=%s model=%s",
-        parse_timing, transcription.get("provider"), transcription.get("model"),
-    )
-    parsed["transcription_provider"] = transcription["provider"]
-    parsed["transcription_model"] = transcription["model"]
     parsed["detected_language"] = detected_language or None
     parsed["speech_quality"] = verdict.public()
     return parsed
