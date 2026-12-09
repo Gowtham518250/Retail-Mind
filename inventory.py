@@ -3190,8 +3190,36 @@ def _voice_billing_source_alias_for_item(
     if len(canonical_keys) != 1:
         return None
     row = next(row for row in glossary if row["canonical_key"] in canonical_keys)
+    canonical_key = row["canonical_key"]
     source_phrase = row["spoken_phrase"]
-    return row["canonical_key"], source_phrase
+
+    # If the extractor retained a fuller local-language name, preserve it only
+    # when it contains a known alias from this family and every additional word
+    # also occurs in the isolated source evidence. This keeps modifiers such as
+    # Sona Masoori / almond while preventing ungrounded model-added modifiers.
+    local_key = _voice_billing_normalize(local_value)
+    evidence_key = _voice_billing_normalize(" ".join(evidence))
+    local_aliases = [
+        _voice_billing_normalize(alias)
+        for alias in _VOICE_BILLING_ALIASES.get(canonical_key, set())
+    ]
+    local_aliases = [
+        alias for alias in local_aliases
+        if alias and f" {alias} " in f" {local_key} "
+    ]
+    if local_aliases:
+        matched_alias = max(
+            set(local_aliases),
+            key=lambda phrase: (len(phrase.split()), len(phrase)),
+        )
+        modifier_tokens = set(local_key.split()) - set(matched_alias.split())
+        evidence_tokens = set(evidence_key.split())
+        if modifier_tokens.issubset(evidence_tokens):
+            return canonical_key, local_value
+
+    # The model label did not retain a source-grounded modifier. Fall back to
+    # the exact known source alias rather than trusting the model's wording.
+    return canonical_key, source_phrase
 
 
 def _voice_billing_explicit_ordered_item_evidence(
