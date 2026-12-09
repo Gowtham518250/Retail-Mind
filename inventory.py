@@ -4520,9 +4520,17 @@ async def parse_voice_billing(
         # "Milk" (or "Milk Powder" to "Milk"). Every meaningful token in the
         # extracted full product name must be represented by the candidate name.
         if product is not None:
-            proposed_tokens = set(_voice_billing_normalize(proposed_name).split())
             catalog_tokens = set(_voice_billing_normalize(str(product.product_name or "")).split())
-            if proposed_tokens and not proposed_tokens.issubset(catalog_tokens):
+            identity_phrases = [proposed_name]
+            extracted_local_name = str(raw.get("product_name_local") or "").strip()
+            if extracted_local_name and _voice_billing_is_english_text(extracted_local_name):
+                identity_phrases.append(extracted_local_name)
+            full_identity_is_covered = all(
+                not (tokens := set(_voice_billing_normalize(phrase).split()))
+                or tokens.issubset(catalog_tokens)
+                for phrase in identity_phrases
+            )
+            if not full_identity_is_covered:
                 product = None
                 match_reasons = ["catalogue candidate matched only a partial product family"]
                 catalog_matched = False
