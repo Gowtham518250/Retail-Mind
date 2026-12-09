@@ -1,3 +1,4 @@
+import asyncio
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -20,6 +21,8 @@ from inventory import (
     _voice_billing_estimated_sarvam_cost,
     _voice_billing_validate_audio_duration_ms,
     router,
+    VoiceBillingAliasCorrectionRequest,
+    record_voice_billing_alias,
 )
 
 
@@ -105,6 +108,20 @@ def test_voice_billing_alias_expansion_does_not_choose_between_pack_sizes():
     assert applied == ["bubt"]
     assert result.status == "ambiguous"
     assert result.product is None
+
+
+def test_alias_confirmation_without_a_saved_invoice_line_does_not_count():
+    request = VoiceBillingAliasCorrectionRequest(
+        alias_text="bubt",
+        product_name="Boost 500g",
+        language_code="en",
+    )
+    result = asyncio.run(
+        record_voice_billing_alias(request, user_id=7, db=object())
+    )
+    assert result["recorded"] is False
+    assert result["confirmation_count"] == 0
+    assert "invoice_line_item_id" in result["reason"]
 
 
 def test_voice_billing_parse_endpoints_are_registered():
