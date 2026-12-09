@@ -677,7 +677,8 @@ def register_customer(
         db.refresh(customer)
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to create customer account: {str(e)}")
+        logging.getLogger(__name__).exception('Failed to create customer account')
+        raise HTTPException(status_code=500, detail="Failed to create customer account. Please try again.")
 
     # Send Welcome Email with Credentials (only if email provided)
     try:
@@ -1890,6 +1891,18 @@ def place_guest_order(
         logger.error(f"Error validating shop: {e}")
         raise HTTPException(status_code=500, detail="Error validating shop.")
 
+    # Enforce the owner's payment settings before any customer row is created or
+    # stock is deducted (same rules as the signed-in checkout).
+    accept_cod = bool(getattr(profile, "online_accept_cod", True))
+    accept_online = bool(getattr(profile, "online_accept_online", False))
+    if not accept_cod and not accept_online:
+        raise HTTPException(status_code=400, detail="This shop has no online payment method enabled.")
+    selected_payment_method = data.payment_method.upper()
+    if selected_payment_method == "COD" and not accept_cod:
+        raise HTTPException(status_code=400, detail="Cash on delivery is disabled for this shop.")
+    if selected_payment_method == "UPI" and not accept_online:
+        raise HTTPException(status_code=400, detail="Online UPI payment is not enabled for this shop.")
+
     # 3. Find or create guest customer in OnlineCustomerAuth
     customer = db.query(OnlineCustomerAuth).filter(OnlineCustomerAuth.phone == data.phone).first()
     if not customer:
@@ -1908,7 +1921,8 @@ def place_guest_order(
             db.refresh(customer)
         except Exception as e:
             db.rollback()
-            raise HTTPException(status_code=500, detail=f"Failed to register guest customer: {str(e)}")
+            logging.getLogger(__name__).exception('Failed to register guest customer')
+            raise HTTPException(status_code=500, detail="Failed to register guest customer. Please try again.")
         
     customer_id = customer.id
 
@@ -3474,7 +3488,8 @@ def update_order_status(
         db.commit()
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to update order status: {str(e)}")
+        logging.getLogger(__name__).exception('Failed to update order status')
+        raise HTTPException(status_code=500, detail="Failed to update order status. Please try again.")
 
     # An order state transition can change pending-order summaries; delivery
     # and rejection can also change revenue. Invalidate only after commit.

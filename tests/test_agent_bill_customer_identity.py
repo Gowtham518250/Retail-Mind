@@ -55,6 +55,8 @@ def _mock_parser(monkeypatch, captured):
                 {
                     "product_name": "Ghee",
                     "quantity": 5,
+                    "quantity_grounded": True,
+                    "unit_grounded": True,
                     "unit_price": 1000,
                     "needs_confirmation": False,
                     "price_missing": False,
