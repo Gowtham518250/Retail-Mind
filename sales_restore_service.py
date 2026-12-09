@@ -280,7 +280,8 @@ def restore_all_sales(
         
     except Exception as e:
         logger.error(f"Sales restoration failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Restoration failed: {str(e)}")
+        logging.getLogger(__name__).exception('Restoration failed')
+        raise HTTPException(status_code=500, detail="Restoration failed. Please try again.")
 
 
 @router.get("/restore-summary")
@@ -350,7 +351,8 @@ def get_restore_summary(
         
     except Exception as e:
         logger.error(f"Restore summary failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Summary failed: {str(e)}")
+        logging.getLogger(__name__).exception('Summary failed')
+        raise HTTPException(status_code=500, detail="Summary failed. Please try again.")
 
 
 @router.post("/restore-customers")
@@ -401,7 +403,8 @@ def restore_customers(
         
     except Exception as e:
         logger.error(f"Customer restoration failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Customer restoration failed: {str(e)}")
+        logging.getLogger(__name__).exception('Customer restoration failed')
+        raise HTTPException(status_code=500, detail="Customer restoration failed. Please try again.")
 
 
 # ==================== HELPER FUNCTIONS ====================

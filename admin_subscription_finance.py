@@ -27,6 +27,11 @@ def require_platform_admin(x_admin_api_key: Optional[str] = Header(default=None,
     return True
 
 
+def money(value):
+    """Convert integer paise to rupees."""
+    return round(int(value or 0) / 100, 2)
+
+
 @router.get("/overview")
 def subscription_finance_overview(
     start_date: Optional[date] = Query(default=None),
@@ -111,9 +116,6 @@ def subscription_finance_overview(
         WHERE status='SUCCESS' AND paid_at >= :start AND paid_at < :end_exclusive
         GROUP BY paid_at::date ORDER BY day
     """), params).mappings().all()
-
-    def money(value):
-        return round(int(value or 0) / 100, 2)
 
     return {
         "currency": "INR",

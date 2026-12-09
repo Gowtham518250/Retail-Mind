@@ -58,6 +58,8 @@ from sarvam_speech import transcribe_with_sarvam, SarvamSpeechError, app_languag
 from durable_sync import append_sync_event
 from realtime import publish_realtime_event
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/api/inventory", tags=["inventory"])
 
 def _queue_inventory_change(db: Session, shop_id: int, change: str, **details):
@@ -1055,7 +1057,8 @@ def bulk_import_customers(items: list[dict], user_id: int = Depends(check_curren
         db.commit()
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Bulk customer import failed: {str(e)}")
+        logging.getLogger(__name__).exception('Bulk customer import failed')
+        raise HTTPException(status_code=500, detail="Bulk customer import failed. Please try again.")
     return {"imported": created}
 
 @router.get("/batch-history")
@@ -1681,7 +1684,8 @@ def delete_product(
         db.commit()
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to archive product: {str(e)}")
+        logging.getLogger(__name__).exception('Failed to archive product')
+        raise HTTPException(status_code=500, detail="Failed to archive product. Please try again.")
     publish_realtime_event(sync_event)
     return {"message": f"Product '{db_product.product_name}' archived. All invoice history preserved."}
 
@@ -1948,7 +1952,8 @@ def create_batch(
         db.refresh(db_batch)
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to create batch: {str(e)}")
+        logging.getLogger(__name__).exception('Failed to create batch')
+        raise HTTPException(status_code=500, detail="Failed to create batch. Please try again.")
     
     return db_batch
 

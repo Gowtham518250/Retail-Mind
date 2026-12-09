@@ -9,6 +9,8 @@ Covers:
   - Auto-write to UniversalTransaction journal
 """
 
+
+import logging
 from typing import Optional, List
 from datetime import datetime, timezone
 from fastapi import APIRouter, Path, Depends, HTTPException, Query
@@ -128,7 +130,8 @@ def add_khata_credit(
         db.commit()
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to record khata credit: {str(e)}")
+        logging.getLogger(__name__).exception('Failed to record khata credit')
+        raise HTTPException(status_code=500, detail="Failed to record khata credit. Please try again.")
     return {
         "message": "Khata credit recorded successfully",
         "customer_phone": data.customer_phone,
@@ -181,7 +184,8 @@ def record_repayment(
         db.commit()
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to record repayment: {str(e)}")
+        logging.getLogger(__name__).exception('Failed to record repayment')
+        raise HTTPException(status_code=500, detail="Failed to record repayment. Please try again.")
     return {
         "message": "Repayment recorded successfully",
         "customer_phone": data.customer_phone,

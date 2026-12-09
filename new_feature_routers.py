@@ -414,7 +414,8 @@ def update_khata_balance(req: KhataBalanceUpdate, user_id: int = Depends(check_c
         }
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
+        logging.getLogger(__name__).exception('Internal server error')
+        raise HTTPException(status_code=500, detail="Internal server error. Please try again.")
 
 # ==========================================
 # EXPENSE MANAGEMENT
@@ -451,7 +452,8 @@ def create_expense(req: ExpenseCreate, user_id: int = Depends(check_current_user
         }
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
+        logging.getLogger(__name__).exception('Internal server error')
+        raise HTTPException(status_code=500, detail="Internal server error. Please try again.")
 
 @router.get("/expenses")
 def get_expenses(skip: int = 0, limit: int = 100, user_id: int = Depends(check_current_user), db: Session = Depends(get_db)):
@@ -461,7 +463,8 @@ def get_expenses(skip: int = 0, limit: int = 100, user_id: int = Depends(check_c
         expenses = db.query(ShopExpense).filter(ShopExpense.shop_id == user_id).offset(skip).limit(limit).all()
         return {"status": "success", "expenses": [{"id": e.id, "category": e.category, "amount": e.amount, "description": e.description, "date": e.expense_date.isoformat() if hasattr(e, 'expense_date') else None} for e in expenses]}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        logging.getLogger(__name__).exception('Internal server error')
+        raise HTTPException(status_code=500, detail="Internal server error. Please try again.")
 
 # ==========================================
 # TRANSACTION HISTORY
@@ -506,7 +509,8 @@ def get_khata_transaction_history(customer_phone: str, skip: int = 0, limit: int
             "transactions": transactions
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        logging.getLogger(__name__).exception('Internal server error')
+        raise HTTPException(status_code=500, detail="Internal server error. Please try again.")
 
 @router.get("/expenses/history")
 def get_expense_history(category: Optional[str] = None, skip: int = 0, limit: int = 100, user_id: int = Depends(check_current_user), db: Session = Depends(get_db)):
@@ -541,7 +545,8 @@ def get_expense_history(category: Optional[str] = None, skip: int = 0, limit: in
             ]
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        logging.getLogger(__name__).exception('Internal server error')
+        raise HTTPException(status_code=500, detail="Internal server error. Please try again.")
 
 @router.get("/transactions/recent")
 def get_recent_transactions(limit: int = 50, user_id: int = Depends(check_current_user), db: Session = Depends(get_db)):
@@ -575,7 +580,8 @@ def get_recent_transactions(limit: int = 50, user_id: int = Depends(check_curren
             "transactions": sorted(transactions, key=lambda x: x.get('date', ''), reverse=True)[:limit]
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        logging.getLogger(__name__).exception('Internal server error')
+        raise HTTPException(status_code=500, detail="Internal server error. Please try again.")
 
 @router.get("/transactions/online-payments")
 def get_online_payments(days: int = 30, limit: int = 100, user_id: int = Depends(check_current_user), db: Session = Depends(get_db)):
@@ -616,7 +622,8 @@ def get_online_payments(days: int = 30, limit: int = 100, user_id: int = Depends
             "transactions": transactions
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        logging.getLogger(__name__).exception('Internal server error')
+        raise HTTPException(status_code=500, detail="Internal server error. Please try again.")
 
 # ==========================================
 # DATA BACKUP & VERIFICATION
@@ -640,7 +647,8 @@ def export_data_backup(user_id: int = Depends(check_current_user), db: Session =
         
         return {"status": "success", "backup_summary": backup}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        logging.getLogger(__name__).exception('Internal server error')
+        raise HTTPException(status_code=500, detail="Internal server error. Please try again.")
 
 @router.get("/data/integrity-check")
 def verify_data_integrity(user_id: int = Depends(check_current_user), db: Session = Depends(get_db)):
@@ -725,7 +733,8 @@ async def sync_sales_batch(payload: dict = Body(...), user_id: int = Depends(che
         }
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Sales sync failed: {str(e)}")
+        logging.getLogger(__name__).exception('Sales sync failed')
+        raise HTTPException(status_code=500, detail="Sales sync failed. Please try again.")
 
 @router.post("/sync/invoices")
 async def sync_invoices_batch(payload: dict = Body(...), user_id: int = Depends(check_current_user), db: Session = Depends(get_db)):
@@ -802,7 +811,8 @@ async def sync_invoices_batch(payload: dict = Body(...), user_id: int = Depends(
         raise
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Invoices sync failed: {str(e)}")
+        logging.getLogger(__name__).exception('Invoices sync failed')
+        raise HTTPException(status_code=500, detail="Invoices sync failed. Please try again.")
 
 @router.post("/sync/khata-balances")
 async def sync_khata_batch(payload: dict = Body(...), user_id: int = Depends(check_current_user), db: Session = Depends(get_db)):
@@ -842,7 +852,8 @@ async def sync_khata_batch(payload: dict = Body(...), user_id: int = Depends(che
         }
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Khata sync failed: {str(e)}")
+        logging.getLogger(__name__).exception('Khata sync failed')
+        raise HTTPException(status_code=500, detail="Khata sync failed. Please try again.")
 
 @router.post("/sync/expenses")
 async def sync_expenses_batch(payload: dict = Body(...), user_id: int = Depends(check_current_user), db: Session = Depends(get_db)):
@@ -869,7 +880,8 @@ async def sync_expenses_batch(payload: dict = Body(...), user_id: int = Depends(
         }
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Expenses sync failed: {str(e)}")
+        logging.getLogger(__name__).exception('Expenses sync failed')
+        raise HTTPException(status_code=500, detail="Expenses sync failed. Please try again.")
 
 
 # ==========================================
@@ -956,7 +968,8 @@ async def sync_invoices_chunked(
         raise
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Chunked sync failed: {str(e)}")
+        logging.getLogger(__name__).exception('Chunked sync failed')
+        raise HTTPException(status_code=500, detail="Chunked sync failed. Please try again.")
 
 
 # ==========================================

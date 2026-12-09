@@ -4,6 +4,9 @@ Calculate credit score (0-100) based on payment history
 Tiers: CAUTION, REGULAR, TRUSTED
 """
 
+
+import logging
+from fastapi import HTTPException
 from sqlalchemy.orm import Session
 from models import CustomerCreditScore, Invoice, Payment, Customer
 from decorator import decorator
@@ -41,7 +44,8 @@ class CreditScoreService:
                 db.commit()
             except Exception as e:
                 db.rollback()
-                raise HTTPException(status_code=500, detail=f"Failed to save credit score: {str(e)}")
+                logging.getLogger(__name__).exception('Failed to save credit score')
+                raise HTTPException(status_code=500, detail="Failed to save credit score. Please try again.")
             return {
                 "customer_id": customer_id,
                 "credit_score": 50,
@@ -153,7 +157,8 @@ class CreditScoreService:
             db.commit()
         except Exception as e:
             db.rollback()
-            raise HTTPException(status_code=500, detail=f"Failed to save credit score: {str(e)}")
+            logging.getLogger(__name__).exception('Failed to save credit score')
+            raise HTTPException(status_code=500, detail="Failed to save credit score. Please try again.")
         
         return {
             "customer_id": customer_id,
@@ -237,7 +242,8 @@ class CreditScoreService:
             db.commit()
         except Exception as e:
             db.rollback()
-            raise HTTPException(status_code=500, detail=f"Failed to save manual score adjustment: {str(e)}")
+            logging.getLogger(__name__).exception('Failed to save manual score adjustment')
+            raise HTTPException(status_code=500, detail="Failed to save manual score adjustment. Please try again.")
         
         return {
             "old_score": old_score,

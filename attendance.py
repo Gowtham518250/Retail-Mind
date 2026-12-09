@@ -296,7 +296,8 @@ def create_worker(
         db.refresh(worker)
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to create worker: {str(e)}")
+        logging.getLogger(__name__).exception('Failed to create worker')
+        raise HTTPException(status_code=500, detail="Failed to create worker. Please try again.")
     return worker
 
 @router.get("/workers")
@@ -377,7 +378,8 @@ def update_worker(
         db.refresh(worker)
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to update worker: {str(e)}")
+        logging.getLogger(__name__).exception('Failed to update worker')
+        raise HTTPException(status_code=500, detail="Failed to update worker. Please try again.")
     return worker
 
 @router.delete("/workers/{worker_id}")
@@ -399,7 +401,8 @@ def delete_worker(
         db.commit()
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to delete worker: {str(e)}")
+        logging.getLogger(__name__).exception('Failed to delete worker')
+        raise HTTPException(status_code=500, detail="Failed to delete worker. Please try again.")
     return {"message": "Worker deleted successfully", "worker_id": worker_id}
 
 
@@ -569,7 +572,8 @@ def employee_check_in(
         db.refresh(attendance)
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Check-in failed: {str(e)}")
+        logging.getLogger(__name__).exception('Check-in failed')
+        raise HTTPException(status_code=500, detail="Check-in failed. Please try again.")
 
     publish_realtime_event(sync_event)
     return {
@@ -691,7 +695,8 @@ def employee_check_out(
         db.refresh(attendance)
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Check-out failed: {str(e)}")
+        logging.getLogger(__name__).exception('Check-out failed')
+        raise HTTPException(status_code=500, detail="Check-out failed. Please try again.")
 
     publish_realtime_event(sync_event)
     return {
@@ -995,7 +1000,8 @@ def record_manual_attendance(
         db.commit()
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to record attendance: {str(e)}")
+        logging.getLogger(__name__).exception('Failed to record attendance')
+        raise HTTPException(status_code=500, detail="Failed to record attendance. Please try again.")
 
     publish_realtime_event(sync_event)
     return {"message": "Attendance recorded successfully", "worker_id": record.employee_id, "status": normalized_status}
@@ -1175,7 +1181,8 @@ def request_leave(
         db.refresh(db_leave)
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to create leave request: {str(e)}")
+        logging.getLogger(__name__).exception('Failed to create leave request')
+        raise HTTPException(status_code=500, detail="Failed to create leave request. Please try again.")
     return db_leave
 
 @router.get("/leave-requests")
@@ -1247,7 +1254,8 @@ def approve_leave(
         db.commit()
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to approve leave: {str(e)}")
+        logging.getLogger(__name__).exception('Failed to approve leave')
+        raise HTTPException(status_code=500, detail="Failed to approve leave. Please try again.")
 
     return {"message": "Leave approved"}
 
@@ -1275,7 +1283,8 @@ def reject_leave(
         db.commit()
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to reject leave: {str(e)}")
+        logging.getLogger(__name__).exception('Failed to reject leave')
+        raise HTTPException(status_code=500, detail="Failed to reject leave. Please try again.")
     
     return {"message": "Leave rejected"}
 

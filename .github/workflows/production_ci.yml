@@ -2,9 +2,9 @@ name: Production CI/CD
 
 on:
   push:
-    branches: [ "main", "production" ]
+    branches: [ "main", "production", "production-fix-*" ]
   pull_request:
-    branches: [ "main" ]
+    branches: [ "main", "production", "production-fix-*" ]
 
 jobs:
   backend-tests:
@@ -30,18 +30,21 @@ jobs:
       PYTHONPATH: .
     steps:
       - uses: actions/checkout@v4
-      - name: Set up Python 3.10
+      - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
-          python-version: "3.10"
+          python-version: "3.11"
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install pytest
+          pip install pytest pyflakes
       - name: Compile sync and financial modules
         run: |
-          python -m py_compile app.py models.py durable_sync.py invoices_billing.py attendance.py production_boot.py realtime.py
+          python -m py_compile app.py models.py durable_sync.py invoices_billing.py attendance.py production_boot.py realtime.py online_store.py inventory.py admin_subscription_finance.py credit_score_service.py
+          python -m pyflakes --version >/dev/null
+          python -m pyflakes online_store.py inventory.py admin_subscription_finance.py credit_score_service.py 2>&1 | tee pyflakes.log
+          if grep -E "undefined name" pyflakes.log; then exit 1; fi
       - name: Test focused production contracts
         run: |
           pytest -q tests/test_realtime.py
@@ -50,6 +53,7 @@ jobs:
           pytest -q tests/test_growth_suite.py
           pytest -q tests/test_voice_query_contract.py
           pytest -q tests/test_attendance_auto_checkout_contract.py
+          pytest -q tests/test_release_blocker_regressions.py tests/test_order_idempotency_contract.py
 
   frontend-tests:
     runs-on: ubuntu-latest
