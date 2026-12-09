@@ -4530,7 +4530,20 @@ async def parse_voice_billing(
                 or tokens.issubset(catalog_tokens)
                 for phrase in identity_phrases
             )
-            if not full_identity_is_covered:
+            source_name_is_compound = bool(
+                source_canonical_key
+                and not _voice_billing_is_exact_family_alias(
+                    str(raw.get("product_name_local") or ""), source_canonical_key
+                )
+            )
+            proposed_is_only_family = bool(
+                source_name_is_compound
+                and _voice_billing_normalize(proposed_name)
+                == _voice_billing_normalize(
+                    _VOICE_BILLING_CANONICAL_ENGLISH_NAMES.get(source_canonical_key, "")
+                )
+            )
+            if not full_identity_is_covered or proposed_is_only_family:
                 product = None
                 match_reasons = ["catalogue candidate matched only a partial product family"]
                 catalog_matched = False
