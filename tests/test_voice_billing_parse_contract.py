@@ -8,6 +8,7 @@ from inventory import (
     _voice_billing_catalog_candidates,
     _voice_billing_normalize_spoken_scales,
     _voice_billing_normalize,
+    _voice_billing_is_exact_family_alias,
     _voice_billing_product_has_evidence,
     _voice_billing_should_translate,
     _voice_billing_rank_prompt_names,
@@ -1154,3 +1155,18 @@ def test_source_alias_inference_preserves_spoken_modifiers():
     assert ungrounded_modifier[0] == "rice"
     assert ungrounded_modifier[1] in {"బియ్యం", "biyyam"}
 
+
+
+def test_family_localization_requires_exact_full_product_alias():
+    # A family word inside a compound product must never collapse its display
+    # name to the generic family translation (e.g. Milk Soda -> పాలు).
+    assert _voice_billing_is_exact_family_alias("పాలు", "milk")
+    assert _voice_billing_is_exact_family_alias("paalu", "milk")
+    assert not _voice_billing_is_exact_family_alias("Milk Soda", "milk")
+    assert not _voice_billing_is_exact_family_alias("బాదం పాలు", "milk")
+    assert not _voice_billing_is_exact_family_alias("Milk Powder", "milk")
+
+
+def test_family_localization_does_not_treat_compound_names_as_base_products():
+    assert _voice_billing_is_exact_family_alias("బియ్యం", "rice")
+    assert not _voice_billing_is_exact_family_alias("సోనా మసూరి బియ్యం", "rice")
