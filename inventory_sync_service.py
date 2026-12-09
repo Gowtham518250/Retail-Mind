@@ -659,7 +659,8 @@ def get_current_stock(
         raise
     except Exception as e:
         logger.error(f"Failed to get current stock: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to get stock: {str(e)}")
+        logging.getLogger(__name__).exception('Failed to get stock')
+        raise HTTPException(status_code=500, detail="Failed to get stock. Please try again.")
 
 
 @router.get("/all-stock")
@@ -714,7 +715,8 @@ def get_all_stock(
         
     except Exception as e:
         logger.error(f"Failed to get all stock: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to get inventory: {str(e)}")
+        logging.getLogger(__name__).exception('Failed to get inventory')
+        raise HTTPException(status_code=500, detail="Failed to get inventory. Please try again.")
 
 
 # ==================== HELPER FUNCTIONS ====================

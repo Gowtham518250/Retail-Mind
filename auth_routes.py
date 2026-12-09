@@ -1096,7 +1096,8 @@ def register_fcm_token(request: FCMTokenRequest, user_id: int = Depends(get_curr
         db.commit()
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to register FCM token: {str(e)}")
+        logging.getLogger(__name__).exception('Failed to register FCM token')
+        raise HTTPException(status_code=500, detail="Failed to register FCM token. Please try again.")
     
     return {"msg": "FCM token registered successfully"}
 @router.get("/sales")
@@ -1188,7 +1189,8 @@ def get_sales(user_id: int = Depends(get_current_user), db: Session = Depends(ge
         return sales_data
     except Exception as e:
         logger.error(f"Error fetching sales: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to fetch sales: {str(e)}")
+        logging.getLogger(__name__).exception('Failed to fetch sales')
+        raise HTTPException(status_code=500, detail="Failed to fetch sales. Please try again.")
 
 from fastapi import Form
 @router.post("/sales")
@@ -1335,4 +1337,5 @@ def create_sale_legacy(
     except Exception as e:
         db.rollback()
         logger.error(f"Error creating sale: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to create sale: {str(e)}")
+        logging.getLogger(__name__).exception('Failed to create sale')
+        raise HTTPException(status_code=500, detail="Failed to create sale. Please try again.")

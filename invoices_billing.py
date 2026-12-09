@@ -1328,7 +1328,8 @@ def sync_offline_invoice(
     except Exception as e:
         db.rollback()
         logger.exception("Invoice sync transaction failed")
-        raise HTTPException(status_code=500, detail=f"Transaction failed: {str(e)}")
+        logging.getLogger(__name__).exception('Transaction failed')
+        raise HTTPException(status_code=500, detail="Transaction failed. Please try again.")
 
 
 @router.get("", response_model=List[InvoiceResponse])
@@ -1821,7 +1822,8 @@ def create_invoice(
         db.refresh(invoice)
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to create invoice: {str(e)}")
+        logging.getLogger(__name__).exception('Failed to create invoice')
+        raise HTTPException(status_code=500, detail="Failed to create invoice. Please try again.")
 
     for event in invoice_events:
         publish_realtime_event(event)
@@ -2506,7 +2508,8 @@ def update_invoice(
         db.refresh(invoice)
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to update invoice: {str(e)}")
+        logging.getLogger(__name__).exception('Failed to update invoice')
+        raise HTTPException(status_code=500, detail="Failed to update invoice. Please try again.")
     
     publish_realtime_event(update_event)
     line_items = db.query(InvoiceLineItem).filter(InvoiceLineItem.invoice_id == invoice_id).all()
@@ -2562,6 +2565,7 @@ def delete_invoice(
         db.commit()
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to delete invoice: {str(e)}")
+        logging.getLogger(__name__).exception('Failed to delete invoice')
+        raise HTTPException(status_code=500, detail="Failed to delete invoice. Please try again.")
     publish_realtime_event(deleted_event)
     return {"message": "Invoice deleted securely."}

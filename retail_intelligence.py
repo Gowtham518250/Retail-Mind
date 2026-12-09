@@ -10,6 +10,7 @@ Covers:
   - Worker Management (salary tracking, shift assignment)
 """
 
+import logging
 import json
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Optional, List
@@ -247,7 +248,8 @@ def add_worker(
         db.refresh(worker)
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to add worker: {str(e)}")
+        logging.getLogger(__name__).exception('Failed to add worker')
+        raise HTTPException(status_code=500, detail="Failed to add worker. Please try again.")
     return {"message": "Worker added successfully.", "worker_id": worker.id, "name": worker.name}
 
 
@@ -306,7 +308,8 @@ def update_worker(
         db.commit()
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to update worker: {str(e)}")
+        logging.getLogger(__name__).exception('Failed to update worker')
+        raise HTTPException(status_code=500, detail="Failed to update worker. Please try again.")
     return {"message": "Worker updated.", "worker_id": worker_id}
 
 
