@@ -3168,6 +3168,44 @@ def _voice_billing_is_exact_family_alias(value: str, canonical_key: Optional[str
     )
 
 
+def _voice_billing_source_line_product_tokens(
+    evidence_transcripts: tuple[str, ...] | list[str],
+) -> tuple[str, ...]:
+    """Remove quantity, unit and price tokens, leaving the spoken item phrase."""
+    ignored = {
+        "of", "and", "at", "per", "each", "only", "total", "price", "cost",
+        "rs", "inr", "rupee", "rupees", "rupay", "rupaye", "rupees",
+    }
+    product_tokens: list[str] = []
+    for evidence in evidence_transcripts:
+        for token in _voice_billing_normalize(str(evidence or "")).split():
+            if token in ignored or token in _VOICE_BILLING_NUMBER_WORDS or token in _VOICE_BILLING_SCALE_WORDS:
+                continue
+            if re.fullmatch(r"[₹$]?\d+(?:[.,]\d+)?", token):
+                continue
+            if _vb_canonical_unit(token) is not None:
+                continue
+            product_tokens.append(token)
+    return tuple(product_tokens)
+
+
+def _voice_billing_source_line_is_exact_family_alias(
+    evidence_transcripts: tuple[str, ...] | list[str],
+    canonical_key: Optional[str],
+) -> bool:
+    """True only when the complete spoken item phrase is one exact glossary alias."""
+    if not canonical_key:
+        return False
+    spoken_tokens = _voice_billing_source_line_product_tokens(evidence_transcripts)
+    if not spoken_tokens:
+        return False
+    for alias in _VOICE_BILLING_ALIASES.get(canonical_key, set()):
+        alias_tokens = tuple(_voice_billing_normalize(alias).split())
+        if alias_tokens and alias_tokens == spoken_tokens:
+            return True
+    return False
+
+
 def _voice_billing_source_alias_for_item(
     local_name: str,
     evidence_transcripts: tuple[str, ...] | list[str],
@@ -4422,10 +4460,8 @@ async def parse_voice_billing(
             # spoken product phrase is exactly that alias. If the phrase has any
             # extra words, keep the extractor's complete candidate name and ask
             # for confirmation rather than reducing it to a generic family.
-            source_is_exact_family = _voice_billing_is_exact_family_alias(
-                str(raw.get("product_name_local") or ""), source_canonical_key
-            ) or _voice_billing_is_exact_family_alias(
-                verified_local_name, source_canonical_key
+            source_is_exact_family = _voice_billing_source_line_is_exact_family_alias(
+                identity_evidence, source_canonical_key
             )
             proposed_family = _voice_billing_product_family_for_name(proposed_name)
             if source_is_exact_family and proposed_family != source_canonical_key:
@@ -4560,8 +4596,8 @@ async def parse_voice_billing(
             )
             source_name_is_compound = bool(
                 source_canonical_key
-                and not _voice_billing_is_exact_family_alias(
-                    str(raw.get("product_name_local") or ""), source_canonical_key
+                and not _voice_billing_source_line_is_exact_family_alias(
+                    identity_evidence, source_canonical_key
                 )
             )
             proposed_is_only_family = bool(
@@ -4580,6 +4616,11 @@ async def parse_voice_billing(
                 proposed_key
                 and f" {proposed_key} " in f" {source_text} "
             )
+            unverified_localized_identity = bool(
+                display_language not in {"auto", "en"}
+                and not exact_family_alias
+                and not complete_proposed_name_spoken
+            )
             unverified_compound_translation = bool(
                 source_name_is_compound and not complete_proposed_name_spoken
             )
@@ -4587,6 +4628,7 @@ async def parse_voice_billing(
                 not full_identity_is_covered
                 or proposed_is_only_family
                 or unverified_compound_translation
+                or unverified_localized_identity
             ):
                 product = None
                 match_reasons = ["complete product identity is not verified against the spoken phrase"]
@@ -5024,8 +5066,8 @@ async def parse_voice_billing(
         # A family translation (for example Milk -> పాలు) is safe only when
         # the complete spoken item is exactly that family alias. Never use it
         # for compounds such as Milk Soda, Almond Milk or Milk Powder.
-        exact_family_alias = _voice_billing_is_exact_family_alias(
-            local_name, source_canonical_key
+        exact_family_alias = _voice_billing_source_line_is_exact_family_alias(
+            identity_evidence, source_canonical_key
         )
         if (
             display_language not in {"auto", "en"}
