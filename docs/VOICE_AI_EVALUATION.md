@@ -97,11 +97,11 @@ Every parsed line exposes a categorical `product_identity_status`:
 
 Shop pronunciation aliases remain scoped by authenticated shop ID and language. An alias is activated only after three matching owner/cashier confirmations and only if it does not conflict with another active catalogue name. The in-process prompt-vocabulary cache is TTL-bound and size-bounded; it is a performance cache, not a source of truth. The database alias record remains authoritative.
 
-The Flutter sales-entry flow should submit an alias correction only after a sale containing that reviewed line has successfully saved. Failed or abandoned drafts must not teach the recognizer. Alias sync is best-effort and must never roll back a completed sale.
+The Flutter sales-entry flow should submit an alias correction only after a sale containing that reviewed line has successfully saved. The request must include the server-returned `invoice_id` and `invoice_line_item_id`; both invoice create and offline-sync responses now return those IDs on every line. The backend verifies the invoice and stock-linked line belong to the authenticated shop and that the line product matches the requested catalogue product. A unique database event is recorded per saved invoice line, so repeated requests and concurrent retries cannot increase the counter twice. Requests without these server-issued IDs are safely ignored for learning. Failed or abandoned drafts must not teach the recognizer. Alias sync is best-effort and must never roll back a completed sale.
 
 ## Sarvam latency and cost telemetry
 
-The audio parse response includes `timing_ms` and `usage_metrics` with audio byte count, optional duration, attempted Sarvam modes and call count. Cost is estimated only when the duration is supplied and the deployment configures the applicable per-minute rates:
+The audio parse response includes `timing_ms` and `usage_metrics` with audio byte count, duration measured from the uploaded media, attempted Sarvam modes and call count. Client-supplied `audio_duration_ms` is ignored for security and accounting; duration is parsed from the media container before any provider request. Cost is estimated only when the deployment configures the applicable per-minute rates:
 
 - `SARVAM_VOICE_BILLING_STT_COST_PER_MINUTE_INR`
 - `SARVAM_VOICE_BILLING_TRANSLATION_COST_PER_MINUTE_INR`
@@ -121,4 +121,4 @@ Do not include customer names, phone numbers, payment data, or other private con
 
 ## Synchronous recording length
 
-The current audio route uses Sarvam's synchronous Saaras REST endpoint, which accepts clips up to 30 seconds. Updated Flutter recording screens stop at about 29 seconds and send the measured duration. The backend rejects a reported duration above 30 seconds before calling Sarvam. Longer audio is not silently truncated or sent through an unsupported REST request; it requires a separately implemented Batch or Realtime integration before the UI should offer longer recordings.
+The voice-billing, Ask Query transcribe/voice, and agent voice upload routes inspect the uploaded media and enforce the 30-second ceiling before calling Sarvam. The limit is based on the parsed media duration, not a client-reported form value. The shared validator also enforces each endpoint's existing byte-size limit and rejects files whose media duration cannot be verified. Longer audio is not silently truncated or sent through an unsupported REST request; it requires a separately implemented Batch or Realtime integration before the UI should offer longer recordings.
