@@ -80,7 +80,9 @@ def test_guest_checkout_checks_payment_policy_before_customer_or_stock_mutation(
     policy_check = source.index(
         "_validate_guest_checkout_payment_method(profile, data.payment_method)"
     )
-    customer_creation = source.index("db.query(OnlineCustomerAuth)")
+    # The earlier idempotency lookup may read an existing customer before
+    # policy validation; only inserting a new guest account is a mutation.
+    customer_creation = source.index("db.add(customer)")
     stock_mutation = source.index("product.current_stock -= item.quantity")
 
     assert policy_check < customer_creation < stock_mutation
