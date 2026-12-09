@@ -639,6 +639,8 @@ def test_empty_inventory_can_still_parse_custom_sale_item(monkeypatch):
     assert result["catalog_candidates"] == 0
     assert result["items"][0]["product_id"] is None
     assert result["items"][0]["product_name"] == "Chicken Biryani"
+    assert result["items"][0]["product_identity_status"] == "custom_untracked"
+    assert result["items"][0]["identity_requires_confirmation"] is False
     assert result["items"][0]["unit_price"] == 80.0
 
 
@@ -1046,7 +1048,10 @@ def test_product_outside_ai_shortlist_resolves_against_full_active_catalog(monke
     )
 
     assert result["items"][0]["product_id"] == 9876
+    assert result["items"][0]["catalog_candidate_id"] == 9876
     assert result["items"][0]["catalog_matched"] is True
+    assert result["items"][0]["product_identity_status"] == "verified_catalog"
+    assert result["items"][0]["identity_requires_confirmation"] is False
     assert result["items"][0]["product_name"] == "Nandini GoodLife Milk"
     assert result["items"][0]["quantity"] == 2.0
     assert result["items"][0]["unit_price"] == 80.0
@@ -1245,6 +1250,8 @@ def test_compound_local_name_does_not_link_to_base_family_catalog_item(monkeypat
     assert item["catalog_matched"] is False
     assert item["display_name"] == "బాదం పాలు"
     assert item["name_needs_confirmation"] is True
+    assert item["product_identity_status"] == "needs_confirmation"
+    assert item["identity_requires_confirmation"] is True
     assert item["needs_confirmation"] is True
 
 
