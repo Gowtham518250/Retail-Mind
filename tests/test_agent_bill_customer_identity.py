@@ -190,3 +190,93 @@ def test_new_unrelated_bill_does_not_inherit_previous_customer_identity(monkeypa
     assert result["success"] is True
     assert result["preview"]["customer_name"] == "Cash Customer"
     assert result["preview"]["customer_phone"] is None
+
+
+def test_agent_bill_preview_blocks_unverified_product_translation(monkeypatch):
+    captured = {}
+
+    async def fake_parse(request, *, user_id, db):
+        return {
+            "success": True,
+            "needs_clarification": False,
+            "items": [
+                {
+                    "product_name": "Brinjal",
+                    "product_name_en": "Brinjal",
+                    "product_name_local": "బెండకాయలు",
+                    "display_name": "బెండకాయలు",
+                    "name_needs_confirmation": True,
+                    "name_warning": "ఉత్పత్తి పేరును నిర్ధారించండి.",
+                    "quantity": 2,
+                    "quantity_grounded": True,
+                    "unit_grounded": True,
+                    "unit_price": 30,
+                    "price_missing": False,
+                    "price_needs_confirmation": False,
+                    "needs_confirmation": False,
+                }
+            ],
+        }
+
+    monkeypatch.setattr(inventory_module, "parse_voice_billing", fake_parse)
+    db = _DB()
+
+    result = asyncio.run(
+        agent_tools._prepare_bill(
+            db,
+            {
+                "shop_id": 1,
+                "conversation_id": "f20e9e6f-61f5-4fc2-9c22-1d0f4b4aa8d1",
+                "user_text": "2 kg ബെണ്ടകായలు 60",
+                "language_code": "te",
+                "recent_user_messages": [],
+            },
+        )
+    )
+
+    assert result["success"] is False
+    assert result["needs_clarification"] is True
+    assert result["message"] == "ఉత్పత్తి పేరును నిర్ధారించండి."
+    assert not db.added
+
+
+def test_agent_bill_preview_honors_general_item_needs_confirmation(monkeypatch):
+    async def fake_parse(request, *, user_id, db):
+        return {
+            "success": True,
+            "needs_clarification": False,
+            "items": [
+                {
+                    "product_name": "Ghee",
+                    "quantity": 5,
+                    "quantity_grounded": True,
+                    "unit_grounded": True,
+                    "unit_price": 100,
+                    "price_missing": False,
+                    "price_needs_confirmation": False,
+                    "name_needs_confirmation": False,
+                    "needs_confirmation": True,
+                }
+            ],
+        }
+
+    monkeypatch.setattr(inventory_module, "parse_voice_billing", fake_parse)
+    db = _DB()
+
+    result = asyncio.run(
+        agent_tools._prepare_bill(
+            db,
+            {
+                "shop_id": 1,
+                "conversation_id": "0ae4083e-c4f0-40c5-930c-fd5c755a2a64",
+                "user_text": "Create a bill for Ghee, 5 kg at ₹100 per kg.",
+                "language_code": "en",
+                "recent_user_messages": [],
+            },
+        )
+    )
+
+    assert result["success"] is False
+    assert result["needs_clarification"] is True
+    assert not db.added
+

@@ -146,7 +146,7 @@ def test_translated_name_cannot_attach_a_different_catalog_product(monkeypatch):
     # A wrong translation must never attach Tomato's product ID or deduct its stock.
     assert item["product_id"] is None
     assert item["catalog_matched"] is False
-    assert item["product_name"] == "Tomato"
+    assert item["product_name"] == "Brinjal"
     assert item["product_name_local"] == "వంకాయ"
     assert item["catalog_product_name"] is None
 

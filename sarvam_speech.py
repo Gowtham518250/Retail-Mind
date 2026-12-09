@@ -53,6 +53,7 @@ def transcribe_with_sarvam(
     language_code: str | None = "auto",
     keyterms: list[str] | None = None,
     api_key: str | None = None,
+    mode: str = "transcribe",
 ) -> dict[str, Any]:
     """Transcribe audio with Saaras v4 and optional merchant-specific keyterms."""
     key = (api_key or os.getenv("SARVAM_API_KEY") or "").strip()
@@ -67,10 +68,13 @@ def transcribe_with_sarvam(
             terms.append(cleaned[:64])
         if len(terms) >= 50:
             break
+    normalized_mode = str(mode or "transcribe").strip().lower()
+    if normalized_mode not in {"transcribe", "translate"}:
+        raise SarvamSpeechError(400, "Unsupported Sarvam speech mode")
     data = {
         "model": SARVAM_STT_MODEL,
         "language_code": sarvam_language_code(language_code),
-        "mode": "transcribe",
+        "mode": normalized_mode,
     }
     if terms:
         data["keyterms"] = json.dumps(terms, ensure_ascii=False)
@@ -99,4 +103,6 @@ def transcribe_with_sarvam(
         "request_id": payload.get("request_id"),
         "model": SARVAM_STT_MODEL,
         "provider": "Sarvam AI",
+        "mode": normalized_mode,
+        "language_probability": payload.get("language_probability"),
     }

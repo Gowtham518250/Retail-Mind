@@ -8,6 +8,7 @@ from inventory import (
     _voice_billing_catalog_candidates,
     _voice_billing_normalize_spoken_scales,
     _voice_billing_normalize,
+    _voice_billing_is_exact_family_alias,
     _voice_billing_product_has_evidence,
     _voice_billing_should_translate,
     _voice_billing_rank_prompt_names,
@@ -663,7 +664,8 @@ def test_non_english_speech_is_translated_before_catalog_and_extraction(monkeypa
 
     assert capture["call_order"] == ["translation", "extraction", "catalog"]
     extraction_prompt = capture["request"]["messages"][1]["content"]
-    assert "English translation (secondary language aid only; do not override the original transcript): 2 kg Dragon Fruit 30" in extraction_prompt
+    assert "Sarvam direct audio-to-English translation (secondary evidence only; may mistranslate product names or numbers): not available" in extraction_prompt
+    assert "English normalization used for extraction (never override the original source transcript): 2 kg Dragon Fruit 30" in extraction_prompt
     assert "Original ASR transcript (authoritative for names and all numeric values)" in extraction_prompt
     assert "Do not output product IDs, SKUs, catalog names, catalog prices" in extraction_prompt
     assert '"product_id"' not in extraction_prompt
@@ -707,13 +709,20 @@ def test_audio_endpoint_uses_sarvam_then_passes_transcript_to_parser(monkeypatch
     captured = {}
 
     def fake_transcribe(**kwargs):
-        captured["transcribe_args"] = kwargs
+        mode = kwargs.get("mode", "transcribe")
+        captured.setdefault("sarvam_modes", []).append(mode)
+        captured[f"{mode}_args"] = kwargs
         return {
-            "transcript": "2 kg rice 50",
-            "language_code": "en-IN",
-            "request_id": "test-request",
+            "transcript": (
+                "2 kg rice 50"
+                if mode == "translate"
+                else "రెండు కిలోల బియ్యం 50"
+            ),
+            "language_code": "te-IN",
+            "request_id": f"test-request-{mode}",
             "model": "saaras:v4",
             "provider": "Sarvam AI",
+            "mode": mode,
         }
 
     def fake_assess(payload, **kwargs):
@@ -727,6 +736,7 @@ def test_audio_endpoint_uses_sarvam_then_passes_transcript_to_parser(monkeypatch
     async def fake_parse(request, *, user_id, db):
         captured["transcript"] = request.transcript
         captured["language_code"] = request.language_code
+        captured["english_translation"] = request.english_translation
         captured["user_id"] = user_id
         return {"success": True, "items": [], "needs_clarification": False}
 
@@ -750,15 +760,18 @@ def test_audio_endpoint_uses_sarvam_then_passes_transcript_to_parser(monkeypatch
 
     assert captured["transcribe_args"]["api_key"] == "unit-test-key"
     assert captured["transcribe_args"]["keyterms"] == []
+    assert captured["translate_args"]["keyterms"] == []
+    assert set(captured["sarvam_modes"]) == {"transcribe", "translate"}
     assert captured["assess_kwargs"].get("catalog_names") == []
     assert captured["transcribe_args"]["language_code"] == "auto"
-    assert captured["assessed_text"] == "2 kg rice 50"
-    assert captured["transcript"] == "2 kg rice 50"
-    assert captured["language_code"] == "en"
+    assert captured["assessed_text"] == "రెండు కిలోల బియ్యం 50"
+    assert captured["transcript"] == "రెండు కిలోల బియ్యం 50"
+    assert captured["english_translation"] == "2 kg rice 50"
+    assert captured["language_code"] == "te"
     assert captured["user_id"] == 7
     assert result["transcription_provider"] == "Sarvam AI"
     assert result["transcription_model"] == "saaras:v4"
-    assert result["detected_language"] == "en"
+    assert result["detected_language"] == "te"
 
 
 def test_spoken_unit_repair_recognizes_telugu_number_words():
@@ -1035,3 +1048,414 @@ def test_product_outside_ai_shortlist_resolves_against_full_active_catalog(monke
     assert result["items"][0]["quantity"] == 2.0
     assert result["items"][0]["unit_price"] == 80.0
     assert capture["request"]["messages"]
+
+
+def test_telugu_bendakaya_is_okra_not_brinjal_when_llm_translation_is_wrong(monkeypatch):
+    okra = SimpleNamespace(
+        id=71, product_name="Okra", sku="OKRA-01", category="Vegetables",
+        unit="kg", unit_price=30, current_stock=25, user_id=7, is_active=True,
+    )
+    brinjal = SimpleNamespace(
+        id=72, product_name="Brinjal", sku="BRINJAL-01", category="Vegetables",
+        unit="kg", unit_price=35, current_stock=25, user_id=7, is_active=True,
+    )
+    tomato = SimpleNamespace(
+        id=73, product_name="Tomato", sku="TOMATO-01", category="Vegetables",
+        unit="kg", unit_price=25, current_stock=25, user_id=7, is_active=True,
+    )
+    result, capture, _, _ = _run_voice_billing_endpoint(
+        monkeypatch,
+        [
+            {
+                "product_name_en": "Tomatoes",
+                "product_name_local": "టమాటాలు",
+                "quantity": 2,
+                "spoken_unit": "kg",
+                "spoken_price_amount": 40,
+                "spoken_price_kind": "line_total",
+                "confidence": 0.99,
+            },
+            {
+                # The LLM mistranslates both fields. The source speech is authoritative.
+                "product_name_en": "Brinjals",
+                "product_name_local": "వంకాయలు",
+                "quantity": 3,
+                "spoken_unit": "kg",
+                "spoken_price_amount": 60,
+                "spoken_price_kind": "line_total",
+                "confidence": 0.99,
+            },
+        ],
+        transcript="2 kg టమాటాలు 40, 3 kg బెండకాయలు 60",
+        language_code="te-IN",
+        translated_text="2 kg tomatoes 40; 3 kg brinjals 60",
+        catalog_products=[tomato, okra, brinjal],
+    )
+
+    tomato_line, okra_line = result["items"]
+    assert tomato_line["product_name"] == "Tomatoes"
+    assert tomato_line["product_id"] == tomato.id
+    assert okra_line["product_name"] == "Okra"
+    assert okra_line["product_name_local"] == "బెండకాయలు"
+    assert okra_line["display_name"] == "బెండకాయలు"
+    assert okra_line["display_language"] == "te"
+    assert okra_line["product_id"] == okra.id
+    assert okra_line["catalog_matched"] is True
+    assert okra_line["quantity"] == 3.0
+    assert okra_line["unit_price"] == 20.0
+    assert okra_line["needs_confirmation"] is False
+    assert "బెండకాయలు" in capture["request"]["messages"][1]["content"]
+    assert "Okra" in capture["request"]["messages"][1]["content"]
+
+
+def test_voice_billing_source_glossary_keeps_vegetable_families_distinct():
+    from inventory import _voice_billing_spoken_product_glossary
+
+    okra = _voice_billing_spoken_product_glossary("3 kg బెండకాయలు 60")
+    brinjal = _voice_billing_spoken_product_glossary("2 kg వంకాయలు 40")
+    tamarind = _voice_billing_spoken_product_glossary("చింతపండు 30")
+
+    assert [(row["canonical_key"], row["canonical_product_name"]) for row in okra] == [
+        ("okra", "Okra")
+    ]
+    assert [(row["canonical_key"], row["canonical_product_name"]) for row in brinjal] == [
+        ("brinjal", "Brinjal")
+    ]
+    assert tamarind[0]["canonical_key"] == "tamarind"
+    assert tamarind[0]["canonical_product_name"] == "Tamarind"
+
+
+def test_source_alias_inference_preserves_spoken_modifiers():
+    from inventory import _voice_billing_source_alias_for_item
+
+    almond = _voice_billing_source_alias_for_item(
+        "బాదం పాలు",
+        ("2 litres బాదం పాలు 120",),
+        allow_inferred=True,
+    )
+    sona_masoori = _voice_billing_source_alias_for_item(
+        "సోనా మసూరి బియ్యం",
+        ("2 kg సోనా మసూరి బియ్యం 120",),
+        allow_inferred=True,
+    )
+    ungrounded_modifier = _voice_billing_source_alias_for_item(
+        "సోనా మసూరి బియ్యం",
+        ("2 kg బియ్యం 120",),
+        allow_inferred=True,
+    )
+
+    from inventory import _voice_billing_product_family_for_name
+
+    assert almond == ("milk", "బాదం పాలు")
+    assert sona_masoori == ("rice", "సోనా మసూరి బియ్యం")
+    assert _voice_billing_product_family_for_name("Almond Milk") == "milk"
+    assert _voice_billing_product_family_for_name("Sona Masoori Rice") == "rice"
+    # Keep the complete extracted phrase visible, but the caller must mark
+    # it unverified and must not authorize a stock link from the base alias.
+    assert ungrounded_modifier == ("rice", "సోనా మసూరి బియ్యం")
+
+
+
+def test_family_localization_requires_exact_full_product_alias():
+    # A family word inside a compound product must never collapse its display
+    # name to the generic family translation (e.g. Milk Soda -> పాలు).
+    assert _voice_billing_is_exact_family_alias("పాలు", "milk")
+    assert _voice_billing_is_exact_family_alias("paalu", "milk")
+    assert not _voice_billing_is_exact_family_alias("Milk Soda", "milk")
+    assert not _voice_billing_is_exact_family_alias("బాదం పాలు", "milk")
+    assert not _voice_billing_is_exact_family_alias("Milk Powder", "milk")
+
+
+def test_family_localization_does_not_treat_compound_names_as_base_products():
+    assert _voice_billing_is_exact_family_alias("బియ్యం", "rice")
+    assert not _voice_billing_is_exact_family_alias("సోనా మసూరి బియ్యం", "rice")
+
+
+def test_compound_product_does_not_link_to_generic_catalog_family(monkeypatch):
+    generic_milk = SimpleNamespace(
+        id=77,
+        product_name="Milk",
+        sku="MILK-01",
+        category="Dairy",
+        unit_price=30,
+        current_stock=20,
+        user_id=7,
+        is_active=True,
+        unit="bottle",
+    )
+    result, _, _, _ = _run_voice_billing_endpoint(
+        monkeypatch,
+        [{
+            "product_name_en": "Milk",
+            "product_name_local": "milk soda",
+            "quantity": 2,
+            "spoken_unit": "bottle",
+            "spoken_price_amount": 40,
+            "spoken_price_kind": "unit",
+            "confidence": 0.98,
+        }],
+        transcript="2 bottles milk soda 40",
+        language_code="en-IN",
+        catalog_products=[generic_milk],
+        translated_text="2 bottles milk soda 40",
+    )
+
+    assert result["success"] is True
+    item = result["items"][0]
+    assert item["product_name"].casefold() == "milk soda"
+    assert item["product_id"] is None
+    assert item["catalog_matched"] is False
+
+
+def test_compound_local_name_does_not_link_to_base_family_catalog_item(monkeypatch):
+    generic_milk = SimpleNamespace(
+        id=78,
+        product_name="Milk",
+        sku="MILK-01",
+        category="Dairy",
+        unit_price=60,
+        current_stock=20,
+        user_id=7,
+        is_active=True,
+        unit="litre",
+    )
+    result, _, _, _ = _run_voice_billing_endpoint(
+        monkeypatch,
+        [{
+            "product_name_en": "Milk",
+            "product_name_local": "బాదం పాలు",
+            "quantity": 2,
+            "spoken_unit": "litre",
+            "spoken_price_amount": 120,
+            "spoken_price_kind": "unit",
+            "confidence": 0.98,
+        }],
+        transcript="2 litres బాదం పాలు 120",
+        language_code="te-IN",
+        catalog_products=[generic_milk],
+        translated_text="2 litres almond milk 120",
+    )
+
+    assert result["success"] is True
+    item = result["items"][0]
+    assert item["product_id"] is None
+    assert item["catalog_matched"] is False
+    assert item["display_name"] == "బాదం పాలు"
+    assert item["name_needs_confirmation"] is True
+    assert item["needs_confirmation"] is True
+
+
+def test_unlisted_product_keeps_its_complete_source_name_without_family_glossary(monkeypatch):
+    # This deliberately uses a product absent from the curated alias map.
+    generic_fruit = SimpleNamespace(
+        id=91,
+        product_name="Fruit",
+        sku="FRUIT-01",
+        category="Produce",
+        unit_price=25,
+        current_stock=10,
+        user_id=7,
+        is_active=True,
+        unit="kg",
+    )
+    result, _, _, _ = _run_voice_billing_endpoint(
+        monkeypatch,
+        [{
+            "product_name_en": "Nungu Fruit",
+            "product_name_local": "నుంగు పండు",
+            "quantity": 2,
+            "spoken_unit": "kg",
+            "spoken_price_amount": 80,
+            "spoken_price_kind": "unit",
+            "confidence": 0.98,
+        }],
+        transcript="2 kg నుంగు పండు 80",
+        language_code="te-IN",
+        catalog_products=[generic_fruit],
+        translated_text="2 kg ice apple 80",
+    )
+
+    assert result["success"] is True
+    item = result["items"][0]
+    assert item["product_name"] == "Nungu Fruit"
+    assert item["product_name_local"] == "నుంగు పండు"
+    assert item["display_name"] == "నుంగు పండు"
+    assert item["product_id"] is None
+    assert item["catalog_matched"] is False
+    assert item["name_needs_confirmation"] is True
+    assert item["needs_confirmation"] is True
+
+
+def test_all_grounded_modifiers_survive_family_alias_resolution():
+    from inventory import _voice_billing_source_alias_for_item
+
+    phrase = "సేంద్రీయ కొబ్బరి నూనె"
+    resolved = _voice_billing_source_alias_for_item(
+        phrase,
+        (f"1 litre {phrase} 180",),
+        allow_inferred=True,
+    )
+    assert resolved == ("oil", phrase)
+
+
+def test_compound_family_translation_cannot_authorize_stock_from_shared_word(monkeypatch):
+    base_water = SimpleNamespace(
+        id=92,
+        product_name="Water",
+        sku="WATER-01",
+        category="Beverages",
+        unit_price=20,
+        current_stock=10,
+        user_id=7,
+        is_active=True,
+        unit="bottle",
+    )
+    result, _, _, _ = _run_voice_billing_endpoint(
+        monkeypatch,
+        [{
+            "product_name_en": "Water",
+            "product_name_local": "కొబ్బరి నీళ్లు",
+            "quantity": 2,
+            "spoken_unit": "bottle",
+            "spoken_price_amount": 40,
+            "spoken_price_kind": "unit",
+            "confidence": 0.98,
+        }],
+        transcript="2 bottles కొబ్బరి నీళ్లు 40",
+        language_code="te-IN",
+        catalog_products=[base_water],
+        translated_text="2 bottles coconut water 40",
+    )
+
+    assert result["success"] is True
+    item = result["items"][0]
+    assert item["product_name_local"] == "కొబ్బరి నీళ్లు"
+    assert item["display_name"] == "కొబ్బరి నీళ్లు"
+    assert item["product_id"] is None
+    assert item["catalog_matched"] is False
+    assert item["name_needs_confirmation"] is True
+
+
+def test_family_alias_verification_checks_the_entire_spoken_product_phrase():
+    from inventory import _voice_billing_source_line_is_exact_family_alias
+
+    assert _voice_billing_source_line_is_exact_family_alias(
+        ("2 kg పాలు 40",), "milk"
+    )
+    assert not _voice_billing_source_line_is_exact_family_alias(
+        ("2 kg బాదం పాలు 120",), "milk"
+    )
+    assert not _voice_billing_source_line_is_exact_family_alias(
+        ("1 litre అమూల్ పాలు 60",), "milk"
+    )
+    assert _voice_billing_source_line_is_exact_family_alias(
+        ("3 kg biyyam 90",), "rice"
+    )
+    assert not _voice_billing_source_line_is_exact_family_alias(
+        ("3 kg black rice 90",), "rice"
+    )
+
+
+def test_truncated_english_name_cannot_match_a_shorter_catalog_product(monkeypatch):
+    generic_fruit = SimpleNamespace(
+        id=93,
+        product_name="Fruit",
+        sku="FRUIT-02",
+        category="Produce",
+        unit_price=20,
+        current_stock=10,
+        user_id=7,
+        is_active=True,
+        unit="kg",
+    )
+    result, _, _, _ = _run_voice_billing_endpoint(
+        monkeypatch,
+        [{
+            "product_name_en": "Fruit",
+            "product_name_local": "dragon fruit",
+            "quantity": 2,
+            "spoken_unit": "kg",
+            "spoken_price_amount": 80,
+            "spoken_price_kind": "unit",
+            "confidence": 0.98,
+        }],
+        transcript="2 kg dragon fruit 80",
+        language_code="en-IN",
+        catalog_products=[generic_fruit],
+        translated_text="2 kg dragon fruit 80",
+    )
+
+    assert result["success"] is True
+    item = result["items"][0]
+    assert item["product_name"].casefold() == "dragon fruit"
+    assert item["product_id"] is None
+    assert item["catalog_matched"] is False
+
+
+def test_truncated_native_script_name_displays_complete_source_phrase_for_any_product(monkeypatch):
+    generic_fruit = SimpleNamespace(
+        id=94,
+        product_name="Fruit",
+        sku="FRUIT-03",
+        category="Produce",
+        unit_price=20,
+        current_stock=10,
+        user_id=7,
+        is_active=True,
+        unit="kg",
+    )
+    result, _, _, _ = _run_voice_billing_endpoint(
+        monkeypatch,
+        [{
+            "product_name_en": "Fruit",
+            "product_name_local": "పండు",
+            "quantity": 2,
+            "spoken_unit": "kg",
+            "spoken_price_amount": 80,
+            "spoken_price_kind": "unit",
+            "confidence": 0.98,
+        }],
+        transcript="2 kg నుంగు పండు 80",
+        language_code="te-IN",
+        catalog_products=[generic_fruit],
+        translated_text="2 kg ice apple 80",
+    )
+
+    assert result["success"] is True
+    item = result["items"][0]
+    assert item["spoken_product_name"] == "నుంగు పండు"
+    assert item["display_name"] == "నుంగు పండు"
+    assert item["product_id"] is None
+    assert item["catalog_matched"] is False
+    assert item["name_needs_confirmation"] is True
+    assert item["needs_confirmation"] is True
+
+
+
+def test_source_phrase_display_preserves_brand_casing():
+    from inventory import (
+        _voice_billing_display_case_spoken_phrase,
+        _voice_billing_source_line_product_tokens,
+    )
+
+    assert _voice_billing_source_line_product_tokens(
+        ("2 litre Nandini GoodLife Milk 80",), preserve_case=True
+    ) == ("Nandini", "GoodLife", "Milk")
+    assert _voice_billing_display_case_spoken_phrase("dragon fruit") == "Dragon Fruit"
+    assert _voice_billing_display_case_spoken_phrase("Nandini GoodLife Milk") == "Nandini GoodLife Milk"
+    assert _voice_billing_display_case_spoken_phrase("టమాటాలు") == "టమాటాలు"
+
+def test_general_identity_token_matching_handles_plural_variants_and_case():
+    from inventory import _voice_billing_expanded_tokens, _voice_billing_product_identity_tokens
+
+    assert _voice_billing_product_identity_tokens("Tomatoes") == _voice_billing_product_identity_tokens("Tomato")
+    assert _voice_billing_product_identity_tokens("Brinjals") == _voice_billing_product_identity_tokens("Brinjal")
+    assert _voice_billing_product_identity_tokens("Nandini GoodLife Milk") == _voice_billing_product_identity_tokens("Nandini Goodlife Milk")
+    assert "tomato" in _voice_billing_expanded_tokens("Tomatoes")
+
+
+def test_source_phrase_extraction_ignores_attached_quantity_units():
+    from inventory import _voice_billing_source_line_product_tokens
+
+    assert _voice_billing_source_line_product_tokens(("500g rice 60",)) == ("rice",)
+    assert _voice_billing_source_line_product_tokens(("1.5l coconut water 90",)) == ("coconut", "water")
