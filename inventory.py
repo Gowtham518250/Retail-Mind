@@ -4580,27 +4580,6 @@ async def parse_voice_billing(
         # Keep the AI-extracted, speech-grounded item label on the bill. Catalog
         # identity is separate metadata and must not silently rename the spoken item.
         product_name = proposed_name or catalog_product_name or local_name
-        if display_language == "te":
-            if not local_name or _voice_billing_is_english_text(local_name):
-                telugu_names = {
-                    "tomato": "టమాటా", "tomatoes": "టమాటాలు",
-                    "brinjal": "వంకాయ", "brinjals": "వంకాయలు",
-                    "eggplant": "వంకాయ", "eggplants": "వంకాయలు",
-                    "okra": "బెండకాయ", "lady finger": "బెండకాయ",
-                    "tamarind": "చింతపండు", "flour": "పిండి",
-                    "chicken": "చికెన్", "mutton": "మటన్",
-                    "biryani": "బిర్యానీ", "coriander": "కొత్తిమీర",
-                    "cabbage": "క్యాబేజీ", "cauliflower": "కాలీఫ్లవర్",
-                    "carrot": "క్యారెట్", "cucumber": "దోసకాయ",
-                    "green chilli": "పచ్చిమిర్చి", "ginger": "అల్లం",
-                    "garlic": "వెల్లుల్లి", "lemon": "నిమ్మకాయ",
-                    "beans": "బీన్స్", "banana": "అరటిపండు",
-                    "apple": "ఆపిల్", "fish": "చేప", "curd": "పెరుగు",
-                    "ghee": "నెయ్యి", "paneer": "పనీర్",
-                    "drumstick": "మునగకాయ", "capsicum": "క్యాప్సికమ్",
-                    "beetroot": "బీట్‌రూట్",
-                }
-                local_name = telugu_names.get(_voice_billing_normalize(product_name), local_name)
         if not product_name or product_name.casefold() in {"unknown", "unknown item", "unmatched product", "item"}:
             unresolved.append("unrecognized product name")
             continue
