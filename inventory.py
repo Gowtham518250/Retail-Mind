@@ -2387,6 +2387,45 @@ def _voice_billing_base_language_code(value: str) -> str:
     return normalized.split("-", 1)[0]
 
 
+def _voice_billing_detect_display_language(
+    transcript: str,
+    language_hint: str = "auto",
+) -> str:
+    """Use the selected locale first, then a conservative script/word hint."""
+    selected = _voice_billing_base_language_code(language_hint or "auto")
+    if selected != "auto":
+        return selected
+    script_ranges = (
+        ("te", 0x0C00, 0x0C7F),
+        ("hi", 0x0900, 0x097F),
+        ("ta", 0x0B80, 0x0BFF),
+        ("kn", 0x0C80, 0x0CFF),
+        ("ml", 0x0D00, 0x0D7F),
+        ("bn", 0x0980, 0x09FF),
+        ("gu", 0x0A80, 0x0AFF),
+        ("pa", 0x0A00, 0x0A7F),
+    )
+    for language, lower, upper in script_ranges:
+        if any(lower <= ord(char) <= upper for char in str(transcript or "")):
+            return language
+
+    # Romanized hints are deliberately selective; common shared words such as
+    # "palu" or "paal" are omitted to avoid guessing a language from one word.
+    romanized_hints = {
+        "te": {"bendakaya", "bendakayalu", "vankaya", "vankayalu", "biyyam", "chintapandu"},
+        "hi": {"bhindi", "baingan", "chawal", "doodh", "cheeni", "aloo"},
+        "ta": {"arisi", "vengayam", "thanni", "murungakkai"},
+        "kn": {"akki", "sakkare", "bendekayi", "uppu"},
+        "ml": {"vellam", "mulaku", "ariy"},
+    }
+    tokens = set(_voice_billing_normalize(str(transcript or "")).split())
+    matches = [
+        language for language, hints in romanized_hints.items()
+        if tokens.intersection(hints)
+    ]
+    return matches[0] if len(matches) == 1 else "auto"
+
+
 def _voice_billing_safe_alias_product_phrase(product_name: str) -> str:
     """Return product-name evidence without pack/size tokens that were not spoken."""
     kept = []
@@ -4050,6 +4089,9 @@ async def parse_voice_billing(
     # grounding. The display/normalization helper removes commas and semicolons,
     # which otherwise merges separate sale lines before the extractor can align them.
     source_transcript = unicodedata.normalize("NFKC", str(request.transcript or "")).strip()
+    display_language = _voice_billing_detect_display_language(
+        source_transcript, request.language_code or "auto"
+    )
     transcript = _normalize_voice_transcript(request.transcript)
     voice_started = time.perf_counter()
     translation_ms = 0.0
@@ -4098,6 +4140,7 @@ async def parse_voice_billing(
                 "transcript": transcript,
                 "interpreted_text_en": "",
                 "translation_required": True,
+                "display_language": display_language,
             }
         english_transcript = translated_search_text
     else:
@@ -4231,33 +4274,6 @@ async def parse_voice_billing(
         .order_by(Product.product_name.asc())
         .all()
     )
-
-    display_language = _voice_billing_base_language_code(request.language_code or "auto")
-    if display_language == "auto":
-        for language, lower, upper in (
-            ("te", 0x0C00, 0x0C7F), ("hi", 0x0900, 0x097F),
-            ("ta", 0x0B80, 0x0BFF), ("kn", 0x0C80, 0x0CFF),
-            ("ml", 0x0D00, 0x0D7F), ("bn", 0x0980, 0x09FF),
-            ("gu", 0x0A80, 0x0AFF), ("pa", 0x0A00, 0x0A7F),
-        ):
-            if any(lower <= ord(char) <= upper for char in source_transcript):
-                display_language = language
-                break
-        if display_language == "auto":
-            romanized_hints = {
-                "te": {"bendakaya", "bendakayalu", "vankaya", "vankayalu", "biyyam", "palu", "kavali", "chintapandu"},
-                "hi": {"bhindi", "baingan", "chawal", "doodh", "cheeni", "aloo"},
-                "ta": {"arisi", "paal", "vengayam", "thanni", "murungakkai"},
-                "kn": {"akki", "haalu", "uppu", "sakkare", "bendekayi"},
-                "ml": {"ari", "paal", "vellam", "mulaku"},
-            }
-            normalized_tokens = set(_voice_billing_normalize(source_transcript).split())
-            matches = [
-                language for language, hints in romanized_hints.items()
-                if normalized_tokens.intersection(hints)
-            ]
-            if len(matches) == 1:
-                display_language = matches[0]
 
     output_items = []
     unresolved = []
