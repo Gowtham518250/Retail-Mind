@@ -50,6 +50,15 @@ def upgrade() -> None:
             unique=False,
         )
 
+    # Historical counters have no event IDs, so they cannot be trusted to
+    # represent three distinct saved sales. Keep phrases but require re-learning.
+    op.execute(
+        sa.text(
+            "UPDATE product_voice_aliases "
+            "SET confirmation_count = 0, is_active = FALSE"
+        )
+    )
+
 
 def downgrade() -> None:
     # Retain the ledger so old invoice-line events cannot be replayed.
