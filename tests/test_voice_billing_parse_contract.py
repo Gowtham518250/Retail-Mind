@@ -663,7 +663,8 @@ def test_non_english_speech_is_translated_before_catalog_and_extraction(monkeypa
 
     assert capture["call_order"] == ["translation", "extraction", "catalog"]
     extraction_prompt = capture["request"]["messages"][1]["content"]
-    assert "English translation (secondary language aid only; do not override the original transcript): 2 kg Dragon Fruit 30" in extraction_prompt
+    assert "Sarvam direct audio-to-English translation (secondary evidence only; may mistranslate product names or numbers): not available" in extraction_prompt
+    assert "English normalization used for extraction (never override the original source transcript): 2 kg Dragon Fruit 30" in extraction_prompt
     assert "Original ASR transcript (authoritative for names and all numeric values)" in extraction_prompt
     assert "Do not output product IDs, SKUs, catalog names, catalog prices" in extraction_prompt
     assert '"product_id"' not in extraction_prompt
@@ -758,7 +759,7 @@ def test_audio_endpoint_uses_sarvam_then_passes_transcript_to_parser(monkeypatch
 
     assert captured["transcribe_args"]["api_key"] == "unit-test-key"
     assert captured["transcribe_args"]["keyterms"] == []
-    assert captured["translation_args"]["keyterms"] == []
+    assert captured["translate_args"]["keyterms"] == []
     assert set(captured["sarvam_modes"]) == {"transcribe", "translate"}
     assert captured["assess_kwargs"].get("catalog_names") == []
     assert captured["transcribe_args"]["language_code"] == "auto"
@@ -769,7 +770,7 @@ def test_audio_endpoint_uses_sarvam_then_passes_transcript_to_parser(monkeypatch
     assert captured["user_id"] == 7
     assert result["transcription_provider"] == "Sarvam AI"
     assert result["transcription_model"] == "saaras:v4"
-    assert result["detected_language"] == "en"
+    assert result["detected_language"] == "te"
 
 
 def test_spoken_unit_repair_recognizes_telugu_number_words():
