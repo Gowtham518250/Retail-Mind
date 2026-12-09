@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import logging
 import math
 import struct
 from pathlib import Path
@@ -9,13 +10,53 @@ from typing import Any
 
 from fastapi import HTTPException
 
+logger = logging.getLogger(__name__)
+
 MAX_VOICE_AUDIO_DURATION_MS = 30_000
 ALLOWED_AUDIO_SUFFIXES = {".wav", ".m4a", ".aac", ".mp3", ".mpeg", ".mpga", ".mp4", ".ogg", ".opus", ".webm", ".flac"}
 MIME_SUFFIX = {
     "audio/wav": ".wav", "audio/x-wav": ".wav", "audio/vnd.wave": ".wav",
     "audio/mp4": ".m4a", "audio/aac": ".aac", "audio/mpeg": ".mp3",
-    "audio/ogg": ".ogg", "audio/flac": ".flac",
+    "audio/ogg": ".ogg", "audio/flac": ".flac", "audio/webm": ".webm",
 }
+
+
+def _wav_duration_seconds(data: bytes) -> float | None:
+    """Measure RIFF/WAVE duration from its actual data chunk and byte rate.
+
+    Mutagen normally supplies this value, but some recorder-produced WAV files
+    expose a zero/unknown stream length even though their finalized data chunk
+    contains audio. This bounded parser is a WAV-only fallback; it does not
+    trust the multipart duration field or the filename.
+    """
+    if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        return None
+
+    offset = 12
+    byte_rate = None
+    data_bytes = 0
+    saw_data = False
+
+    while offset + 8 <= len(data):
+        chunk_id = data[offset:offset + 4]
+        chunk_size = struct.unpack_from("<I", data, offset + 4)[0]
+        chunk_start = offset + 8
+        chunk_end = chunk_start + chunk_size
+        if chunk_end > len(data):
+            return None
+
+        if chunk_id == b"fmt " and chunk_size >= 16:
+            byte_rate = struct.unpack_from("<I", data, chunk_start + 8)[0]
+        elif chunk_id == b"data":
+            saw_data = True
+            data_bytes += chunk_size
+
+        offset = chunk_end + (chunk_size & 1)
+
+    if not saw_data or not byte_rate or data_bytes <= 0:
+        return None
+    seconds = data_bytes / float(byte_rate)
+    return seconds if math.isfinite(seconds) and seconds > 0 else None
 
 
 def _vint(data: bytes, offset: int, identifier: bool = False):
@@ -50,7 +91,7 @@ def _elements(data: bytes, start: int, end: int):
 
 
 def _webm_duration(data: bytes) -> float | None:
-    if not data.startswith(b"\x1a\x45\xdf\xa3"):
+    if not data.startswith(b"\\x1a\\x45\\xdf\\xa3"):
         return None
     for eid, start, end in _elements(data, 0, len(data)):
         if eid != 0x18538067:
@@ -73,14 +114,17 @@ def measure_audio(payload: bytes, filename: str) -> tuple[int, str, str]:
     suffix = Path(filename).suffix.lower()
     if suffix and suffix not in ALLOWED_AUDIO_SUFFIXES:
         raise HTTPException(status_code=415, detail="Upload a supported audio recording.")
+
     parsed = None
+    parser_error = None
     try:
         from mutagen import File as MutagenFile
         parsed = MutagenFile(io.BytesIO(payload), easy=False)
-    except Exception:
-        parsed = None
+    except Exception as exc:
+        parser_error = type(exc).__name__
 
     seconds, mime = None, None
+    parser_name = type(parsed).__name__ if parsed is not None else "unrecognized"
     if parsed is not None:
         try:
             seconds = float(parsed.info.length)
@@ -104,25 +148,56 @@ def measure_audio(payload: bytes, filename: str) -> tuple[int, str, str]:
                 mime = "audio/ogg"
             elif "aac" in class_name:
                 mime = "audio/aac"
-    elif payload.startswith(b"\x1a\x45\xdf\xa3"):
-        seconds, mime = _webm_duration(payload), "audio/webm"
+    elif payload.startswith(b"\\x1a\\x45\\xdf\\xa3"):
+        mime = "audio/webm"
+
+    # Prefer the byte-derived WAV measurement when the metadata parser reports
+    # zero or no duration. This specifically fixes finalized WAV uploads whose
+    # parser metadata is incomplete while preserving the strict upper bound.
+    if payload.startswith(b"RIFF") and payload[8:12] == b"WAVE":
+        wav_seconds = _wav_duration_seconds(payload)
+        if wav_seconds is not None and (seconds is None or seconds <= 0):
+            seconds, mime = wav_seconds, "audio/wav"
+
+    # Mutagen may recognize a container but still return no usable duration.
+    # In that case, try the existing WebM container-duration fallback too.
+    if payload.startswith(b"\\x1a\\x45\\xdf\\xa3"):
+        webm_seconds = _webm_duration(payload)
+        if webm_seconds is not None and (seconds is None or seconds <= 0):
+            seconds, mime = webm_seconds, "audio/webm"
 
     if seconds is None or not math.isfinite(seconds):
+        logger.warning(
+            "VOICE_AUDIO_REJECT reason=duration_unverified bytes=%d suffix=%s parser=%s parser_error=%s",
+            len(payload), suffix or "none", parser_name, parser_error or "none",
+        )
         raise HTTPException(status_code=422, detail="The audio duration could not be verified from the recording. Please record again.")
     if seconds <= 0:
+        logger.warning(
+            "VOICE_AUDIO_REJECT reason=nonpositive_duration bytes=%d suffix=%s parser=%s mime=%s",
+            len(payload), suffix or "none", parser_name, mime or "unknown",
+        )
         raise HTTPException(status_code=422, detail="Audio duration must be greater than zero.")
     duration_ms = int(round(seconds * 1000))
     if duration_ms > MAX_VOICE_AUDIO_DURATION_MS:
+        logger.warning(
+            "VOICE_AUDIO_REJECT reason=duration_limit duration_ms=%d bytes=%d suffix=%s parser=%s",
+            duration_ms, len(payload), suffix or "none", parser_name,
+        )
         raise HTTPException(status_code=422, detail="This voice recording is longer than 30 seconds. Please record a shorter phrase.")
+
     if mime == "audio/webm":
         detected_suffix = ".webm"
     else:
         detected_suffix = MIME_SUFFIX.get(mime or "")
     if not detected_suffix:
         raise HTTPException(status_code=415, detail="This audio format is not supported.")
+
     safe_name = Path(filename or "voice-audio").name
-    if not Path(safe_name).suffix:
-        safe_name += detected_suffix
+    # Keep the extension aligned with the detected container, not a misleading
+    # extension supplied by the client.
+    if Path(safe_name).suffix.lower() != detected_suffix:
+        safe_name = str(Path(safe_name).with_suffix(detected_suffix))
     return duration_ms, mime, safe_name
 
 
