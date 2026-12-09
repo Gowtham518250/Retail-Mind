@@ -192,7 +192,14 @@ def _run_audio(monkeypatch, whisper_json):
         },
     )
     monkeypatch.setattr(inventory_module, "parse_voice_billing", fake_parse)
-    audio = UploadFile(filename="v.m4a", file=io.BytesIO(b"fake"), headers=Headers({"content-type": "audio/mp4"}))
+    import wave
+    wav_buffer = io.BytesIO()
+    with wave.open(wav_buffer, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(8000)
+        wav_file.writeframes(b"\x00\x00" * 8000)
+    audio = UploadFile(filename="v.wav", file=io.BytesIO(wav_buffer.getvalue()), headers=Headers({"content-type": "audio/wav"}))
     result = asyncio.run(inventory_module.parse_voice_billing_audio(
         audio=audio, language_code="te", audio_duration_ms=None, user_id=7, db=_Db()))
     return result, calls
