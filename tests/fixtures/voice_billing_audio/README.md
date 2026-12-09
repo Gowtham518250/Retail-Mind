@@ -52,3 +52,20 @@ It only calls the voice parse endpoint; it does not create invoices or change st
 The workflow fails when the manifest is absent or any labelled case fails. A successful
 workflow is evidence only for the specific supplied clips and staging catalogue, not a
 guarantee across all accents or shops.
+
+
+## Suggested real-world coverage matrix
+
+Do not treat this as a synthetic ASR benchmark. Add human-recorded labelled audio after permission is obtained. The first test set should cover:
+
+- Telugu, Hindi, Kannada, Tamil, Malayalam, Marathi, Bengali, Gujarati and Punjabi.
+- At least two regional/dialect variations per language where the shop actually serves them.
+- Local product names mixed with English brands and pack sizes.
+- Brand casing and spelling variants, e.g. GoodLife / good life, common biscuit/oil/soap brands available in the shop.
+- Compound names and modifiers: Almond Milk vs Milk, Milk Soda vs Milk, Dragon Fruit vs Fruit, Organic Coconut Oil vs Coconut Oil.
+- Similar-sounding product pairs that must not share an inventory ID.
+- Singular/plural forms, local-script names, romanized phrases and code-switching.
+- Separate unit-price vs line-total speech, decimal quantities and unit words.
+- Clean speech, normal shop background noise and moderate distance from the microphone.
+
+Each clip must have independently reviewed expected words, canonical product identity, quantity, unit and price before the run. Track results by language, dialect, brand/phrase category and noise condition; do not report only one aggregate pass rate.
