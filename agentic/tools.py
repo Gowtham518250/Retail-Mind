@@ -1152,7 +1152,10 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
         # the product match. Keep blocking on genuinely uncertain sale facts.
         requires_owner_clarification = bool(
             item.get("name_needs_confirmation")
-            or item.get("needs_confirmation")
+            # The aggregate flag also covers a missing model confidence score.
+            # Preserve the existing exception for confidence-only uncertainty;
+            # all other item-level confirmations block bill preview creation.
+            or (item.get("needs_confirmation") and not item.get("confidence_inferred"))
             or item.get("price_missing")
             or item.get("price_needs_confirmation")
             or item.get("price_role_inferred")
