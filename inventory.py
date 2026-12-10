@@ -41,6 +41,7 @@ from growth_marketing_automation import enqueue_product_created_trigger
 from stock_service import StockService
 from voice_billing_fastpath import try_fast_parse as _vb_try_fast_parse
 from voice_billing_core import (
+    _FRACTION_WORDS as _VB_FRACTION_WORDS,
     canonical_unit as _vb_canonical_unit,
     convert_quantity as _vb_convert_quantity,
     custom_name_is_grounded as _vb_custom_name_is_grounded,
@@ -3287,8 +3288,14 @@ def _voice_billing_source_line_product_tokens(
     product_tokens: list[str] = []
     fraction_quantity_words = set(_VB_FRACTION_WORDS) | {"sawa"}
     for evidence in evidence_transcripts:
-        evidence_tokens = _voice_billing_normalize(str(evidence or "")).split()
-        for token_index, token in enumerate(evidence_tokens):
+        raw_tokens = str(evidence or "").split()
+        token_pairs = [
+            (token, raw_token)
+            for raw_token in raw_tokens
+            for token in _voice_billing_normalize(raw_token).split()
+        ]
+        evidence_tokens = [token for token, _raw_token in token_pairs]
+        for token_index, (token, raw_token) in enumerate(token_pairs):
             following = evidence_tokens[token_index + 1:token_index + 3]
             unit_follows = bool(following and _vb_canonical_unit(following[0]) is not None)
             if (
