@@ -601,12 +601,12 @@ def test_low_classification_confidence_but_clear_translation_reaches_worker_fast
         lambda *args: (_ for _ in ()).throw(AssertionError("Payroll should return before overpayment lookup")),
     )
 
-    response = asyncio.run(query_retrival.ask_query(
+    response = query_retrival.ask_query(
         query="నా వర్కర్ గణేష్ జీతం అడుగుతున్నాడు. అటెండెన్స్ ప్రకారం ఎంత జీతం ఇవ్వాలి?",
         language_code="te",
         db=object(),
         user_id=7,
-    ))
+    )
 
     assert response["answer"] == "Ganesh configured salary and attendance summary."
     assert response["translated_query"].startswith("My worker Ganesh")
