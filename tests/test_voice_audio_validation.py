@@ -1,6 +1,7 @@
 """Regression tests for server-measured voice recording duration."""
 import asyncio
 import io
+import struct
 import wave
 from types import SimpleNamespace
 

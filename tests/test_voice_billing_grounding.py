@@ -509,3 +509,112 @@ def test_missing_quantity_without_spoken_quantity_returns_clarification(monkeypa
     assert result["items"] == []
     assert result["needs_clarification"] is True
     assert "quantity" in result["clarification_question"].lower()
+
+
+def test_single_spoken_rice_price_is_recovered_when_model_marks_role_ambiguous(monkeypatch):
+    result, *_ = _run_voice_billing_endpoint(
+        monkeypatch,
+        [{
+            "product_name_en": "Rice",
+            "product_name_local": "రైస్",
+            "quantity": 1,
+            "spoken_unit": "",
+            "spoken_price_amount": None,
+            "spoken_price_kind": "ambiguous",
+            "confidence": 0.98,
+        }],
+        transcript="రైస్ 1500.",
+        language_code="te-IN",
+        catalog_products=[],
+        translated_text="Rice 1500",
+    )
+
+    assert result["items"], result
+    item = result["items"][0]
+    # At quantity one, line total and unit price are numerically identical.
+    assert item["quantity"] == 1.0
+    assert item["spoken_price_amount"] == 1500.0
+    assert item["price_amount_recovered"] is True
+    assert item["unit_price"] == 1500.0
+    assert item["price_source"] == "spoken_unit"
+    assert item["price_grounded"] is True
+    assert item["price_missing"] is False
+
+
+def test_repeated_basmati_rice_and_rice_keep_each_spoken_price(monkeypatch):
+    transcript = "ఒకటి నెయ్యి ₹15, ఒకటి బాస్మతి రైస్ ₹1500, ఒకటి రైస్ ₹1500."
+    result, *_ = _run_voice_billing_endpoint(
+        monkeypatch,
+        [
+            {
+                "product_name_en": "Ghee",
+                "product_name_local": "నెయ్యి",
+                "quantity": 1,
+                "spoken_unit": "",
+                "spoken_price_amount": None,
+                "spoken_price_kind": "ambiguous",
+                "confidence": 0.99,
+            },
+            {
+                "product_name_en": "Basmati Rice",
+                "product_name_local": "బాస్మతి రైస్",
+                "quantity": 1,
+                "spoken_unit": "",
+                "spoken_price_amount": None,
+                "spoken_price_kind": "ambiguous",
+                "confidence": 0.99,
+            },
+            {
+                "product_name_en": "Rice",
+                "product_name_local": "రైస్",
+                "quantity": 1,
+                "spoken_unit": "",
+                "spoken_price_amount": None,
+                "spoken_price_kind": "ambiguous",
+                "confidence": 0.99,
+            },
+        ],
+        transcript=transcript,
+        language_code="te-IN",
+        catalog_products=[],
+        translated_text="1 ghee 15, 1 basmati rice 1500, 1 rice 1500",
+    )
+
+    assert len(result["items"]) == 3, result
+    assert [item["spoken_price_amount"] for item in result["items"]] == [
+        15.0, 1500.0, 1500.0
+    ]
+    assert [item["price_amount_recovered"] for item in result["items"]] == [
+        True, True, True
+    ]
+    assert [item["unit_price"] for item in result["items"]] == [
+        15.0, 1500.0, 1500.0
+    ]
+    assert [item["price_source"] for item in result["items"]] == [
+        "spoken_unit", "spoken_unit", "spoken_unit"
+    ]
+    assert all(item["price_grounded"] is True for item in result["items"])
+
+
+def test_model_price_must_not_be_replaced_when_it_disagrees_with_source_speech(monkeypatch):
+    result, *_ = _run_voice_billing_endpoint(
+        monkeypatch,
+        [{
+            "product_name_en": "Rice",
+            "product_name_local": "rice",
+            "quantity": 1,
+            "spoken_unit": "",
+            "spoken_price_amount": 5000,
+            "spoken_price_kind": "unit",
+            "confidence": 0.98,
+        }],
+        transcript="rice 1500",
+        language_code="en-IN",
+        catalog_products=[],
+    )
+
+    item = result["items"][0]
+    assert item["unit_price"] == 0.0
+    assert item["price_source"] == "missing"
+    assert item["price_grounded"] is False
+    assert item["price_needs_confirmation"] is True
