@@ -73,6 +73,9 @@ def test_leading_unit_quantity_after_name():
     "2 kg rice for 100",            # 'for' makes price semantics ambiguous
     "two and a half kg rice",       # fractions are left to the LLM
     "half kg rice",
+    "aadha kg rice",
+    "pav kg rice",
+    "sawa kg rice",
     "2 kg rice total 100",
     "2 dragon fruit 30",            # not in catalog: custom line handled by the LLM path
     "rendu kilo rice",              # Indian-language cue words
