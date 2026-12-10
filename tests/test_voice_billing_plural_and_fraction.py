@@ -114,7 +114,12 @@ def test_fraction_quantity_words_are_removed_from_product_identity_and_grounded(
     import inventory as inv
 
     assert inv._voice_billing_source_line_product_tokens([transcript]) == ("sugar",)
-    assert quantity_is_grounded(quantity, [transcript], {}, {})
+    assert quantity_is_grounded(
+        quantity,
+        [transcript],
+        inv._VOICE_BILLING_NUMBER_WORDS,
+        inv._VOICE_BILLING_SCALE_WORDS,
+    )
 
 
 def test_pav_is_not_removed_when_it_is_a_product_name():
