@@ -3904,6 +3904,16 @@ def _voice_billing_has_explicit_rate_cue(
         getattr(product, "product_name", None) if product is not None else None,
         getattr(product, "sku", None) if product is not None else None,
     ]
+    # Check punctuation-dependent cues against the original transcript first:
+    # normalization below turns "/" and "-" into spaces.
+    punctuation_rate_pattern = re.compile(
+        r"(?:"
+        r"(?<![\w])(?:₹\s*)?\d+(?:[.,]\d+)?\s*/\s*"
+        r"(?:kg|kilo(?:gram)?s?|g(?:m|ram)?s?|lit(?:re|er)s?|ml)(?![\w])|"
+        r"(?<![\w])एक-एक(?![\w])"
+        r")",
+        re.IGNORECASE,
+    )
     rate_pattern = re.compile(
         r"(?:"
         r"(?<![\w])per\s*(?:kg|kilo(?:gram)?s?|g(?:m|ram)?s?|lit(?:re|er)s?|ml)(?![\w])|"
@@ -3942,6 +3952,20 @@ def _voice_billing_has_explicit_rate_cue(
                 if words[start:start + width] == phrase_words:
                     for index in range(start, start + width):
                         masked[index] = True
+
+        # Locate each raw cue in normalized token space so product-name masking
+        # remains effective. This avoids accepting a product literally named
+        # "एक-एक" as an explicit per-unit cue.
+        raw_evidence = str(evidence or "")
+        for raw_match in punctuation_rate_pattern.finditer(raw_evidence):
+            cue_start = len(
+                _voice_billing_normalize(raw_evidence[:raw_match.start()]).split()
+            )
+            cue_width = len(_voice_billing_normalize(raw_match.group()).split())
+            cue_end = min(len(masked), cue_start + cue_width)
+            if cue_width and cue_start < len(masked) and not any(masked[cue_start:cue_end]):
+                return True
+
         rate_context = " ".join(
             word for index, word in enumerate(words) if not masked[index]
         )
