@@ -3284,6 +3284,15 @@ def _voice_billing_source_line_product_tokens(
         "రూ", "ரூ", "ರೂ", "રૂપ", "रु", "ரூபாய்", "ரூபாய்கள்",
         "రూపాయి", "రూపాయలు", "रुपया", "रुपये", "ರೂಪಾಯಿ",
         "ರೂಪಾಯಿಗಳು", "રૂપિયા", "রুপি", "টাকা",
+        # Per-unit words describe price semantics, not the product identity.
+        # Match exact tokens so longer names such as Telugu "ప్రతిభ" remain intact.
+        "చొప్పున", "ప్రతి", "ఒక్కటి", "ఒక్కొక్కటి",
+        "प्रति", "प्रत्येक", "प्रत्येकी", "एक-एक",
+        "ஒவ்வொன்றுக்கும்", "ஒன்றுக்கு", "ஒவ்வொன்றாக", "ஒவ்வொரு",
+        "ಪ್ರತಿ", "ಪ್ರತಿಯೊಂದು", "ಪ್ರತಿಯೊಂದಕ್ಕೆ", "ಒಂದಕ್ಕೆ", "ಒಂದೊಂದು",
+        "ഓരോ", "ഒന്നിന്", "ഓരോന്നിനും",
+        "દરેક", "પ્રતિ", "દરેકને", "એકેક",
+        "প্রতি", "প্রত্যেক", "প্রতিটা", "একেক",
     }
     product_tokens: list[str] = []
     fraction_quantity_words = set(_VB_FRACTION_WORDS) | {"sawa"}
