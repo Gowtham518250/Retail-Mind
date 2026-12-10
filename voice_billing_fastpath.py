@@ -50,6 +50,11 @@ _BAIL_WORDS = {
     "total", "for", "half", "quarter", "dozen", "dozens", "doz", "hundred",
     "thousand", "minus", "less", "discount", "remove", "cancel", "delete",
     "return", "credit", "udhar", "khata", "paid", "pay",
+    # Transliterated Indian fractional quantities are handled by the LLM path,
+    # whose source-language number grounding understands these expressions.
+    "aadha", "adha", "ara", "ardha", "pav", "paav", "paavu",
+    "dedh", "deadh", "dhai", "adhai", "sawa", "sawaa",
+    "okatinnara", "rendunnara", "moodunnara",
 }
 # "no" is the English word far more often than the "no." count unit.
 _NOT_UNITS = {"no", "number", "numbers", "item", "items", "unit", "units"}
