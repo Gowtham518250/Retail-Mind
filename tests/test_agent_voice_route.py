@@ -84,3 +84,14 @@ def test_agent_voice_uses_catalog_blind_asr_and_preserves_detected_language(monk
     }
     assert result["transcription"]["transcript"] == "ఒక సబ్బు 30"
     assert result["transcription"]["provider"] == "Sarvam AI"
+
+
+@pytest.mark.parametrize(
+    "provider_status,expected",
+    [
+        (401, 502), (403, 502), (429, 429), (408, 504), (504, 504),
+        (500, 502), (502, 502), (None, 503), (200, 503), ("bad-status", 503),
+    ],
+)
+def test_provider_status_never_leaks_provider_auth_errors_as_user_auth(provider_status, expected):
+    assert routes_module._safe_provider_status(provider_status) == expected
