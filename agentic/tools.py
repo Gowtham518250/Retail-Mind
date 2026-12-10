@@ -312,7 +312,7 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "prepare_khata_ledger_movement",
-            "description": "Prepare an owner-confirmed Khata credit or repayment preview for a customer in the authenticated shop. Resolve one exact customer name or 10-digit phone; if a name is ambiguous, ask for more details. A new CREDIT can create a name-only Khata account. A REPAYMENT requires an existing account. Never writes until owner confirms in Retail Mind.",
+            "description": "Prepare an owner-confirmed Khata credit or repayment preview for a customer in the authenticated shop. Resolve one exact customer name or 10-digit phone; if the user speaks both a name and phone, always pass both. Never omit an explicitly spoken customer name. If a phone is not linked to a named Khata or CRM customer and no spoken name can be extracted, ask for the name instead of using a generic placeholder. If a name is ambiguous, ask for more details. A new CREDIT can create a name-only Khata account. A REPAYMENT requires an existing account. Never writes until owner confirms in Retail Mind.",
             "parameters": {
                 "type": "object",
                 "properties": {
