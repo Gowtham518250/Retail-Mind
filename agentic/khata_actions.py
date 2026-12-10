@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -50,6 +51,27 @@ def _money(value: Any) -> Decimal:
     return amount
 
 
+def _extract_spoken_khata_customer_name(request_text: str) -> str | None:
+    """Extract a name only from an explicit customer-name construction in the utterance."""
+    text = " ".join(str(request_text or "").split())
+    patterns = (
+        r"\bcustomer(?:\s+name)?\s+(?:named|called|is)\s+([A-Za-z][A-Za-z .'-]{1,60}?)"
+        r"(?=\s+(?:with|phone|mobile|contact|for|amount|owes|has|due)\b|[,;.]|$)",
+        r"([\u0C00-\u0C7F]+(?:\s+[\u0C00-\u0C7F]+){0,2})\s+అనే\s+కస్టమర్(?:కి|కు|ను|తో)?",
+        r"([\u0900-\u097F]+(?:\s+[\u0900-\u097F]+){0,2})\s+नाम\s+के\s+ग्राहक(?:को|से|का|की)?",
+        r"([\u0B80-\u0BFF]+(?:\s+[\u0B80-\u0BFF]+){0,2})\s+என்ற\s+வாடிக்கையாளர்(?:க்கு|ை|ிடம்)?",
+        r"([\u0C80-\u0CFF]+(?:\s+[\u0C80-\u0CFF]+){0,2})\s+ಎಂಬ\s+ಗ್ರಾಹಕ(?:ನಿಗೆ|ನನ್ನು|ನೊಂದಿಗೆ)?",
+        r"([\u0D00-\u0D7F]+(?:\s+[\u0D00-\u0D7F]+){0,2})\s+എന്ന\s+ഉപഭോക്താവ്(?:ക്ക്|നെ|നോട്)?",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, text, flags=re.IGNORECASE)
+        if match:
+            name = " ".join(match.group(1).split()).strip(" ,;:.")
+            if 2 <= len(name) <= 100:
+                return name
+    return None
+
+
 def _canonical_json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
 
@@ -84,6 +106,8 @@ def prepare_khata_ledger_movement(
 
     phone = str(customer_phone or "").strip() or None
     name = " ".join(str(customer_name or "").split())[:100] or None
+    if not name:
+        name = _extract_spoken_khata_customer_name(request_text)
     if not phone and not name:
         raise ValueError("Provide the customer name or phone number")
     if phone and (
@@ -111,6 +135,12 @@ def prepare_khata_ledger_movement(
                 ).first()
                 if crm:
                     name = " ".join(str(crm.customer_name or "").split())[:100] or None
+            if not name:
+                return {
+                    "success": False,
+                    "needs_clarification": True,
+                    "message": "I could not safely match this phone number to a named customer. Please repeat the customer's name or add the customer to your Customers list before recording this Khata entry.",
+                }
         elif account and account.customer_name:
             if str(account.customer_name).strip().casefold() != name.casefold():
                 raise ValueError("The supplied customer name does not match this Khata phone number")
@@ -203,9 +233,7 @@ def prepare_khata_ledger_movement(
         else current_balance - value
     )
     action_id = str(uuid.uuid4())
-    resolved_name = name or (
-        str(account.customer_name or "Customer") if account else "New Khata customer"
-    )
+    resolved_name = name or (str(account.customer_name or "Customer") if account else "Customer")
     preview = {
         "operation": "ADD_KHATA_CREDIT" if operation == "CREDIT" else "RECORD_KHATA_REPAYMENT",
         "customer_name": resolved_name,
@@ -369,7 +397,7 @@ def confirm_khata_ledger_movement(
     account.last_transaction = now
 
     reference_id = f"AGENT-KHATA-{action.id}"
-    db.add(KhataHistory(
+    history = KhataHistory(
         khata_id=account.id,
         transaction_type=(
             KhataTransactionType.INVOICE if operation == "CREDIT" else KhataTransactionType.PAYMENT
@@ -379,7 +407,8 @@ def confirm_khata_ledger_movement(
         description=str(payload.get("description") or "")[:200],
         transaction_date=now,
         idempotency_key=str(payload["ledger_idempotency_key"]),
-    ))
+    )
+    db.add(history)
     db.add(UniversalTransaction(
         shop_id=shop_id,
         tx_type=UniversalTransactionType.INCOME,
@@ -407,12 +436,32 @@ def confirm_khata_ledger_movement(
         "currency": "INR",
         "message": "Khata credit recorded successfully." if operation == "CREDIT" else "Khata repayment recorded successfully.",
     }
-    action.status = "COMPLETED"
-    action.result = result
-    action.completed_at = now
-    action.updated_at = now
     try:
-        # Balance, history, journal and completed action commit atomically.
+        # Persist the ledger rows and durable sync event in the same transaction.
+        # The client cursor must not advance past a Khata write it cannot recover.
+        db.flush()
+        from durable_sync import append_sync_event
+        from realtime import publish_realtime_event
+
+        sync_event = append_sync_event(db, {
+            "event_id": str(uuid.uuid4()),
+            "type": "khata.changed",
+            "shop_id": int(shop_id),
+            "khata_id": int(account.id),
+            "transaction_id": int(history.id),
+            "transaction_type": str(getattr(history.transaction_type, "value", history.transaction_type)),
+            "operation": operation,
+            "amount": float(amount),
+            "balance": float(new_balance),
+            "reference_id": reference_id,
+            "change": "agent_confirmed_ledger_movement",
+            "agent_action_id": action.id,
+        })
+        action.status = "COMPLETED"
+        action.result = result
+        action.completed_at = now
+        action.updated_at = now
+        # Balance, history, journal, sync event and completed action commit atomically.
         db.commit()
     except Exception:
         db.rollback()
@@ -425,4 +474,9 @@ def confirm_khata_ledger_movement(
     ).first()
     if persisted is None:
         raise HTTPException(status_code=503, detail="The Khata action was saved but could not be verified. Refresh the Khata screen.")
+    try:
+        publish_realtime_event(sync_event)
+    except Exception:
+        # The durable event is already committed and remains available to sync.
+        pass
     return result
