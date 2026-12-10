@@ -39,7 +39,6 @@ from models import (
 )
 from growth_marketing_automation import enqueue_product_created_trigger
 from stock_service import StockService
-from voice_billing_fastpath import try_fast_parse as _vb_try_fast_parse
 from voice_billing_core import (
     _FRACTION_WORDS as _VB_FRACTION_WORDS,
     canonical_unit as _vb_canonical_unit,
@@ -57,7 +56,7 @@ from voice_asr_guard import (
     assess_transcription as _assess_transcription,
     normalize_voice_transcript as _normalize_voice_transcript,
 )
-from sarvam_speech import transcribe_with_sarvam, SarvamSpeechError, app_language_code
+from sarvam_speech import transcribe_with_sarvam, SarvamSpeechError, app_language_code, sarvam_language_code
 from durable_sync import append_sync_event
 from realtime import publish_realtime_event
 
@@ -4108,7 +4107,7 @@ def _voice_billing_item_evidence_transcripts(
                 matched_specificities = [
                     (len(phrase.split()), len(phrase))
                     for phrase in phrases
-                    if f" {phrase} " in f" {normalized_segment} "
+                    if _voice_billing_phrase_in_text(phrase, normalized_segment)
                 ]
                 if matched_specificities:
                     match_specificity[row_index] = max(matched_specificities)
@@ -5052,7 +5051,7 @@ async def parse_voice_billing(
                         found = [
                             (len(phrase.split()), len(phrase))
                             for phrase in phrases
-                            if f" {phrase} " in f" {normalized_segment} "
+                            if _voice_billing_phrase_in_text(phrase, normalized_segment)
                         ]
                         if found:
                             row_specificity[row_index] = max(found)
@@ -5954,6 +5953,16 @@ def _voice_billing_whisper_prompt(
     return prompt[:650]
 
 
+def _voice_billing_supported_sarvam_language_code(value: str | None) -> str | None:
+    """Accept every locale recognized by the shared Sarvam speech adapter."""
+    language_code = (value or "auto").strip().lower().replace("_", "-")
+    if language_code == "english":
+        language_code = "en"
+    if language_code in {"auto", "und"}:
+        return language_code
+    return None if sarvam_language_code(language_code) == "unknown" else language_code
+
+
 @router.post("/voice-billing/parse-audio")
 async def parse_voice_billing_audio(
     audio: UploadFile = File(...),
@@ -5963,16 +5972,8 @@ async def parse_voice_billing_audio(
     db: Session = Depends(get_db),
 ):
     """Transcribe with Saaras v4, cross-check English translation, then run the item LLM."""
-    language_code = (language_code or "auto").strip().lower().replace("_", "-")
-    # Preserve the legacy UI/API alias while using the canonical BCP-47 base code.
-    if language_code == "english":
-        language_code = "en"
-    allowed_language_codes = {
-        "auto", "und", "en", "en-in", "hi", "hi-in", "te", "te-in",
-        "ta", "ta-in", "kn", "kn-in", "ml", "ml-in", "mr", "mr-in",
-        "bn", "bn-in", "gu", "gu-in", "pa", "pa-in",
-    }
-    if language_code not in allowed_language_codes:
+    language_code = _voice_billing_supported_sarvam_language_code(language_code)
+    if language_code is None:
         raise HTTPException(status_code=422, detail="Unsupported voice language code.")
     # The legacy duration field is ignored; measured media duration drives limits and cost.
     audio_bytes, audio_filename, content_type, audio_duration_ms = await read_validated_audio_upload(
