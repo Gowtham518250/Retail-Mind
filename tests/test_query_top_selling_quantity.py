@@ -218,7 +218,9 @@ def test_normal_sales_question_is_blocked_from_legacy_sales_table(monkeypatch):
     )
 
 
-def test_invoice_first_guarded_legacy_fallback_remains_allowed(monkeypatch):
+def test_normal_sales_question_rejects_invoice_cte_that_can_return_legacy_rows(monkeypatch):
+    # These fixtures intentionally use real newline characters so the catalog's
+    # TABLE headings are recognized by the AST validator.
     catalog = {
         "invoices": {
             "content": (
@@ -237,18 +239,36 @@ def test_invoice_first_guarded_legacy_fallback_remains_allowed(monkeypatch):
         },
     }
     monkeypatch.setattr(query_retrival, "full_table_catalog", catalog)
-    invoice_first_sql = (
+    misleading_invoice_first_sql = (
         "WITH invoice_rows AS ("
         "SELECT COUNT(*) AS cnt FROM invoices i WHERE i.user_id = :user_id"
         "), sales_rows AS ("
         "SELECT SUM(s.quantity) AS qty FROM sales s WHERE s.shopkeeper_id = :user_id"
         ") "
-        "SELECT CASE WHEN invoice_rows.cnt > 0 THEN invoice_rows.cnt "
+        "SELECT CASE WHEN invoice_rows.cnt >= 0 THEN sales_rows.qty "
         "ELSE sales_rows.qty END AS selected_total "
         "FROM invoice_rows CROSS JOIN sales_rows"
     )
 
-    assert query_retrival._is_safe_read_only_tenant_select(
-        invoice_first_sql,
+    assert not query_retrival._is_safe_read_only_tenant_select(
+        misleading_invoice_first_sql,
         question="How many units did I sell?",
     )
+    assert query_retrival._is_safe_read_only_tenant_select(
+        misleading_invoice_first_sql,
+        question="Show the raw sales table for this shop.",
+    )
+
+
+def test_top_quantity_handler_declines_top_n_and_unsupported_filters():
+    unsupported_questions = [
+        "Show top 5 products sold today.",
+        "Which product sold the most to customer Ravi today?",
+        "Which product sold the most in the snacks category?",
+        "Which product sold the most in branch Kukatpally?",
+        "Which product sold the most by supplier Ravi?",
+    ]
+    for question in unsupported_questions:
+        assert query_retrival._fast_top_product_quantity_query(
+            question, _FakeDb([]), user_id=7
+        ) is None, question
