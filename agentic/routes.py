@@ -495,6 +495,8 @@ async def agent_voice(
             keyterms=[],
         )
     except SarvamSpeechError as exc:
+        if getattr(exc, "is_no_speech", False):
+            raise HTTPException(status_code=422, detail=_ASR_NO_SPEECH_MESSAGE) from exc
         status = _safe_provider_status(exc.status_code)
         raise HTTPException(status_code=status, detail="Voice transcription is temporarily unavailable.") from exc
 
