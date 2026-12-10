@@ -1829,3 +1829,39 @@ def test_hyphenated_product_name_preserves_each_source_subtoken():
         ("2 Coca-Cola 30",),
         preserve_case=True,
     ) == ("Coca", "Cola")
+
+
+@pytest.mark.parametrize(
+    "raw_item, product_name, transcript, expected",
+    [
+        (
+            {"product_name_en": "Sugar", "product_name_local": "Sugar"},
+            "Sugar",
+            "2 kg Sugar 100/kg",
+            True,
+        ),
+        (
+            {"product_name_en": "Eggs", "product_name_local": "Eggs"},
+            "Eggs",
+            "12 Eggs 72 एक-एक",
+            True,
+        ),
+        (
+            {"product_name_en": "एक-एक", "product_name_local": "एक-एक"},
+            "एक-एक",
+            "2 kg एक-एक 100",
+            False,
+        ),
+    ],
+)
+def test_punctuation_bearing_rate_cues_are_checked_before_normalization(
+    raw_item, product_name, transcript, expected
+):
+    import inventory as inv
+
+    product = SimpleNamespace(product_name=product_name, sku="")
+    assert inv._voice_billing_has_explicit_rate_cue(
+        raw_item,
+        product,
+        (transcript,),
+    ) is expected
