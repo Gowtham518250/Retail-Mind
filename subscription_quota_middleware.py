@@ -20,8 +20,11 @@ from fastapi.security import HTTPAuthorizationCredentials
 logger = logging.getLogger(__name__)
 BUSINESS_TZ = ZoneInfo("Asia/Kolkata")
 AI_PATHS = {
-    "/askquery", "/askquery/voice", "/askquery/translate-batch",
+    "/askquery", "/askquery/voice", "/askquery/transcribe",
+    "/askquery/translate-batch", "/askquery/translate-answer",
+    "/askquery/product-discovery",
     "/api/agent/chat", "/api/agent/voice", "/api/agent/speech",
+    "/api/inventory/voice-billing/parse",
     "/api/inventory/voice-billing/parse-audio",
 }
 
@@ -32,14 +35,24 @@ _AI_BURST_LOCK = Lock()
 _AI_BURST_EVENTS = defaultdict(deque)
 _AI_BURST_WINDOW_SECONDS = 60.0
 _AI_BURST_LIMITS = {
+    "/api/inventory/voice-billing/parse": 4,
     "/api/inventory/voice-billing/parse-audio": 4,
     "/api/agent/voice": 6,
     "/api/agent/speech": 10,
     "/api/agent/chat": 12,
     "/askquery": 15,
     "/askquery/voice": 8,
+    "/askquery/transcribe": 8,
     "/askquery/translate-batch": 15,
+    "/askquery/translate-answer": 15,
+    "/askquery/product-discovery": 6,
+    "/mcp": 10,
 }
+
+
+def _normalize_ai_path(path: str) -> str:
+    """Normalize optional trailing slashes before quota and burst lookups."""
+    return str(path or "/").rstrip("/") or "/"
 
 
 def _allow_ai_burst(shop_id: int, path: str) -> bool:
@@ -101,17 +114,9 @@ def _reserve_ai_quota_slot(auth: str, path: str):
             """), {"shop": shop_id}).first()
             limit = int(plan[0]) if plan else 0
 
-        # Authenticate and resolve the plan first, then check the short-window
-        # burst gate before creating or committing a daily reservation. A burst
-        # rejection therefore cannot strand reserved_count if its later release
-        # transaction fails.
-        if not _allow_ai_burst(shop_id, path):
-            return None, None, JSONResponse(
-                {"detail": "Too many AI requests in a short period. Please wait and try again.", "code": "AI_BURST_LIMIT"},
-                status_code=429,
-                headers={"Retry-After": "60"},
-            )
-
+        # Reserve daily capacity first. A request that has already exhausted its
+        # daily allowance must receive AI_QUERY_LIMIT_REACHED without burning a
+        # short-window burst event.
         db.execute(text("""
             INSERT INTO rm_ai_daily_usage(shop_id,usage_date,used_count,reserved_count)
             VALUES(:shop,:day,0,0) ON CONFLICT(shop_id,usage_date) DO NOTHING
@@ -138,6 +143,16 @@ def _reserve_ai_quota_slot(auth: str, path: str):
                 "remaining": max(0, limit - used),
                 "timezone": "Asia/Kolkata",
             }, status_code=429)
+        # The reservation is still inside this transaction. If the burst gate
+        # rejects it, rollback removes the reservation and the initial usage row.
+        if not _allow_ai_burst(shop_id, path):
+            db.rollback()
+            return None, None, JSONResponse(
+                {"detail": "Too many AI requests in a short period. Please wait and try again.", "code": "AI_BURST_LIMIT"},
+                status_code=429,
+                headers={"Retry-After": "60"},
+            )
+
         db.commit()
         return shop_id, usage_date, None
     except Exception:
@@ -173,15 +188,16 @@ def _finalize_ai_quota_slot(shop_id: int, usage_date, *, consume: bool) -> None:
 
 class SubscriptionAIQuotaMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
-        is_mcp_post = request.url.path.rstrip("/") == "/mcp"
-        if request.method != "POST" or (request.url.path not in AI_PATHS and not is_mcp_post):
+        request_path = _normalize_ai_path(request.url.path)
+        is_mcp_post = request_path == "/mcp"
+        if request.method != "POST" or (request_path not in AI_PATHS and not is_mcp_post):
             return await call_next(request)
 
         try:
             shop_id, usage_date, denied_response = await run_in_threadpool(
                 _reserve_ai_quota_slot,
                 request.headers.get("authorization", ""),
-                request.url.path,
+                request_path,
             )
         except Exception:
             logger.exception("AI quota middleware failed")
