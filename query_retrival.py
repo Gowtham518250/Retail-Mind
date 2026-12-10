@@ -5055,11 +5055,11 @@ async def ask_query(
     # Check only the reliable KPI rules first. Avoid even the deterministic
     # planner/history work for a query that can be answered by a fixed SQL path.
     fast_result = None
-    can_use_fast_path = _can_useawait run_in_threadpool(_fast_business_query, query, date_scope)
+    can_use_fast_path = _can_use_fast_business_query(query, date_scope)
     # For translated questions, require the combined classifier to agree with
     # the deterministic KPI intent before using the no-LLM path.
     if translation_used:
-        can_use_fast_path = _can_use_translatedawait run_in_threadpool(_fast_business_query, 
+        can_use_fast_path = _can_use_translated_fast_business_query(
             query,
             date_scope,
             query_classification,
