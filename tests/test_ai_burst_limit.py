@@ -59,3 +59,19 @@ def test_burst_rejection_occurs_before_daily_quota_reservation(monkeypatch):
     assert db.execute_calls == []
     assert db.commit_count == 0
     assert db.closed is True
+
+
+
+def test_all_paid_ai_entrypoints_are_covered_by_daily_quota():
+    import subscription_quota_middleware as quota
+
+    expected = {
+        "/api/inventory/voice-billing/parse",
+        "/api/inventory/voice-billing/parse-audio",
+        "/askquery/transcribe",
+        "/askquery/translate-answer",
+        "/askquery/product-discovery",
+        "/api/agent/chat",
+        "/api/agent/voice",
+    }
+    assert expected.issubset(quota.AI_PATHS)
