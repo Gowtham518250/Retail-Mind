@@ -3174,22 +3174,89 @@ def _voice_billing_is_exact_family_alias(value: str, canonical_key: Optional[str
     )
 
 
+_VOICE_BILLING_IRREGULAR_PLURAL_SINGULARS = {
+    "children": "child", "men": "man", "women": "woman", "people": "person",
+    "mice": "mouse", "geese": "goose", "teeth": "tooth", "feet": "foot",
+    "knives": "knife", "wives": "wife", "lives": "life", "leaves": "leaf",
+    "loaves": "loaf", "wolves": "wolf", "shelves": "shelf", "halves": "half",
+    "calves": "calf", "thieves": "thief", "scarves": "scarf", "dwarves": "dwarf",
+    "buses": "bus", "tomatoes": "tomato", "potatoes": "potato", "heroes": "hero",
+    "echoes": "echo", "mangoes": "mango", "volcanoes": "volcano",
+    "tornadoes": "tornado", "mosquitoes": "mosquito",
+}
+_VOICE_BILLING_IE_PLURALS = {
+    # These are plurals of words ending in "ie", not consonant + "y".
+    "cookies", "movies", "brownies", "smoothies", "rookies", "zombies",
+    "genies", "collies", "hoodies", "freebies", "newbies", "selfies",
+    "pies", "ties", "fries", "lies", "dies",
+}
+_VOICE_BILLING_INVARIANT_PLURALS = {
+    "series", "species", "news", "status", "analysis", "basis", "crisis",
+    "axis", "asparagus", "mathematics",
+}
+
+
+def _voice_billing_singularize_english_token(token: str) -> str:
+    """Fold common English plurals conservatively without corrupting valid words."""
+    token = _voice_billing_normalize(str(token or "")).strip()
+    if not token or not token.isascii() or len(token) <= 3:
+        return token
+    if token in _VOICE_BILLING_INVARIANT_PLURALS:
+        return token
+    if token in _VOICE_BILLING_IRREGULAR_PLURAL_SINGULARS:
+        return _VOICE_BILLING_IRREGULAR_PLURAL_SINGULARS[token]
+    if token in _VOICE_BILLING_IE_PLURALS:
+        if token == "fries":
+            return "fry"
+        if token == "dies":
+            return "die"
+        return token[:-1]
+    if token.endswith("ies") and len(token) > 4:
+        return token[:-3] + "y"
+    if token.endswith(("ches", "shes", "xes", "zes", "sses")):
+        return token[:-2]
+    if token.endswith("oes") and len(token) > 4:
+        # Keep "shoes", "toes", "foes" as shoe/toe/foe; the common -oes
+        # product plurals above are handled by the explicit map.
+        return token[:-1]
+    if token.endswith("s") and not token.endswith(("ss", "us", "is")):
+        return token[:-1]
+    return token
+
+
 def _voice_billing_product_identity_tokens(value: str) -> set[str]:
-    """Return canonical identity tokens with conservative English plural folding."""
-    tokens = set(_voice_billing_normalize(str(value or "")).split())
-    result: set[str] = set()
-    for token in tokens:
-        if not token.isascii() or len(token) <= 3:
-            result.add(token)
-        elif token.endswith("ies") and len(token) > 4:
-            result.add(token[:-3] + "y")
-        elif token.endswith(("ches", "shes", "xes", "zes", "sses", "oes")):
-            result.add(token[:-2])
-        elif token.endswith("s") and not token.endswith(("ss", "us", "is")):
-            result.add(token[:-1])
-        else:
-            result.add(token)
-    return result
+    """Return identity tokens with conservative English plural normalization."""
+    return {
+        _voice_billing_singularize_english_token(token)
+        for token in _voice_billing_normalize(str(value or "")).split()
+        if token
+    }
+
+
+def _voice_billing_fold_phrase(value: str) -> str:
+    """Normalize a phrase and fold common English plurals without reordering words."""
+    return " ".join(
+        _voice_billing_singularize_english_token(token)
+        for token in _voice_billing_normalize(str(value or "")).split()
+        if token
+    )
+
+
+def _voice_billing_phrase_in_text(phrase: str, text: str) -> bool:
+    """Whole-word phrase containment that tolerates known singular/plural forms."""
+    folded_phrase = _voice_billing_fold_phrase(phrase)
+    folded_text = _voice_billing_fold_phrase(text)
+    return bool(folded_phrase) and f" {folded_phrase} " in f" {folded_text} "
+
+
+def _voice_billing_fold_token_set(tokens) -> set[str]:
+    """Fold token collections while preserving product identity words."""
+    folded: set[str] = set()
+    for value in tokens or ():
+        for token in _voice_billing_normalize(str(value or "")).split():
+            if token:
+                folded.add(_voice_billing_singularize_english_token(token))
+    return folded
 
 def _voice_billing_display_case_spoken_phrase(value: str) -> str:
     """Title-case plain lowercase words while preserving mixed-case brands."""
@@ -3218,9 +3285,21 @@ def _voice_billing_source_line_product_tokens(
         "ರೂಪಾಯಿಗಳು", "રૂપિયા", "রুপি", "টাকা",
     }
     product_tokens: list[str] = []
+    fraction_quantity_words = set(_VB_FRACTION_WORDS) | {"sawa"}
     for evidence in evidence_transcripts:
-        for raw_token in str(evidence or "").split():
-            normalized_tokens = _voice_billing_normalize(raw_token).split()
+        evidence_tokens = _voice_billing_normalize(str(evidence or "")).split()
+        for token_index, token in enumerate(evidence_tokens):
+            following = evidence_tokens[token_index + 1:token_index + 3]
+            unit_follows = bool(following and _vb_canonical_unit(following[0]) is not None)
+            if (
+                not unit_follows
+                and len(following) == 2
+                and following[0] in {"a", "an", "of"}
+            ):
+                unit_follows = _vb_canonical_unit(following[1]) is not None
+            if token in fraction_quantity_words and unit_follows:
+                continue
+            normalized_tokens = [token]
             for token in normalized_tokens:
                 if token in ignored or token in _VOICE_BILLING_NUMBER_WORDS or token in _VOICE_BILLING_SCALE_WORDS:
                     continue
@@ -4531,7 +4610,7 @@ async def parse_voice_billing(
             for field in ("product_name_local", "product_name_en", "product_name")
         ]
         local_name_is_spoken = any(
-            phrase and f" {phrase} " in f" {source_text} "
+            phrase and _voice_billing_phrase_in_text(phrase, source_text)
             for phrase in extracted_phrases
         )
         identity_evidence = _voice_billing_item_evidence_transcripts(
@@ -4567,14 +4646,14 @@ async def parse_voice_billing(
         if (
             source_phrase_is_english
             and proposed_tokens_before_repair
-            and proposed_tokens_before_repair.issubset(set(spoken_identity_tokens))
+            and _voice_billing_fold_token_set(proposed_tokens_before_repair).issubset(_voice_billing_fold_token_set(spoken_identity_tokens))
             and (
                 not local_tokens_before_repair
-                or local_tokens_before_repair.issubset(set(spoken_identity_tokens))
+                or _voice_billing_fold_token_set(local_tokens_before_repair).issubset(_voice_billing_fold_token_set(spoken_identity_tokens))
             )
             and (
-                proposed_tokens_before_repair != set(spoken_identity_tokens)
-                or local_tokens_before_repair != set(spoken_identity_tokens)
+                _voice_billing_fold_token_set(proposed_tokens_before_repair) != _voice_billing_fold_token_set(spoken_identity_tokens)
+                or _voice_billing_fold_token_set(local_tokens_before_repair) != _voice_billing_fold_token_set(spoken_identity_tokens)
             )
         ):
             # Keep spelling/casing from the source transcript. title() corrupts
@@ -4670,7 +4749,7 @@ async def parse_voice_billing(
         )
         source_phrase_not_preserved = bool(
             spoken_product_token_set
-            and not spoken_product_token_set.issubset(extracted_identity_tokens)
+            and not _voice_billing_fold_token_set(spoken_product_token_set).issubset(_voice_billing_fold_token_set(extracted_identity_tokens))
             and not exact_source_family_alias
         )
         if confidence_too_low:
@@ -4714,12 +4793,12 @@ async def parse_voice_billing(
         exact_name_matches = []
         proposed_key = _voice_billing_normalize(proposed_name)
         proposed_name_is_spoken = bool(
-            proposed_key and f" {proposed_key} " in f" {source_text} "
+            proposed_key and _voice_billing_phrase_in_text(proposed_key, source_text)
         )
         if local_name_is_spoken and proposed_name_is_spoken:
             exact_name_matches = [
                 candidate for candidate in products
-                if _voice_billing_normalize(str(candidate.product_name or "")) == proposed_key
+                if _voice_billing_fold_phrase(str(candidate.product_name or "")) == _voice_billing_fold_phrase(proposed_key)
             ]
         if (
             (resolution is None or resolution.status == "none")
@@ -4794,7 +4873,7 @@ async def parse_voice_billing(
             # phrase and require the owner to verify its translation.
             complete_proposed_name_spoken = bool(
                 proposed_key
-                and f" {proposed_key} " in f" {source_text} "
+                and _voice_billing_phrase_in_text(proposed_key, source_text)
             )
             unverified_localized_identity = bool(
                 display_language not in {"auto", "en"}
@@ -5094,8 +5173,18 @@ async def parse_voice_billing(
         explicit_rate = bool(re.search(
             r"(?:\bper\s*(?:kg|kilo(?:gram)?s?|g(?:m|ram)?s?|lit(?:re|er)s?|ml)\b|"
             r"/\s*(?:kg|kilo(?:gram)?s?|g(?:m|ram)?s?|lit(?:re|er)s?|ml)\b|"
-            r"\b(?:rate|each)\s+(?:per\s+)?(?:kg|kilo(?:gram)?s?|g(?:m|ram)?s?|lit(?:re|er)s?|ml)\b)",
+            r"\b(?:rate|each|apiece)\s+(?:per\s+)?(?:kg|kilo(?:gram)?s?|g(?:m|ram)?s?|lit(?:re|er)s?|ml)\b|"
+            # Telugu: ప్రతి కిలో, కిలోకి, కేజీకి, చొప్పున, ఒక్కొక్కటి.
+            r"ప్రతి\s*(?:కిలో|కేజీ|గ్రాము|గ్రాముకు|లీటరు|లీటర్)|"
+            r"(?:కిలో|కేజీ|గ్రాము|లీటరు|లీటర్)(?:కు|కి)\b|చొప్పున|ఒక్కొక్కటి|"
+            # Hindi/Marathi: प्रति किलो, किलो के हिसाब से, प्रत्येकी.
+            r"प्रति\s*(?:किलो|किलोग्राम|ग्राम|लीटर)|(?:किलो|किलोग्राम|ग्राम|लीटर)\s*के\s*हिसाब\s*से|प्रत्येकी|"
+            # Tamil/Kannada/Malayalam: per-each / per-unit expressions.
+            r"ஒவ்வொன்றுக்கும்|ஒன்றுக்கு|ஒவ்வொன்றாக|ಪ್ರತಿ|ಒಂದಕ್ಕೆ|ಪ್ರತಿಯೊಂದಕ್ಕೆ|ഓരോ|ഒന്നിന്|ഓരോന്നിനും|"
+            # Gujarati/Bengali: per-item/per-unit expressions.
+            r"દરેક|પ્રતિ|દરેકને|প্রতি|প্রত্যেক|প্রতিটা)",
             price_context,
+            flags=re.IGNORECASE,
         ))
         if quantity == Decimal("1") and normalized_spoken_unit not in weighted_units and kind == "line_total":
             # For a single count-based item, per-unit price and line total are
