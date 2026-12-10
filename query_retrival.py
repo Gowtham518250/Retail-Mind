@@ -2109,7 +2109,9 @@ def _fast_top_product_quantity_query(
 
     Completed invoice lines are canonical. Legacy sales rows are consulted only
     when the selected period contains no completed invoice lines, preventing
-    duplicate counting across the two storage paths.
+    duplicate counting across the two storage paths. Products are grouped by
+    normalized display name; separate SKUs with identical names therefore share
+    one total, while pack sizes remain distinct only when named in that display text.
     """
     normalized = re.sub(r"\s+", " ", (query or "").casefold()).strip()
     has_product = bool(re.search(r"\b(products?|items?)\b", normalized))
@@ -2118,21 +2120,22 @@ def _fast_top_product_quantity_query(
         r"\b(most|highest|top|best|maximum|max(?:imum)?|greatest|largest)\b",
         normalized,
     ))
-    # Monetary rankings have a separate handler. Do not reinterpret revenue,
-    # turnover, profit or price as units sold.
+    # Monetary rankings have a separate handler. Do not reinterpret cost,
+    # price, revenue, or other value-based rankings as units sold.
     asks_money = bool(re.search(
-        r"\b(revenue|turnover|earnings?|income|amount|money|value|profit|margin|price)\b|₹|\binr\b|\brs\.?\b",
+        r"\b(revenue|turnover|earnings?|income|amount|money|value|profit|margin|price|cost|costly|expensive|cheapest|cheaper|priciest)\b|₹|\binr\b|\brs\.?\b",
         normalized,
     ))
-    # This handler only answers a whole-shop maximum-with-ties question. It
-    # must not silently ignore dimensions or truncate an explicit top-N request.
+    # This handler only answers a singular whole-shop maximum-with-ties
+    # question. It must not truncate a ranked list or a top-N request.
+    number_words = r"one|two|three|four|five|six|seven|eight|nine|ten"
     asks_top_n = bool(
-        re.search(r"\b(?:top|first|bottom|last)\s+\d+\b", normalized)
-        or re.search(
-            r"\b(?:top|first|bottom|last)\s+(?:one|two|three|four|five|six|seven|eight|nine|ten)\b",
-            normalized,
-        )
-        or re.search(r"\b\d+\s+(?:most|highest|top|best|greatest)\b", normalized)
+        re.search(rf"\b(?:top|best|first|bottom|last)\s+(?:\d+|{number_words})\b", normalized)
+        or re.search(rf"\b(?:\d+|{number_words})\s+(?:most|highest|top|best|greatest)\b", normalized)
+    )
+    asks_plural_or_list = bool(
+        re.search(r"\b(?:products|items)\b", normalized)
+        or re.search(r"\b(?:list|listing|rank|ranking|ranked|compare|comparison)\b", normalized)
     )
     has_unsupported_scope = bool(
         re.search(
@@ -2144,7 +2147,13 @@ def _fast_top_product_quantity_query(
         or re.search(r"\b(?:sold|sales?)\s+to\b", normalized)
         or re.search(r"\b(?:by|within|under)\s+(?:the\s+)?(?:category|branch|customer|supplier)\b", normalized)
     )
-    if not (has_product and has_sale and has_rank) or asks_money or asks_top_n or has_unsupported_scope:
+    if (
+        not (has_product and has_sale and has_rank)
+        or asks_money
+        or asks_top_n
+        or asks_plural_or_list
+        or has_unsupported_scope
+    ):
         return None
 
     date_scope = date_scope or {
@@ -4638,8 +4647,17 @@ async def ask_query_product_discovery(
     }
 
 
+def _run_query_sync(func, *args, **kwargs):
+    """Run synchronous query work inline in the sync FastAPI worker.
+
+    Keeping one request-scoped SQLAlchemy Session inside this worker avoids
+    handing the same Session to separate run_in_threadpool tasks.
+    """
+    return func(*args, **kwargs)
+
+
 @app.post("/askquery")
-async def ask_query(
+def ask_query(
     query: str = Form(...),
     language_code: str = Form("en"),
     db: Session = Depends(get_db),
@@ -4660,7 +4678,7 @@ async def ask_query(
     # Resolve names from this authenticated shop before planning, for both English
     # and translated questions. The vocabulary is bounded and typed; it is never
     # shared across owners or used as an authorization source.
-    shop_entity_vocabulary = await run_in_threadpool(_load_shop_entity_vocabulary, db, user_id)
+    shop_entity_vocabulary = _run_query_sync(_load_shop_entity_vocabulary, db, user_id)
     shop_vocabulary = tuple(
         name for values in shop_entity_vocabulary.values() for name in values
     )
@@ -4668,7 +4686,7 @@ async def ask_query(
     if translation_used:
         vocabulary_token = _QUERY_SHOP_VOCABULARY.set(shop_vocabulary)
         try:
-            translated = await run_in_threadpool(_translate_query_and_classify, query, language_code)
+            translated = _run_query_sync(_translate_query_and_classify, query, language_code)
         finally:
             _QUERY_SHOP_VOCABULARY.reset(vocabulary_token)
         query = translated["english_query"]
@@ -4746,13 +4764,13 @@ async def ask_query(
     # If the question explicitly asks about both days, return two separate figures.
     # _resolve_explicit_date_scope intentionally resolves one date; it must not
     # accidentally reduce "yesterday and today" to today's value only.
-    day_comparison_result = await run_in_threadpool(_fast_sales_day_comparison_query, query, db, user_id)
+    day_comparison_result = _run_query_sync(_fast_sales_day_comparison_query, query, db, user_id)
     if day_comparison_result is not None:
         print(
             "ASKQUERY PATH=FAST_DAY_COMPARISON "
             f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
         )
-        await run_in_threadpool(_persist_query_history, 
+        _run_query_sync(_persist_query_history, 
             db=db,
             user_id=user_id,
             question=original_query,
@@ -4783,7 +4801,7 @@ async def ask_query(
         for item in resolved_shop_entities
         if item.get("type") == "product" and item.get("name")
     ]
-    product_sales_history_result = await run_in_threadpool(_fast_product_sales_history_query, 
+    product_sales_history_result = _run_query_sync(_fast_product_sales_history_query, 
         query,
         db,
         user_id,
@@ -4795,7 +4813,7 @@ async def ask_query(
             "ASKQUERY PATH=FAST_PRODUCT_SALES_HISTORY "
             f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
         )
-        await run_in_threadpool(_persist_query_history, 
+        _run_query_sync(_persist_query_history, 
             db=db,
             user_id=user_id,
             question=original_query,
@@ -4822,13 +4840,13 @@ async def ask_query(
     # Ranked revenue questions must run before generic product listing and
     # generic total-sales matching, otherwise "highest revenue product" can
     # incorrectly return the overall shop sales total.
-    top_product_result = await run_in_threadpool(_fast_top_product_revenue_query, query, db, user_id, date_scope)
+    top_product_result = _run_query_sync(_fast_top_product_revenue_query, query, db, user_id, date_scope)
     if top_product_result is not None:
         print(
             "ASKQUERY PATH=FAST_TOP_PRODUCT_REVENUE "
             f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
         )
-        await run_in_threadpool(_persist_query_history, 
+        _run_query_sync(_persist_query_history, 
             db=db,
             user_id=user_id,
             question=original_query,
@@ -4854,7 +4872,7 @@ async def ask_query(
     # A plain "most sold" question means units/quantity, not revenue.
     # Resolve it directly from invoice line quantities before generic product
     # listing or LLM SQL generation can choose the wrong source or metric.
-    top_quantity_result = await run_in_threadpool(
+    top_quantity_result = _run_query_sync(
         _fast_top_product_quantity_query, query, db, user_id, date_scope
     )
     if top_quantity_result is not None:
@@ -4862,7 +4880,7 @@ async def ask_query(
             "ASKQUERY PATH=FAST_TOP_PRODUCT_QUANTITY "
             f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
         )
-        await run_in_threadpool(
+        _run_query_sync(
             _persist_query_history,
             db=db,
             user_id=user_id,
@@ -4889,13 +4907,13 @@ async def ask_query(
     # Product-list questions are answered directly from invoice lines. This is
     # the canonical source for completed sales and avoids unnecessary RAG/SQL LLM
     # calls (important for translated voice questions as well).
-    sold_products_result = await run_in_threadpool(_fast_sold_products_query, query, db, user_id, date_scope)
+    sold_products_result = _run_query_sync(_fast_sold_products_query, query, db, user_id, date_scope)
     if sold_products_result is not None:
         print(
             "ASKQUERY PATH=FAST_SOLD_PRODUCTS "
             f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
         )
-        await run_in_threadpool(_persist_query_history, 
+        _run_query_sync(_persist_query_history, 
             db=db,
             user_id=user_id,
             question=original_query,
@@ -4918,13 +4936,13 @@ async def ask_query(
             "has_more": False,
         }
 
-    low_stock_result = await run_in_threadpool(_fast_low_stock_query, query, db, user_id)
+    low_stock_result = _run_query_sync(_fast_low_stock_query, query, db, user_id)
     if low_stock_result is not None:
         print(
             "ASKQUERY PATH=FAST_LOW_STOCK "
             f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
         )
-        await run_in_threadpool(_persist_query_history, 
+        _run_query_sync(_persist_query_history, 
             db=db,
             user_id=user_id,
             question=original_query,
@@ -4949,13 +4967,13 @@ async def ask_query(
 
     # Financial totals and worker-pay questions use data-grounded deterministic
     # handlers; never ask the SQL-generating model to infer these formulas.
-    profit_result = await run_in_threadpool(_fast_profit_query, query, db, user_id, date_scope)
+    profit_result = _run_query_sync(_fast_profit_query, query, db, user_id, date_scope)
     if profit_result is not None:
         print(
             "ASKQUERY PATH=FAST_PROFIT "
             f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
         )
-        await run_in_threadpool(_persist_query_history, db=db, user_id=user_id, question=original_query,
+        _run_query_sync(_persist_query_history, db=db, user_id=user_id, question=original_query,
                                answer=profit_result["answer"], result_count=len(profit_result["results"]))
         return {
             "query_engine_version": QUERY_ENGINE_VERSION,
@@ -4973,13 +4991,13 @@ async def ask_query(
             "has_more": False,
         }
 
-    worker_pay_result = await run_in_threadpool(_fast_worker_payroll_query, query, db, user_id, date_scope)
+    worker_pay_result = _run_query_sync(_fast_worker_payroll_query, query, db, user_id, date_scope)
     if worker_pay_result is not None:
         print(
             "ASKQUERY PATH=FAST_WORKER_PAYROLL "
             f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
         )
-        await run_in_threadpool(_persist_query_history, db=db, user_id=user_id, question=original_query,
+        _run_query_sync(_persist_query_history, db=db, user_id=user_id, question=original_query,
                                answer=worker_pay_result["answer"], result_count=len(worker_pay_result["results"]))
         return {
             "query_engine_version": QUERY_ENGINE_VERSION,
@@ -4999,13 +5017,13 @@ async def ask_query(
 
     # Payment discrepancies have a canonical definition in the ledger:
     # an invoice is overpaid only when recorded payments exceed its total.
-    overpayment_result = await run_in_threadpool(_fast_overpayment_query, query, db, user_id, date_scope)
+    overpayment_result = _run_query_sync(_fast_overpayment_query, query, db, user_id, date_scope)
     if overpayment_result is not None:
         print(
             "ASKQUERY PATH=FAST_OVERPAYMENTS "
             f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
         )
-        await run_in_threadpool(_persist_query_history, 
+        _run_query_sync(_persist_query_history, 
             db=db,
             user_id=user_id,
             question=original_query,
@@ -5032,13 +5050,13 @@ async def ask_query(
     # This prevents the text-to-SQL model from returning customer-only columns
     # when the question requires invoice details, and avoids unnecessary RAG/LLM
     # work for these known business operations.
-    receivables_result = await run_in_threadpool(_fast_receivables_query, query, db, user_id, date_scope)
+    receivables_result = _run_query_sync(_fast_receivables_query, query, db, user_id, date_scope)
     if receivables_result is not None:
         print(
             "ASKQUERY PATH=FAST_RECEIVABLES "
             f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
         )
-        await run_in_threadpool(_persist_query_history, 
+        _run_query_sync(_persist_query_history, 
             db=db,
             user_id=user_id,
             question=original_query,
@@ -5079,13 +5097,13 @@ async def ask_query(
         f"fast_path_eligible={str(can_use_fast_path).lower()}"
     )
     if can_use_fast_path:
-        fast_result = await run_in_threadpool(_fast_business_query, query, db, user_id, date_scope)
+        fast_result = _run_query_sync(_fast_business_query, query, db, user_id, date_scope)
     if fast_result is not None:
         print(
             "ASKQUERY PATH=FAST_KPI "
             f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
         )
-        await run_in_threadpool(_persist_query_history, 
+        _run_query_sync(_persist_query_history, 
             db=db,
             user_id=user_id,
             question=original_query,
@@ -5145,7 +5163,7 @@ async def ask_query(
     print("QUERY:", query)
 
     retrieval_started = time.perf_counter()
-    answer = list(await run_in_threadpool(_cached_schema_search, canonical_schema_query(query)))
+    answer = list(_run_query_sync(_cached_schema_search, canonical_schema_query(query)))
     retrieval_ms = (time.perf_counter() - retrieval_started) * 1000
 
     table_paths = []
@@ -5451,7 +5469,7 @@ async def ask_query(
             or os.getenv("GROQ_MODEL")
             or "openai/gpt-oss-120b"
         )
-        generated_text = await run_in_threadpool(
+        generated_text = _run_query_sync(
             _generate_sql_with_groq,
             formatted_prompt,
             sql_model,
@@ -5720,7 +5738,7 @@ async def ask_query(
     # schema, tenant scope and app-resolved date scope before it is executed.
     sql_review_ms = 0.0
     sql_review_started = time.perf_counter()
-    reviewed_sql = await run_in_threadpool(
+    reviewed_sql = _run_query_sync(
         _review_generated_sql_with_groq,
         question=query,
         generated_sql=sql,
@@ -5740,7 +5758,7 @@ async def ask_query(
     calls_before_review = int(translation_used) + int(translation_used_verifier) + 1
     if reviewed_sql is None and calls_before_review <= 1:
         print("ASKQUERY SQL_REVIEW recovery=attempt reason=review_rejected")
-        retry_sql = await run_in_threadpool(
+        retry_sql = _run_query_sync(
             _repair_failed_sql_with_groq,
             question=query,
             failed_sql=sql,
@@ -5752,7 +5770,7 @@ async def ask_query(
             and _sql_preserves_resolved_date_scope(retry_sql, date_scope)
         ):
             retry_review_started = time.perf_counter()
-            retry_review = await run_in_threadpool(
+            retry_review = _run_query_sync(
                 _review_generated_sql_with_groq,
                 question=query,
                 generated_sql=retry_sql,
@@ -5809,7 +5827,7 @@ async def ask_query(
     db_started = time.perf_counter()
     try:
         business_date, previous_business_date = _business_dates()
-        rows = await run_in_threadpool(
+        rows = _run_query_sync(
             _execute_query_rows, db, sql,
             {
                 "user_id": user_id,
@@ -5836,7 +5854,7 @@ async def ask_query(
             print("ASKQUERY SQL_REPAIR outcome=skipped reason=call_budget_exhausted")
             retry_sql = None
         else:
-            retry_sql = await run_in_threadpool(
+            retry_sql = _run_query_sync(
                 _repair_failed_sql_with_groq,
                 question=query,
                 failed_sql=sql,
@@ -5853,7 +5871,7 @@ async def ask_query(
         if retry_sql:
             try:
                 business_date, previous_business_date = _business_dates()
-                rows = await run_in_threadpool(
+                rows = _run_query_sync(
                     _execute_query_rows, db, retry_sql,
                     {
                         "user_id": user_id,
@@ -5884,7 +5902,7 @@ async def ask_query(
 
     answer_text = format_query_answer(encoded_rows, query_plan, sql)
 
-    await run_in_threadpool(_persist_query_history, 
+    _run_query_sync(_persist_query_history, 
         db=db,
         user_id=user_id,
         question=original_query,
