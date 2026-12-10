@@ -3892,7 +3892,10 @@ def _voice_billing_item_evidence_transcripts(
             normalized_segment = _voice_billing_normalize(segment)
             if not normalized_segment:
                 continue
-            matched_rows = []
+            # Match each transcript segment to its most specific product phrase.
+            # "Basmati Rice" also contains the generic phrase "Rice"; that must
+            # not make the Basmati line ambiguous or steal its price evidence.
+            match_specificity: dict[int, tuple[int, int]] = {}
             for row_index, row in enumerate(rows):
                 if not isinstance(row, dict):
                     continue
@@ -3906,11 +3909,21 @@ def _voice_billing_item_evidence_transcripts(
                         phrase = _voice_billing_normalize(str(value or ""))
                         if phrase and phrase not in phrases:
                             phrases.append(phrase)
-                if any(f" {phrase} " in f" {normalized_segment} " for phrase in phrases):
-                    matched_rows.append(row_index)
-            # A line containing multiple product anchors is not safely separable.
-            if matched_rows == [current_index]:
-                current_segments.append(segment.strip())
+                matched_specificities = [
+                    (len(phrase.split()), len(phrase))
+                    for phrase in phrases
+                    if f" {phrase} " in f" {normalized_segment} "
+                ]
+                if matched_specificities:
+                    match_specificity[row_index] = max(matched_specificities)
+            if match_specificity:
+                best_specificity = max(match_specificity.values())
+                best_rows = [
+                    row_index for row_index, specificity in match_specificity.items()
+                    if specificity == best_specificity
+                ]
+                if best_rows == [current_index]:
+                    current_segments.append(segment.strip())
 
         if len(current_segments) == 1:
             evidence.append(current_segments[0])
@@ -4818,19 +4831,45 @@ async def parse_voice_billing(
                 source_transcript,
                 flags=re.IGNORECASE,
             )
-            local_anchors = [
-                _voice_billing_normalize(str(raw.get(field) or ""))
-                for field in ("product_name_local", "product_name_en", "product_name")
-            ]
-            local_anchors = [anchor for anchor in local_anchors if anchor]
-            for anchor in local_anchors:
-                matches = [
-                    segment.strip() for segment in source_segments
-                    if f" {anchor} " in f" {_voice_billing_normalize(segment)} "
-                ]
-                if len(matches) == 1:
-                    item_evidence_transcripts = (matches[0],)
-                    break
+            current_raw_index = next(
+                (index for index, row in enumerate(raw_items[:30]) if row is raw),
+                None,
+            )
+            if current_raw_index is not None:
+                uniquely_matched_segments = []
+                for segment in source_segments:
+                    normalized_segment = _voice_billing_normalize(segment)
+                    row_specificity: dict[int, tuple[int, int]] = {}
+                    for row_index, row in enumerate(raw_items[:30]):
+                        if not isinstance(row, dict):
+                            continue
+                        phrases = []
+                        for field in ("product_name_local", "product_name_en", "product_name"):
+                            phrase = _voice_billing_normalize(str(row.get(field) or ""))
+                            if phrase and phrase not in phrases:
+                                phrases.append(phrase)
+                        if row_index == current_raw_index and product is not None:
+                            for value in (getattr(product, "product_name", ""),):
+                                phrase = _voice_billing_normalize(str(value or ""))
+                                if phrase and phrase not in phrases:
+                                    phrases.append(phrase)
+                        found = [
+                            (len(phrase.split()), len(phrase))
+                            for phrase in phrases
+                            if f" {phrase} " in f" {normalized_segment} "
+                        ]
+                        if found:
+                            row_specificity[row_index] = max(found)
+                    if row_specificity:
+                        best = max(row_specificity.values())
+                        winners = [
+                            row_index for row_index, specificity in row_specificity.items()
+                            if specificity == best
+                        ]
+                        if winners == [current_raw_index]:
+                            uniquely_matched_segments.append(segment.strip())
+                if len(uniquely_matched_segments) == 1:
+                    item_evidence_transcripts = (uniquely_matched_segments[0],)
         spoken_unit = re.sub(r"\s+", " ", str(raw.get("spoken_unit") or "")).strip()[:20]
         # Recover an omitted unit only from this product's isolated transcript
         # segment; never borrow a unit from another item in a multi-product utterance.
@@ -5000,6 +5039,27 @@ async def parse_voice_billing(
         spoken_amount_value = _voice_billing_parse_model_decimal(
             spoken_amount, currency=True
         )
+        price_amount_recovered = False
+        if spoken_amount_value is None and spoken_price_evidence:
+            # The original, item-isolated speech is authoritative for numeric
+            # values. Recover a missing model field only when every usable
+            # evidence window yields the same single amount; never guess across
+            # two different amounts or across adjacent product lines.
+            recovered_amounts = []
+            for evidence in price_evidence_transcripts:
+                parsed_amount = _voice_billing_parse_model_decimal(
+                    evidence, currency=True
+                )
+                if (
+                    parsed_amount is not None
+                    and parsed_amount.is_finite()
+                    and Decimal("0") < parsed_amount <= Decimal("100000000")
+                ):
+                    recovered_amounts.append(parsed_amount)
+            distinct_recovered_amounts = set(recovered_amounts)
+            if len(distinct_recovered_amounts) == 1:
+                spoken_amount_value = distinct_recovered_amounts.pop()
+                price_amount_recovered = True
 
         price_role_inferred = False
         kind = str(raw.get("spoken_price_kind") or "none").strip().lower()
@@ -5088,7 +5148,7 @@ async def parse_voice_billing(
             )
             for evidence in price_evidence_transcripts
         )
-        if kind in {"unit", "line_total"}:
+        if kind in {"unit", "line_total", "ambiguous"} and spoken_amount_value is not None:
             try:
                 reported_price = spoken_amount_value
                 price_grounded = (
@@ -5103,24 +5163,40 @@ async def parse_voice_billing(
                 )
             except (InvalidOperation, TypeError, ValueError):
                 price_grounded = False
-            if not price_grounded:
-                try:
-                    reported_price_for_role = spoken_amount_value
-                except (InvalidOperation, TypeError, ValueError):
-                    reported_price_for_role = None
+            if not price_grounded and kind in {"unit", "line_total"}:
                 if spoken_price_evidence or (
-                    reported_price_for_role is not None
-                    and reported_price_for_role != spoken_quantity
+                    reported_price is not None and reported_price != spoken_quantity
                 ):
-                    # There was a separate spoken amount, or the model invented
-                    # one that cannot be grounded. Require correction instead of
-                    # substituting a catalogue price.
+                    # A separate spoken amount exists but does not match the
+                    # model amount. Do not silently substitute a catalog price.
                     kind = "ambiguous"
                 else:
-                    # The model reused the quantity as the price (e.g. "2 kg rice").
-                    # No separate selling price was spoken, so the known catalogue
-                    # price may be used as the default draft price.
                     kind = "none"
+
+        if price_amount_recovered and price_grounded:
+            # Match the extraction contract on price-role semantics. With a
+            # quantity of one, unit price and line total are numerically equal.
+            # For weighted/volume goods a bare trailing amount is a line total
+            # unless the speaker explicitly says a rate; count shorthand is per
+            # unit unless the speaker explicitly says "total".
+            if quantity == Decimal("1"):
+                kind = "unit"
+            elif explicit_rate:
+                kind = "unit"
+            elif explicit_line_total or normalized_spoken_unit in weighted_units:
+                kind = "line_total"
+            elif not normalized_spoken_unit or not unit_mismatch:
+                kind = "unit"
+
+        if (
+            kind == "ambiguous"
+            and price_grounded
+            and spoken_amount_value is not None
+            and quantity == Decimal("1")
+        ):
+            # At quantity one, the same spoken amount is both the line total
+            # and the per-unit amount. Keep it rather than displaying ₹0.
+            kind = "unit"
 
         catalog_price = Decimal(str(product.unit_price or 0)) if product is not None else Decimal("0")
         unit_price = catalog_price if catalog_price > 0 else Decimal("0")
@@ -5321,6 +5397,13 @@ async def parse_voice_billing(
             ),
             "quantity": float(quantity),
             "unit_price": float(unit_price.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
+            "spoken_price_amount": (
+                float(spoken_amount_value)
+                if spoken_amount_value is not None and spoken_amount_value.is_finite()
+                else None
+            ),
+            "spoken_price_kind": kind,
+            "price_amount_recovered": price_amount_recovered,
             "price_source": price_source,
             "price_missing": price_missing,
             "catalog_matched": bool(catalog_matched and verified_catalog_identity),
