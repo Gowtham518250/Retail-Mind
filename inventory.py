@@ -5872,7 +5872,10 @@ async def parse_voice_billing_audio(
     db: Session = Depends(get_db),
 ):
     """Transcribe with Saaras v4, cross-check English translation, then run the item LLM."""
-    language_code = (language_code or "auto").strip().lower()
+    language_code = (language_code or "auto").strip().lower().replace("_", "-")
+    # Preserve the legacy UI/API alias while using the canonical BCP-47 base code.
+    if language_code == "english":
+        language_code = "en"
     allowed_language_codes = {
         "auto", "und", "en", "en-in", "hi", "hi-in", "te", "te-in",
         "ta", "ta-in", "kn", "kn-in", "ml", "ml-in", "mr", "mr-in",
