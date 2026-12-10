@@ -271,23 +271,12 @@ def _is_safe_read_only_tenant_select(sql: str, question: str | None = None) -> b
                 if str(table.name or "").strip()
             }
             has_legacy_sales = "sales" in referenced_tables
-            # A few intentionally supported, canonical sales handlers read the
-            # legacy table only as a fallback when no qualifying invoice rows exist.
-            # Permit those guarded CTE shapes, but reject a legacy-sales-only query
-            # for an ordinary sales question.
-            normalized_sql = re.sub(r"\s+", " ", str(sql or "").casefold())
-            safe_invoice_fallback = (
-                {"invoices", "sales"} <= referenced_tables
-                and "invoice_rows" in normalized_sql
-                and "sales_rows" in normalized_sql
-                and "case when" in normalized_sql
-                and "else sales_rows." in normalized_sql
-            ) or (
-                {"invoices", "invoice_line_items", "sales"} <= referenced_tables
-                and "invoice_product_units" in normalized_sql
-                and "not exists (select 1 from invoice_product_units)" in normalized_sql
-            )
-            if has_legacy_sales and not safe_invoice_fallback:
+            # LLM-generated SQL is never allowed to choose the legacy sales table
+            # for ordinary reporting. Textual CTE/CASE patterns cannot prove that
+            # invoices take precedence: both CASE branches could return legacy data.
+            # Deterministic invoice-first handlers execute their own fixed SQL before
+            # this LLM gate; raw legacy reports require explicit user wording.
+            if has_legacy_sales:
                 is_valid = False
                 reason = "legacy_sales_table_not_explicitly_requested"
         except Exception:
@@ -2135,7 +2124,27 @@ def _fast_top_product_quantity_query(
         r"\b(revenue|turnover|earnings?|income|amount|money|value|profit|margin|price)\b|₹|\binr\b|\brs\.?\b",
         normalized,
     ))
-    if not (has_product and has_sale and has_rank) or asks_money:
+    # This handler only answers a whole-shop maximum-with-ties question. It
+    # must not silently ignore dimensions or truncate an explicit top-N request.
+    asks_top_n = bool(
+        re.search(r"\b(?:top|first|bottom|last)\s+\d+\b", normalized)
+        or re.search(
+            r"\b(?:top|first|bottom|last)\s+(?:one|two|three|four|five|six|seven|eight|nine|ten)\b",
+            normalized,
+        )
+        or re.search(r"\b\d+\s+(?:most|highest|top|best|greatest)\b", normalized)
+    )
+    has_unsupported_scope = bool(
+        re.search(
+            r"\b(customer|customers|client|clients|buyer|buyers|supplier|suppliers|"
+            r"category|categories|branch|branches|location|cashier|worker|workers|"
+            r"employee|employees|staff)\b",
+            normalized,
+        )
+        or re.search(r"\b(?:sold|sales?)\s+to\b", normalized)
+        or re.search(r"\b(?:by|within|under)\s+(?:the\s+)?(?:category|branch|customer|supplier)\b", normalized)
+    )
+    if not (has_product and has_sale and has_rank) or asks_money or asks_top_n or has_unsupported_scope:
         return None
 
     date_scope = date_scope or {
