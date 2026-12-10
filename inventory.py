@@ -3289,13 +3289,28 @@ def _voice_billing_source_line_product_tokens(
     fraction_quantity_words = set(_VB_FRACTION_WORDS) | {"sawa"}
     for evidence in evidence_transcripts:
         raw_tokens = str(evidence or "").split()
-        token_pairs = [
-            (token, raw_token)
-            for raw_token in raw_tokens
-            for token in _voice_billing_normalize(raw_token).split()
-        ]
-        evidence_tokens = [token for token, _raw_token in token_pairs]
-        for token_index, (token, raw_token) in enumerate(token_pairs):
+        token_pairs = []
+        for raw_token in raw_tokens:
+            normalized_parts = _voice_billing_normalize(raw_token).split()
+            # Preserve one raw spelling per normalized subtoken. Hyphenated
+            # compounds such as Coca-Cola normalize to two words; applying the
+            # full raw spelling to each word would produce "CocaCola CocaCola".
+            raw_parts = []
+            current_part = []
+            for char in raw_token:
+                if unicodedata.category(char)[0] in {"L", "M", "N"}:
+                    current_part.append(char)
+                elif current_part:
+                    raw_parts.append("".join(current_part))
+                    current_part = []
+            if current_part:
+                raw_parts.append("".join(current_part))
+            token_pairs.extend(
+                (token, raw_token, index, raw_parts, len(normalized_parts))
+                for index, token in enumerate(normalized_parts)
+            )
+        evidence_tokens = [token for token, *_rest in token_pairs]
+        for token_index, (token, raw_token, raw_part_index, raw_parts, normalized_part_count) in enumerate(token_pairs):
             following = evidence_tokens[token_index + 1:token_index + 3]
             unit_follows = bool(following and _vb_canonical_unit(following[0]) is not None)
             if (
@@ -3306,32 +3321,29 @@ def _voice_billing_source_line_product_tokens(
                 unit_follows = _vb_canonical_unit(following[1]) is not None
             if token in fraction_quantity_words and unit_follows:
                 continue
-            normalized_tokens = [token]
-            for token in normalized_tokens:
-                if token in ignored or token in _VOICE_BILLING_NUMBER_WORDS or token in _VOICE_BILLING_SCALE_WORDS:
-                    continue
-                if re.fullmatch(r"[₹$]?\d+(?:[.,]\d+)?", token):
-                    continue
-                # Speech recognizers often attach units to quantities (500g, 1.5l).
-                # These are sale quantities, not product-name modifiers.
-                if re.fullmatch(
-                    r"\d+(?:\.\d+)?(?:kg|kgs|g|gm|gms|gram|grams|ml|l|lt|ltr|ltrs|"
-                    r"litre|liter|litres|liters|pc|pcs|piece|pieces|packet|packets|"
-                    r"bottle|bottles|box|boxes)",
-                    token,
-                ):
-                    continue
-                if _vb_canonical_unit(token) is not None:
-                    continue
-                display_token = token
-                if preserve_case and len(normalized_tokens) == 1:
-                    source_spelling = "".join(
-                        char for char in raw_token
-                        if unicodedata.category(char)[0] in {"L", "M", "N"}
-                    )
-                    if source_spelling:
-                        display_token = source_spelling
-                product_tokens.append(display_token)
+            if token in ignored or token in _VOICE_BILLING_NUMBER_WORDS or token in _VOICE_BILLING_SCALE_WORDS:
+                continue
+            if re.fullmatch(r"[₹$]?\d+(?:[.,]\d+)?", token):
+                continue
+            # Speech recognizers often attach units to quantities (500g, 1.5l).
+            # These are sale quantities, not product-name modifiers.
+            if re.fullmatch(
+                r"\d+(?:\.\d+)?(?:kg|kgs|g|gm|gms|gram|grams|ml|l|lt|ltr|ltrs|"
+                r"litre|liter|litres|liters|pc|pcs|piece|pieces|packet|packets|"
+                r"bottle|bottles|box|boxes)",
+                token,
+            ):
+                continue
+            if _vb_canonical_unit(token) is not None:
+                continue
+            display_token = token
+            if (
+                preserve_case
+                and len(raw_parts) == normalized_part_count
+                and raw_part_index < len(raw_parts)
+            ):
+                display_token = raw_parts[raw_part_index]
+            product_tokens.append(display_token)
     return tuple(product_tokens)
 
 def _voice_billing_source_line_is_exact_family_alias(
@@ -3862,6 +3874,71 @@ def _voice_billing_canonical_unit_label(value: str) -> str:
     if info.dimension == "count":
         return "dozen" if info.factor == 12 else "pcs"
     return info.name[:20]
+
+
+def _voice_billing_has_explicit_rate_cue(
+    raw_item: dict,
+    product: Optional[Product],
+    evidence_transcripts: tuple[str, ...] | list[str],
+) -> bool:
+    """Detect complete per-unit markers outside the spoken product-name span.
+
+    Indic scripts do not have the same word-boundary behavior as ASCII. A bare
+    prefix such as Telugu "ప్రతి" must not be accepted inside the product name
+    "ప్రతిభ". Mask exact product-name anchors first, then require complete token
+    edges for every language's rate markers.
+    """
+    anchor_values = [
+        raw_item.get("product_name_en"),
+        raw_item.get("product_name_local"),
+        raw_item.get("product_name"),
+        getattr(product, "product_name", None) if product is not None else None,
+        getattr(product, "sku", None) if product is not None else None,
+    ]
+    rate_pattern = re.compile(
+        r"(?:"
+        r"(?<![\w])per\s*(?:kg|kilo(?:gram)?s?|g(?:m|ram)?s?|lit(?:re|er)s?|ml)(?![\w])|"
+        r"(?<![\w])/\s*(?:kg|kilo(?:gram)?s?|g(?:m|ram)?s?|lit(?:re|er)s?|ml)(?![\w])|"
+        r"(?<![\w])(?:rate|each|apiece)(?![\w])|"
+        r"(?<![\w])per\s+(?:item|piece|unit|egg|soap|biscuit|packet|bottle)(?![\w])|"
+        r"(?<![\w])(?:rate|each|apiece)\s+(?:per\s+)?(?:kg|kilo(?:gram)?s?|g(?:m|ram)?s?|lit(?:re|er)s?|ml)(?![\w])|"
+        r"(?<![\w])ప్రతి(?:\s*(?:ఒక్కటి|ఒక్కొక్కటి|కిలో|కేజీ|గ్రాము|గ్రాముకు|లీటరు|లీటర్))?(?![\w])|"
+        r"(?<![\w])(?:కిలో|కేజీ|గ్రాము|లీటరు|లీటర్)(?:కు|కి)(?![\w])|"
+        r"(?<![\w])(?:చొప్పున|ఒక్కొక్కటి)(?![\w])|"
+        r"(?<![\w])प्रति(?:\s*(?:किलो|किलोग्राम|ग्राम|लीटर|वस्तु|नग|एक))?(?![\w])|"
+        r"(?<![\w])(?:प्रत्येक|प्रत्येकी)(?![\w])|"
+        r"(?<![\w])(?:किलो|किलोग्राम|ग्राम|लीटर)\s*के\s*हिसाब\s*से(?![\w])|"
+        r"(?<![\w])एक-एक(?![\w])|"
+        r"(?<![\w])(?:ஒவ்வொன்றுக்கும்|ஒன்றுக்கு|ஒவ்வொன்றாக|ஒவ்வொரு)(?![\w])|"
+        r"(?<![\w])(?:ಪ್ರತಿ|ಪ್ರತಿಯೊಂದು|ಪ್ರತಿಯೊಂದಕ್ಕೆ|ಒಂದಕ್ಕೆ|ಒಂದೊಂದು)(?![\w])|"
+        r"(?<![\w])(?:ഓരോ|ഒന്നിന്|ഓരോന്നിനും)(?![\w])|"
+        r"(?<![\w])(?:દરેક|પ્રતિ|દરેકને|એકેક|প্রতি|প্রত্যেক|প্রতিটা|একেক)(?![\w])"
+        r")",
+        re.IGNORECASE,
+    )
+
+    for evidence in evidence_transcripts:
+        normalized = _voice_billing_normalize(str(evidence or ""))
+        if not normalized:
+            continue
+        words = normalized.split()
+        anchors = _voice_billing_product_anchor_phrases(anchor_values, normalized)
+        masked = [False] * len(words)
+        for phrase in anchors:
+            phrase_words = phrase.split()
+            width = len(phrase_words)
+            if not width:
+                continue
+            for start in range(len(words) - width + 1):
+                if words[start:start + width] == phrase_words:
+                    for index in range(start, start + width):
+                        masked[index] = True
+        rate_context = " ".join(
+            word for index, word in enumerate(words) if not masked[index]
+        )
+        if rate_pattern.search(rate_context):
+            return True
+    return False
 
 
 def _voice_billing_item_evidence_transcripts(
@@ -5176,28 +5253,9 @@ async def parse_voice_billing(
             "l", "ltr", "litre", "litres", "liter", "liters",
             "ml", "millilitre", "millilitres", "milliliter", "milliliters",
         }
-        price_context = " ".join(str(value or "") for value in item_evidence_transcripts).lower()
-        explicit_rate = bool(re.search(
-            r"(?:\bper\s*(?:kg|kilo(?:gram)?s?|g(?:m|ram)?s?|lit(?:re|er)s?|ml)\b|"
-            r"/\s*(?:kg|kilo(?:gram)?s?|g(?:m|ram)?s?|lit(?:re|er)s?|ml)\b|"
-            r"\b(?:rate|each|apiece)\b|"
-            r"\bper\s+(?:item|piece|unit|egg|soap|biscuit|packet|bottle)\b|"
-            r"\b(?:rate|each|apiece)\s+(?:per\s+)?(?:kg|kilo(?:gram)?s?|g(?:m|ram)?s?|lit(?:re|er)s?|ml)\b|"
-            # Telugu: per-unit/rate markers, with or without a named unit.
-            r"ప్రతి(?:\s*(?:ఒక్కటి|ఒక్కొక్కటి|కిలో|కేజీ|గ్రాము|గ్రాముకు|లీటరు|లీటర్))?|"
-            r"(?:కిలో|కేజీ|గ్రాము|లీటరు|లీటర్)(?:కు|కి)\b|చొప్పున|ఒక్కొక్కటి|"
-            # Hindi/Marathi: प्रति किलो, प्रति item, किलो के हिसाब से, प्रत्येकी.
-            r"प्रति(?:\s*(?:किलो|किलोग्राम|ग्राम|लीटर|वस्तु|नग|एक))?|प्रत्येक|प्रत्येकी|"
-            r"(?:किलो|किलोग्राम|ग्राम|लीटर)\s*के\s*हिसाब\s*से|एक-एक|"
-            # Tamil/Kannada/Malayalam: per-each / per-unit expressions.
-            r"ஒவ்வொன்றுக்கும்|ஒன்றுக்கு|ஒவ்வொன்றாக|ஒவ்வொரு|"
-            r"ಪ್ರತಿ|ಪ್ರತಿಯೊಂದು|ಪ್ರತಿಯೊಂದಕ್ಕೆ|ಒಂದಕ್ಕೆ|ಒಂದೊಂದು|"
-            r"ഓരോ|ഒന്നിന്|ഓരോന്നിനും|"
-            # Gujarati/Bengali: per-item/per-unit expressions.
-            r"દરેક|પ્રતિ|દરેકને|એકેક|প্রতি|প্রত্যেক|প্রতিটা|একেক)",
-            price_context,
-            flags=re.IGNORECASE,
-        ))
+        explicit_rate = _voice_billing_has_explicit_rate_cue(
+            raw, product, item_evidence_transcripts
+        )
         if quantity == Decimal("1") and normalized_spoken_unit not in weighted_units and kind == "line_total":
             # For a single count-based item, per-unit price and line total are
             # numerically identical. Prefer the cashier-facing per-item meaning
