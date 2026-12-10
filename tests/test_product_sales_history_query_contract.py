@@ -281,14 +281,12 @@ def test_translated_telugu_ghee_question_uses_history_path_before_schema_rag(mon
         ),
     )
 
-    response = asyncio.run(
-        query_retrival.ask_query(
+    response = query_retrival.ask_query(
             query="నా నెయ్యి ఉత్పత్తి అమ్మకాల చరిత్ర మరియు అమ్మిన ధర చెప్పండి",
             language_code="te",
             db=db,
             user_id=7,
         )
-    )
 
     assert response["generated_sql"].startswith("DIRECT_QUERY: product-specific invoice sales history")
     assert response["row_count"] == 1

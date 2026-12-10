@@ -1841,6 +1841,12 @@ def test_hyphenated_product_name_preserves_each_source_subtoken():
             True,
         ),
         (
+            {"product_name_en": "Sugar", "product_name_local": "Sugar"},
+            "Sugar",
+            "2 kg Sugar ₹50/kg",
+            True,
+        ),
+        (
             {"product_name_en": "Eggs", "product_name_local": "Eggs"},
             "Eggs",
             "12 Eggs 72 एक-एक",
@@ -1865,3 +1871,46 @@ def test_punctuation_bearing_rate_cues_are_checked_before_normalization(
         product,
         (transcript,),
     ) is expected
+
+
+
+@pytest.mark.parametrize(
+    "language_code",
+    [
+        "or", "od", "as", "ne", "ur", "sd", "sat", "ks",
+        "brx", "doi", "kok", "mai", "mni", "sa",
+    ],
+)
+def test_voice_billing_audio_accepts_all_shared_sarvam_locales(language_code):
+    from inventory import _voice_billing_supported_sarvam_language_code
+
+    assert _voice_billing_supported_sarvam_language_code(language_code) == language_code
+
+
+def test_voice_billing_audio_locale_normalization_preserves_aliases_and_rejects_unknown():
+    from inventory import _voice_billing_supported_sarvam_language_code
+
+    assert _voice_billing_supported_sarvam_language_code("english") == "en"
+    assert _voice_billing_supported_sarvam_language_code("or-IN") == "or"
+    assert _voice_billing_supported_sarvam_language_code("auto") == "auto"
+    assert _voice_billing_supported_sarvam_language_code("und") == "und"
+    assert _voice_billing_supported_sarvam_language_code("xx") is None
+
+
+def test_voice_billing_item_evidence_matches_singular_product_names_in_plural_speech():
+    from inventory import _voice_billing_item_evidence_transcripts
+
+    rows = [
+        {"product_name_en": "Soap", "product_name_local": "Soap"},
+        {"product_name_en": "Tea", "product_name_local": "Tea"},
+    ]
+    evidence = _voice_billing_item_evidence_transcripts(
+        rows[0],
+        None,
+        "2 soaps 30, 1 tea 20",
+        "",
+        item_count=2,
+        all_raw_items=rows,
+    )
+
+    assert evidence == ("2 soaps 30",)

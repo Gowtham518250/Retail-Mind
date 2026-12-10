@@ -159,14 +159,12 @@ def test_translated_product_question_returns_before_rag_sql_generation(monkeypat
         lambda _query: (_ for _ in ()).throw(AssertionError("RAG must not run for deterministic product-list questions")),
     )
 
-    response = asyncio.run(
-        query_retrival.ask_query(
+    response = query_retrival.ask_query(
             query="ఈరోజు ఏ ఉత్పత్తులు అమ్ముడయ్యాయి?",
             language_code="te",
             db=db,
             user_id=7,
         )
-    )
 
     assert response["answer"] == "Products sold today: Milk (3 sold)."
     assert response["row_count"] == 1

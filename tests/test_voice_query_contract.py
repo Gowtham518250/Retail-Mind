@@ -503,12 +503,12 @@ def test_low_confidence_translated_question_stops_before_sql_generation(monkeypa
     import asyncio
 
     try:
-        asyncio.run(query_retrival.ask_query(
+        query_retrival.ask_query(
             query="ప్రశ్న స్పష్టంగా అర్థం కాలేదు",
             language_code="te",
             db=object(),
             user_id=7,
-        ))
+        )
     except HTTPException as exc:
         assert exc.status_code == 422
         assert "no shop data was queried" in exc.detail.lower()
@@ -601,12 +601,12 @@ def test_low_classification_confidence_but_clear_translation_reaches_worker_fast
         lambda *args: (_ for _ in ()).throw(AssertionError("Payroll should return before overpayment lookup")),
     )
 
-    response = asyncio.run(query_retrival.ask_query(
+    response = query_retrival.ask_query(
         query="నా వర్కర్ గణేష్ జీతం అడుగుతున్నాడు. అటెండెన్స్ ప్రకారం ఎంత జీతం ఇవ్వాలి?",
         language_code="te",
         db=object(),
         user_id=7,
-    ))
+    )
 
     assert response["answer"] == "Ganesh configured salary and attendance summary."
     assert response["translated_query"].startswith("My worker Ganesh")

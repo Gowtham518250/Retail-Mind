@@ -119,8 +119,6 @@ def test_no_invoice_sales_returns_clear_empty_state():
 
 
 def test_telugu_top_selling_question_uses_quantity_path_before_rag(monkeypatch):
-    import asyncio
-
     db = _FakeDb([
         {"product_name": "Rice", "quantity_sold": 15},
         {"product_name": "Sunflower Oil", "quantity_sold": 15},
@@ -173,13 +171,11 @@ def test_telugu_top_selling_question_uses_quantity_path_before_rag(monkeypatch):
         ),
     )
 
-    response = asyncio.run(
-        query_retrival.ask_query(
-            query="ఎక్కువ అమ్ముడుపోయే ప్రాడక్ట్ ఏమీటి?",
-            language_code="te",
-            db=db,
-            user_id=7,
-        )
+    response = query_retrival.ask_query(
+        query="ఎక్కువ అమ్ముడుపోయే ప్రాడక్ట్ ఏమీటి?",
+        language_code="te",
+        db=db,
+        user_id=7,
     )
 
     assert response["translated_query"] == "Which product sold the most?"
@@ -263,6 +259,13 @@ def test_normal_sales_question_rejects_invoice_cte_that_can_return_legacy_rows(m
 def test_top_quantity_handler_declines_top_n_and_unsupported_filters():
     unsupported_questions = [
         "Show top 5 products sold today.",
+        "Show top five products sold today.",
+        "Show best 3 products sold today.",
+        "Show 3 best products sold today.",
+        "Show top selling products.",
+        "Show the most sold items.",
+        "List the top selling product.",
+        "Which product had the highest cost among products sold?",
         "Which product sold the most to customer Ravi today?",
         "Which product sold the most in the snacks category?",
         "Which product sold the most in branch Kukatpally?",
@@ -272,3 +275,10 @@ def test_top_quantity_handler_declines_top_n_and_unsupported_filters():
         assert query_retrival._fast_top_product_quantity_query(
             question, _FakeDb([]), user_id=7
         ) is None, question
+
+    # A singular, unfiltered maximum question remains eligible for the fast path.
+    assert query_retrival._fast_top_product_quantity_query(
+        "Which is the top selling product?",
+        _FakeDb([]),
+        user_id=7,
+    ) is not None

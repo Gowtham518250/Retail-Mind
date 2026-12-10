@@ -227,3 +227,19 @@ def test_slash_per_kg_cue_prevents_weighted_line_total_reinterpretation(monkeypa
     assert item["unit_price"] == 100.0
     assert item["price_source"] == "spoken_unit"
     assert item["price_needs_confirmation"] is False
+
+
+
+def test_rupee_prefixed_slash_per_kg_cue_prevents_weighted_line_total_reinterpretation(monkeypatch):
+    item = _one(
+        monkeypatch,
+        "2 kg sugar ₹50/kg",
+        _line("Sugar", 2, "kg", 50, "unit"),
+        catalog=[_p(6, "Sugar", "kg", 25)],
+    )
+
+    assert item["product_id"] == 6
+    assert item["spoken_price_kind"] == "unit"
+    assert item["unit_price"] == 50.0
+    assert item["price_source"] == "spoken_unit"
+    assert item["price_needs_confirmation"] is False
