@@ -22,7 +22,10 @@ BUSINESS_TZ = ZoneInfo("Asia/Kolkata")
 AI_PATHS = {
     "/askquery", "/askquery/voice", "/askquery/translate-batch",
     "/api/agent/chat", "/api/agent/voice", "/api/agent/speech",
+    "/api/inventory/voice-billing/parse",
     "/api/inventory/voice-billing/parse-audio",
+    "/askquery/transcribe", "/askquery/translate-answer",
+    "/askquery/product-discovery",
 }
 
 # Per-process burst guard complements the database-backed daily per-shop quota.
