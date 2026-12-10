@@ -265,10 +265,29 @@ def _is_safe_read_only_tenant_select(sql: str, question: str | None = None) -> b
             from sqlglot import exp
 
             parsed = sqlglot.parse_one(str(sql or ""), read="postgres")
-            if any(
-                str(table.name or "").casefold() == "sales"
+            referenced_tables = {
+                str(table.name or "").casefold()
                 for table in parsed.find_all(exp.Table)
-            ):
+                if str(table.name or "").strip()
+            }
+            has_legacy_sales = "sales" in referenced_tables
+            # A few intentionally supported, canonical sales handlers read the
+            # legacy table only as a fallback when no qualifying invoice rows exist.
+            # Permit those guarded CTE shapes, but reject a legacy-sales-only query
+            # for an ordinary sales question.
+            normalized_sql = re.sub(r"\\s+", " ", str(sql or "").casefold())
+            safe_invoice_fallback = (
+                {"invoices", "sales"} <= referenced_tables
+                and "invoice_rows" in normalized_sql
+                and "sales_rows" in normalized_sql
+                and "case when" in normalized_sql
+                and "else sales_rows." in normalized_sql
+            ) or (
+                {"invoices", "invoice_line_items", "sales"} <= referenced_tables
+                and "invoice_product_units" in normalized_sql
+                and "not exists (select 1 from invoice_product_units)" in normalized_sql
+            )
+            if has_legacy_sales and not safe_invoice_fallback:
                 is_valid = False
                 reason = "legacy_sales_table_not_explicitly_requested"
         except Exception:
