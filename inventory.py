@@ -5339,6 +5339,23 @@ async def parse_voice_billing(
                 if kind == "unit":
                     unit_price = amount
                     price_source = "spoken_unit"
+                    # If a multi-quantity unit amount equals catalog_price * quantity,
+                    # it may actually be a line total. Without an explicit per-unit
+                    # marker, ask instead of silently multiplying the customer's price.
+                    if (
+                        catalog_price > 0
+                        and quantity > Decimal("1")
+                        and amount != catalog_price
+                        and amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                        == (catalog_price * quantity).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                        and not explicit_rate
+                    ):
+                        price_needs_confirmation = True
+                        price_warning = (
+                            f"Heard {amount} as the price per item, but it equals the catalog "
+                            f"price for all {quantity.normalize():f}. Confirm whether it is per item or the total."
+                        )
+                        unresolved.append(f"{product_name}: per-item or total price needs confirmation")
                 else:
                     unit_price = (amount / quantity).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
                     price_source = "spoken_line_total"
