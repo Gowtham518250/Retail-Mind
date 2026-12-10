@@ -119,7 +119,7 @@ def test_no_invoice_sales_returns_clear_empty_state():
 
 
 def test_telugu_top_selling_question_uses_quantity_path_before_rag(monkeypatch):
-        db = _FakeDb([
+    db = _FakeDb([
         {"product_name": "Rice", "quantity_sold": 15},
         {"product_name": "Sunflower Oil", "quantity_sold": 15},
     ])
