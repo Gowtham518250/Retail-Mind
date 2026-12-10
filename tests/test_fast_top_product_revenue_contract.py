@@ -152,14 +152,12 @@ def test_translated_top_revenue_question_returns_before_rag_and_generic_kpis(mon
         ),
     )
 
-    response = asyncio.run(
-        query_retrival.ask_query(
+    response = query_retrival.ask_query(
             query="నాకు గత నెలలో అత్యధిక ఆదాయం తెచ్చిన ఉత్పత్తి పేరు చెప్పు",
             language_code="te",
             db=db,
             user_id=7,
         )
-    )
 
     assert response["answer"] == (
         "The product with the highest recorded sales revenue last month "
