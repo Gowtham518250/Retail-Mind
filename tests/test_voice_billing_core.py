@@ -10,6 +10,7 @@ from voice_billing_core import (
     quantity_is_grounded,
     repair_spoken_unit,
     spoken_unit_is_grounded,
+    size_tokens,
 )
 from inventory import _VOICE_BILLING_NUMBER_WORDS, _VOICE_BILLING_SCALE_WORDS
 
@@ -228,3 +229,10 @@ def test_telugu_inflected_mass_units_are_recognized(spoken_unit, factor):
         [f"5 {spoken_unit} మటన్"], _VOICE_BILLING_NUMBER_WORDS
     ) == spoken_unit
     assert spoken_unit_is_grounded("kg" if factor == 1000 else "g", [f"5 {spoken_unit} మటన్"])
+
+
+
+def test_hyphenated_pack_size_is_supported_without_conflating_packet_and_pack():
+    assert size_tokens("4-pack") == frozenset({"4pack"})
+    assert size_tokens("4 pack") == frozenset({"4pack"})
+    assert size_tokens("4 packet") == frozenset({"4packet"})
