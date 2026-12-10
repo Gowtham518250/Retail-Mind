@@ -60,7 +60,7 @@ def test_top_selling_quantity_query_groups_invoice_line_quantities_and_returns_t
     ]
     assert "Rice (15)" in result["answer"]
     assert "Sunflower Oil (15)" in result["answer"]
-    assert "tied for the highest quantity sold" in result["answer"]
+    assert "tied for the highest sales quantity" in result["answer"]
     assert "FROM invoices i" in db.sql
     assert "JOIN invoice_line_items ili ON ili.invoice_id = i.id" in db.sql
     assert "SUM(ili.quantity)::numeric AS quantity_sold" in db.sql
