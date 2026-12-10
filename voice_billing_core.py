@@ -151,6 +151,7 @@ _FRACTION_WORDS: dict[str, Decimal] = {
     "quarter": Decimal("0.25"), "paav": Decimal("0.25"), "pav": Decimal("0.25"),
     "paavu": Decimal("0.25"), "పావు": Decimal("0.25"), "పావ్": Decimal("0.25"),
     "पाव": Decimal("0.25"),
+    "sawa": Decimal("1.25"), "सवा": Decimal("1.25"),
     "dedh": Decimal("1.5"), "deadh": Decimal("1.5"), "डेढ़": Decimal("1.5"),
     "डेढ": Decimal("1.5"), "okatinnara": Decimal("1.5"), "ఒకటిన్నర": Decimal("1.5"),
     "ఒకటిన్నర్": Decimal("1.5"), "dhai": Decimal("2.5"), "adhai": Decimal("2.5"),
