@@ -188,8 +188,27 @@ def test_telugu_product_name_containing_rate_prefix_keeps_line_total(monkeypatch
 
     assert result["items"]
     item = result["items"][0]
-    assert item["product_id"] == 8
+    # The Telugu local label is preserved, but its English translation is not
+    # sufficient evidence to link stock automatically. The rate-prefix fix is
+    # verified independently: the trailing 100 is a line total, not ₹100/kg.
+    assert item["product_id"] is None
+    assert item["product_identity_status"] == "needs_confirmation"
     assert item["quantity"] == 2.0
     assert item["unit_price"] == 50.0
+    assert item["spoken_price_kind"] == "line_total"
     assert item["price_source"] == "spoken_line_total"
     assert item["price_needs_confirmation"] is False
+
+
+def test_telugu_rate_markers_are_not_product_identity_tokens():
+    import inventory as inv
+
+    assert inv._voice_billing_source_line_product_tokens(
+        ["12 eggs 72 చొప్పున"]
+    ) == ("eggs",)
+    assert inv._voice_billing_source_line_product_tokens(
+        ["12 eggs 72 ప్రతి ఒక్కటి"]
+    ) == ("eggs",)
+    assert inv._voice_billing_source_line_product_tokens(
+        ["2 kg ప్రతిభ rice 100"]
+    ) == ("ప్రతిభ", "rice")
