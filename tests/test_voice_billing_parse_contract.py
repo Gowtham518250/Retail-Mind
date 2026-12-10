@@ -1786,3 +1786,46 @@ def test_audio_endpoint_preserves_english_locale_alias(monkeypatch):
     assert captured["sarvam_language_code"] == "en"
     assert captured["parsed_language_code"] == "en"
     assert result["detected_language"] == "en"
+
+
+def test_mixed_script_product_name_does_not_trigger_telugu_rate_prefix():
+    import inventory as inv
+
+    raw_item = {
+        "product_name_en": "Pratibha Rice",
+        "product_name_local": "ప్రతిభ rice",
+        "product_name": "ప్రతిభ rice",
+    }
+    product = SimpleNamespace(product_name="ప్రతిభ rice", sku="")
+
+    assert inv._voice_billing_has_explicit_rate_cue(
+        raw_item,
+        product,
+        ("2 kg ప్రతిభ rice 100",),
+    ) is False
+
+
+def test_complete_telugu_rate_cue_after_product_name_is_recognized():
+    import inventory as inv
+
+    raw_item = {
+        "product_name_en": "Pratibha Rice",
+        "product_name_local": "ప్రతిభ rice",
+        "product_name": "ప్రతిభ rice",
+    }
+    product = SimpleNamespace(product_name="ప్రతిభ rice", sku="")
+
+    assert inv._voice_billing_has_explicit_rate_cue(
+        raw_item,
+        product,
+        ("2 kg ప్రతిభ rice ప్రతి కిలో 100",),
+    ) is True
+
+
+def test_hyphenated_product_name_preserves_each_source_subtoken():
+    import inventory as inv
+
+    assert inv._voice_billing_source_line_product_tokens(
+        ("2 Coca-Cola 30",),
+        preserve_case=True,
+    ) == ("Coca", "Cola")

@@ -29,3 +29,48 @@ def test_physical_size_and_package_count_remain_distinct():
     tokens = size_tokens("4 pack 100 g soap")
     assert "4pack" in tokens
     assert "100g" in tokens
+
+
+
+def test_package_size_tokens_cover_singular_box():
+    assert "2box" in size_tokens("2 box biscuits")
+
+
+def test_sale_quantity_does_not_select_a_package_variant():
+    from types import SimpleNamespace
+    from voice_billing_core import resolve_catalog_product
+
+    products = [
+        SimpleNamespace(id=4, product_name="Lux 100g 4 Pack", sku="LUX-4"),
+        SimpleNamespace(id=6, product_name="Lux 100g 6 Pack", sku="LUX-6"),
+    ]
+    result = resolve_catalog_product(
+        ["Lux 100g"],
+        "4 pack Lux 100g",
+        products,
+        normalize=_normalize,
+        expand_tokens=lambda value: set(_normalize(value).split()),
+    )
+
+    assert result.status == "ambiguous"
+    assert result.product is None
+
+
+def test_spoken_package_variant_in_product_name_can_resolve():
+    from types import SimpleNamespace
+    from voice_billing_core import resolve_catalog_product
+
+    products = [
+        SimpleNamespace(id=4, product_name="Lux 100g 4 Pack", sku="LUX-4"),
+        SimpleNamespace(id=6, product_name="Lux 100g 6 Pack", sku="LUX-6"),
+    ]
+    result = resolve_catalog_product(
+        ["Lux 100g 4 Pack"],
+        "4 pack Lux 100g",
+        products,
+        normalize=_normalize,
+        expand_tokens=lambda value: set(_normalize(value).split()),
+    )
+
+    assert result.status == "matched"
+    assert result.product.id == 4

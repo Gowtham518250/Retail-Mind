@@ -95,3 +95,66 @@ def test_agent_voice_uses_catalog_blind_asr_and_preserves_detected_language(monk
 )
 def test_provider_status_never_leaks_provider_auth_errors_as_user_auth(provider_status, expected):
     assert routes_module._safe_provider_status(provider_status) == expected
+
+
+def _prepare_agent_voice_failure(monkeypatch, error):
+    from fastapi import HTTPException
+
+    monkeypatch.setattr(routes_module, "resolve_shop_id", lambda _user: 42)
+    monkeypatch.setattr(
+        routes_module,
+        "_require_agent_access",
+        lambda _db, _shop_id, _feature: {
+            "access": {"assistant_enabled": True, "voice_enabled": True, "actions_enabled": False}
+        },
+    )
+
+    async def fake_validated_upload(*_args, **_kwargs):
+        return b"fake-audio", "owner-voice.wav", "audio/wav", 1000
+
+    async def fake_transcriber(*_args, **_kwargs):
+        raise error
+
+    monkeypatch.setattr(routes_module, "read_validated_audio_upload", fake_validated_upload)
+    monkeypatch.setattr(routes_module, "run_in_threadpool", fake_transcriber)
+    return HTTPException
+
+
+def test_agent_voice_preserves_local_no_speech_422(monkeypatch):
+    from sarvam_speech import SarvamSpeechError
+
+    http_exception = _prepare_agent_voice_failure(
+        monkeypatch,
+        SarvamSpeechError(422, "Sarvam returned an empty transcript", is_no_speech=True),
+    )
+
+    with pytest.raises(http_exception) as exc:
+        asyncio.run(routes_module.agent_voice(
+            _Upload(),
+            conversation_id=None,
+            language_code="auto",
+            current_user={"id": 42},
+            db=object(),
+        ))
+
+    assert exc.value.status_code == 422
+
+
+def test_agent_voice_maps_provider_422_to_service_error(monkeypatch):
+    from sarvam_speech import SarvamSpeechError
+
+    http_exception = _prepare_agent_voice_failure(
+        monkeypatch,
+        SarvamSpeechError(422, "provider rejected audio"),
+    )
+
+    with pytest.raises(http_exception) as exc:
+        asyncio.run(routes_module.agent_voice(
+            _Upload(),
+            conversation_id=None,
+            language_code="auto",
+            current_user={"id": 42},
+            db=object(),
+        ))
+
+    assert exc.value.status_code == 502

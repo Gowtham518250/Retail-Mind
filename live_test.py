@@ -24,6 +24,10 @@ def resolve_live_test_base_url(environ=None) -> str:
     parsed = urlsplit(raw)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise ValueError("LIVE_TEST_BASE_URL must be an absolute http(s) URL.")
+    # Requests decodes percent escapes while preparing the URL. Reject encoded
+    # hostnames here so an obfuscated production hostname cannot bypass the guard.
+    if "%" in parsed.netloc:
+        raise ValueError("LIVE_TEST_BASE_URL hostnames must not contain percent escapes.")
     if parsed.username or parsed.password:
         raise ValueError("Do not put credentials in LIVE_TEST_BASE_URL.")
     if parsed.query or parsed.fragment:
@@ -47,7 +51,7 @@ def main() -> int:
 
     print("Fetching OpenAPI Spec from configured non-production server...")
     try:
-        resp = requests.get(f"{base_url}/openapi.json", timeout=10)
+        resp = requests.get(f"{base_url}/openapi.json", timeout=10, allow_redirects=False)
     except requests.RequestException as exc:
         print(f"Failed to fetch OpenAPI spec: {type(exc).__name__}")
         return 1
@@ -68,16 +72,21 @@ def main() -> int:
     password = "Password123!"
 
     try:
-        requests.post(
+        register_resp = requests.post(
             f"{base_url}/auth/register",
             json={"username": username, "email": email, "password": password},
             timeout=10,
+            allow_redirects=False,
         )
+        if 300 <= register_resp.status_code < 400:
+            print("Registration smoke test returned an unexpected redirect; it was not followed.")
+            return 1
         print("Logging in...")
         login_resp = requests.post(
             f"{base_url}/auth/login",
             json={"username": username, "password": password},
             timeout=10,
+            allow_redirects=False,
         )
     except requests.RequestException as exc:
         print(f"Authentication smoke test failed: {type(exc).__name__}")
@@ -110,8 +119,10 @@ def main() -> int:
 
         print(f"Testing GET {test_path}...")
         try:
-            res = requests.get(f"{base_url}{test_path}", headers=headers, timeout=10)
-            if res.status_code >= 500:
+            res = requests.get(f"{base_url}{test_path}", headers=headers, timeout=10, allow_redirects=False)
+            if 300 <= res.status_code < 400:
+                errors.append(f"GET {test_path} -> unexpected redirect HTTP {res.status_code}")
+            elif res.status_code >= 500:
                 errors.append(f"GET {test_path} -> HTTP {res.status_code}")
             else:
                 success += 1

@@ -64,7 +64,7 @@ def _allow_ai_burst(shop_id: int, path: str) -> bool:
         return True
 
 
-def _reserve_ai_quota_slot(auth: str):
+def _reserve_ai_quota_slot(auth: str, path: str):
     """Validate a tracked access session and reserve one AI quota slot."""
     if not auth.lower().startswith("bearer "):
         return None, None, JSONResponse({"detail": "Authentication required."}, status_code=401)
@@ -100,6 +100,17 @@ def _reserve_ai_quota_slot(auth: str):
                 ORDER BY s.created_at DESC LIMIT 1
             """), {"shop": shop_id}).first()
             limit = int(plan[0]) if plan else 0
+
+        # Authenticate and resolve the plan first, then check the short-window
+        # burst gate before creating or committing a daily reservation. A burst
+        # rejection therefore cannot strand reserved_count if its later release
+        # transaction fails.
+        if not _allow_ai_burst(shop_id, path):
+            return None, None, JSONResponse(
+                {"detail": "Too many AI requests in a short period. Please wait and try again.", "code": "AI_BURST_LIMIT"},
+                status_code=429,
+                headers={"Retry-After": "60"},
+            )
 
         db.execute(text("""
             INSERT INTO rm_ai_daily_usage(shop_id,usage_date,used_count,reserved_count)
@@ -170,6 +181,7 @@ class SubscriptionAIQuotaMiddleware(BaseHTTPMiddleware):
             shop_id, usage_date, denied_response = await run_in_threadpool(
                 _reserve_ai_quota_slot,
                 request.headers.get("authorization", ""),
+                request.url.path,
             )
         except Exception:
             logger.exception("AI quota middleware failed")
@@ -177,17 +189,6 @@ class SubscriptionAIQuotaMiddleware(BaseHTTPMiddleware):
 
         if denied_response is not None:
             return denied_response
-
-        if not _allow_ai_burst(shop_id, request.url.path):
-            try:
-                await run_in_threadpool(_finalize_ai_quota_slot, shop_id, usage_date, consume=False)
-            except Exception:
-                logger.exception("AI quota reservation release after burst rejection failed")
-            return JSONResponse(
-                {"detail": "Too many AI requests in a short period. Please wait and try again.", "code": "AI_BURST_LIMIT"},
-                status_code=429,
-                headers={"Retry-After": "60"},
-            )
 
         try:
             response = await call_next(request)

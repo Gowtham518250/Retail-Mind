@@ -114,7 +114,12 @@ def test_fraction_quantity_words_are_removed_from_product_identity_and_grounded(
     import inventory as inv
 
     assert inv._voice_billing_source_line_product_tokens([transcript]) == ("sugar",)
-    assert quantity_is_grounded(quantity, [transcript], {}, {})
+    assert quantity_is_grounded(
+        quantity,
+        [transcript],
+        inv._VOICE_BILLING_NUMBER_WORDS,
+        inv._VOICE_BILLING_SCALE_WORDS,
+    )
 
 
 def test_pav_is_not_removed_when_it_is_a_product_name():
@@ -167,3 +172,43 @@ def test_explicit_multilingual_per_unit_cue_avoids_false_total_warning(monkeypat
     assert item["unit_price"] == 72.0
     assert item["price_needs_confirmation"] is False
     assert item["needs_confirmation"] is False
+
+
+def test_telugu_product_name_containing_rate_prefix_keeps_line_total(monkeypatch):
+    line = _line("Pratibha Rice", 2, "kg", 100, "line_total")
+    line["product_name_local"] = "ప్రతిభ rice"
+    result, *_ = _run_voice_billing_endpoint(
+        monkeypatch,
+        [line],
+        transcript="2 kg ప్రతిభ rice 100",
+        language_code="te-IN",
+        translated_text="2 kg Pratibha Rice 100",
+        catalog_products=[_p(8, "Pratibha Rice", "kg", 50)],
+    )
+
+    assert result["items"]
+    item = result["items"][0]
+    # The Telugu local label is preserved, but its English translation is not
+    # sufficient evidence to link stock automatically. The rate-prefix fix is
+    # verified independently: the trailing 100 is a line total, not ₹100/kg.
+    assert item["product_id"] is None
+    assert item["product_identity_status"] == "needs_confirmation"
+    assert item["quantity"] == 2.0
+    assert item["unit_price"] == 50.0
+    assert item["spoken_price_kind"] == "line_total"
+    assert item["price_source"] == "spoken_line_total"
+    assert item["price_needs_confirmation"] is False
+
+
+def test_telugu_rate_markers_are_not_product_identity_tokens():
+    import inventory as inv
+
+    assert inv._voice_billing_source_line_product_tokens(
+        ["12 eggs 72 చొప్పున"]
+    ) == ("eggs",)
+    assert inv._voice_billing_source_line_product_tokens(
+        ["12 eggs 72 ప్రతి ఒక్కటి"]
+    ) == ("eggs",)
+    assert inv._voice_billing_source_line_product_tokens(
+        ["2 kg ప్రతిభ rice 100"]
+    ) == ("ప్రతిభ", "rice")

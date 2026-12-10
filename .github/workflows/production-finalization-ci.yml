@@ -195,6 +195,8 @@ jobs:
           pytest -q tests/test_growth_suite.py
           pytest -q tests/test_product_discovery_contract.py
           pytest -q tests/test_voice_billing_parse_contract.py
+          pytest -q tests/test_voice_billing_custom_grounding_and_packages.py
+          pytest -q tests/test_ai_burst_limit.py
           pytest -q tests/test_staging_voice_billing_audio_eval.py
           pytest -q tests/test_ai_query_kpi_gate.py
           pytest -q tests/test_ai_query_handler_filters.py
