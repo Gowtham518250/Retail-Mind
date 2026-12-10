@@ -336,7 +336,7 @@ _STOP = {
 
 
 _PACKAGE_SIZE_RE = re.compile(
-    r"(?<![\w.])(\d+(?:\.\d+)?)\s*(packs?|packets?|boxes?|bottles?|sachets?|dozen|doz|pcs?|pieces?)(?![\w])",
+    r"(?<![\w.])(\d+(?:\.\d+)?)\s*(packs?|packets?|box(?:es)?|bottles?|sachets?|dozen|doz|pcs?|pieces?)(?![\w])",
     re.IGNORECASE,
 )
 
@@ -500,10 +500,10 @@ def resolve_catalog_product(
             top[0].reasons.append("only candidate whose full name was spoken")
             return Resolution("matched", top[0].product, pool, top[0].reasons)
 
-    sized = [c for c in pool if size_tokens(name_of(c.product)) and size_tokens(name_of(c.product)) <= spoken_sizes]
-    if len(sized) == 1:
-        sized[0].reasons.append("spoken pack size matches")
-        return Resolution("matched", sized[0].product, pool, sized[0].reasons)
+    # Do not use package counts from the complete transcript here. A leading
+    # sale quantity ("4 pack Lux 100g") is not proof that the cashier requested
+    # the four-pack variant. Package evidence must occur in the extracted item
+    # name itself, and was already considered through item_sizes above.
 
     distinguished = []
     for c in pool:
