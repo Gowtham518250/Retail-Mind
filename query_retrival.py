@@ -47,7 +47,7 @@ from models import AIQueryHistory, Attendance, Worker
 
 BASE_DIR = Path(__file__).resolve().parent
 
-QUERY_ENGINE_VERSION = "2026-12-03-query-accuracy-v16"
+QUERY_ENGINE_VERSION = "2026-12-10-query-accuracy-v17"
 
 BUSINESS_TZ = ZoneInfo("Asia/Kolkata")
 
@@ -246,10 +246,53 @@ def _repair_known_schema_aliases(sql: str) -> str:
 
 
 
-def _is_safe_read_only_tenant_select(sql: str) -> bool:
+def _query_explicitly_requests_legacy_sales(query: str) -> bool:
+    """Require explicit wording before allowing the historical sales table."""
+    return bool(re.search(
+        r"\b(?:sales\s+table|raw\s+sales?|raw\s+sale(?:s)?|sale\s+rows?|legacy\s+sales?)\b",
+        str(query or ""),
+        re.IGNORECASE,
+    ))
+
+
+def _is_safe_read_only_tenant_select(sql: str, question: str | None = None) -> bool:
     """Fail closed unless an AST proves this is a read-only, tenant-scoped query."""
     catalog = full_table_catalog if isinstance(full_table_catalog, dict) else {}
     is_valid, reason = validate_read_only_tenant_sql(sql, catalog)
+    if is_valid and question is not None and not _query_explicitly_requests_legacy_sales(question):
+        try:
+            import sqlglot
+            from sqlglot import exp
+
+            parsed = sqlglot.parse_one(str(sql or ""), read="postgres")
+            referenced_tables = {
+                str(table.name or "").casefold()
+                for table in parsed.find_all(exp.Table)
+                if str(table.name or "").strip()
+            }
+            has_legacy_sales = "sales" in referenced_tables
+            # A few intentionally supported, canonical sales handlers read the
+            # legacy table only as a fallback when no qualifying invoice rows exist.
+            # Permit those guarded CTE shapes, but reject a legacy-sales-only query
+            # for an ordinary sales question.
+            normalized_sql = re.sub(r"\s+", " ", str(sql or "").casefold())
+            safe_invoice_fallback = (
+                {"invoices", "sales"} <= referenced_tables
+                and "invoice_rows" in normalized_sql
+                and "sales_rows" in normalized_sql
+                and "case when" in normalized_sql
+                and "else sales_rows." in normalized_sql
+            ) or (
+                {"invoices", "invoice_line_items", "sales"} <= referenced_tables
+                and "invoice_product_units" in normalized_sql
+                and "not exists (select 1 from invoice_product_units)" in normalized_sql
+            )
+            if has_legacy_sales and not safe_invoice_fallback:
+                is_valid = False
+                reason = "legacy_sales_table_not_explicitly_requested"
+        except Exception:
+            is_valid = False
+            reason = "legacy_sales_guard_parse_error"
     if not is_valid:
         print(f"ASKQUERY SQL_VALIDATION outcome=rejected reason={reason}")
     return is_valid
@@ -361,7 +404,7 @@ def _review_generated_sql_with_groq(
             r"\s+", " ", str(generated_sql or "")
         ).strip().rstrip(";").casefold()
 
-        if not _is_safe_read_only_tenant_select(candidate):
+        if not _is_safe_read_only_tenant_select(candidate, question=question):
             print("ASKQUERY SQL_REVIEW outcome=rejected reason=unsafe_sql")
             return None
         if not _sql_preserves_resolved_date_scope(candidate, date_scope):
@@ -660,19 +703,24 @@ else:
 def _persist_query_history(db: Session, user_id: int, question: str, answer: str, result_count: int) -> None:
     """Persist a successful owner query without making history storage break the query itself."""
     try:
-        db.add(
-            AIQueryHistory(
+        # Keep this history write inside a savepoint; never commit or roll back
+        # unrelated work owned by the caller's shared request session.
+        with db.begin_nested():
+            db.add(AIQueryHistory(
                 user_id=user_id,
                 question=question.strip(),
                 answer=answer.strip(),
                 result_count=int(result_count or 0),
-            )
-        )
-        db.commit()
+            ))
+            db.flush()
     except Exception as exc:
-        db.rollback()
         print(f"⚠️ AI query history persistence failed: {type(exc).__name__}: {exc}")
 
+
+
+def _execute_query_rows(db: Session, sql: str, params: dict) -> list[dict]:
+    """Execute the final read query synchronously; callers offload it from the event loop."""
+    return db.execute(text(sql), params).mappings().all()
 
 
 def _recent_query_examples(db: Session, user_id: int, limit: int = 5) -> list[dict]:
@@ -2059,6 +2107,144 @@ def _fast_top_product_revenue_query(
         "generated_sql": "DIRECT_QUERY: top product revenue (invoice lines; fallback: legacy sales) " + sql,
         "generated_model_response": answer,
         "results": results,
+    }
+
+
+def _fast_top_product_quantity_query(
+    query: str,
+    db: Session,
+    user_id: int,
+    date_scope: dict | None = None,
+):
+    """Return every product tied for the highest quantity sold in the selected period.
+
+    Completed invoice lines are canonical. Legacy sales rows are consulted only
+    when the selected period contains no completed invoice lines, preventing
+    duplicate counting across the two storage paths.
+    """
+    normalized = re.sub(r"\s+", " ", (query or "").casefold()).strip()
+    has_product = bool(re.search(r"\b(products?|items?)\b", normalized))
+    has_sale = bool(re.search(r"\b(sold|sale|sales|sell|selling)\b", normalized))
+    has_rank = bool(re.search(
+        r"\b(most|highest|top|best|maximum|max(?:imum)?|greatest|largest)\b",
+        normalized,
+    ))
+    # Monetary rankings have a separate handler. Do not reinterpret revenue,
+    # turnover, profit or price as units sold.
+    asks_money = bool(re.search(
+        r"\b(revenue|turnover|earnings?|income|amount|money|value|profit|margin|price)\b|₹|\binr\b|\brs\.?\b",
+        normalized,
+    ))
+    if not (has_product and has_sale and has_rank) or asks_money:
+        return None
+
+    date_scope = date_scope or {
+        "kind": "unspecified",
+        "start_date": None,
+        "end_date": None,
+        "label": "not specified",
+    }
+    params = {"user_id": int(user_id)}
+    invoice_date_filter = ""
+    legacy_date_filter = ""
+    start_date = date_scope.get("start_date")
+    end_date = date_scope.get("end_date")
+    if start_date is not None and end_date is not None:
+        invoice_date_filter = " AND i.invoice_date BETWEEN :start_date AND :end_date"
+        legacy_date_filter = " AND s.sale_date BETWEEN :start_date AND :end_date"
+        params["start_date"] = start_date
+        params["end_date"] = end_date
+
+    product_name_expr = (
+        "COALESCE(NULLIF(BTRIM(p.product_name), ''), "
+        "NULLIF(BTRIM(ili.description), ''))"
+    )
+    sql = (
+        "WITH invoice_product_units AS ("
+        "SELECT MIN(" + product_name_expr + ") AS product_name, "
+        "SUM(ili.quantity)::numeric AS quantity_sold "
+        "FROM invoices i "
+        "JOIN invoice_line_items ili ON ili.invoice_id = i.id "
+        "LEFT JOIN products p ON p.id = ili.product_id AND p.user_id = i.user_id "
+        "WHERE i.user_id = :user_id "
+        "AND i.status NOT IN ('CANCELLED', 'DRAFT')"
+        + invoice_date_filter
+        + " AND " + product_name_expr + " IS NOT NULL "
+        "GROUP BY LOWER(" + product_name_expr + ") "
+        "HAVING SUM(ili.quantity) > 0"
+        "), selected_product_units AS ("
+        "SELECT product_name, quantity_sold FROM invoice_product_units "
+        "UNION ALL "
+        "SELECT MIN(BTRIM(s.product_name)) AS product_name, "
+        "SUM(s.quantity)::numeric AS quantity_sold "
+        "FROM sales s "
+        "WHERE s.shopkeeper_id = :user_id"
+        + legacy_date_filter
+        + " AND NULLIF(BTRIM(s.product_name), '') IS NOT NULL "
+        "AND NOT EXISTS (SELECT 1 FROM invoice_product_units) "
+        "GROUP BY LOWER(BTRIM(s.product_name)) "
+        "HAVING SUM(s.quantity) > 0"
+        "), maximum_quantity AS ("
+        "SELECT MAX(quantity_sold) AS max_quantity FROM selected_product_units"
+        ") "
+        "SELECT units.product_name, units.quantity_sold "
+        "FROM selected_product_units units "
+        "CROSS JOIN maximum_quantity maximum "
+        "WHERE units.quantity_sold = maximum.max_quantity "
+        "AND maximum.max_quantity IS NOT NULL "
+        "ORDER BY units.product_name ASC"
+    )
+
+    rows = db.execute(text(sql), params).mappings().all()
+    results = []
+    for row in rows:
+        name = str(row.get("product_name") or "").strip()
+        if not name:
+            continue
+        try:
+            quantity = float(row.get("quantity_sold") or 0)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        results.append({"product_name": name, "quantity_sold": quantity})
+
+    scope_label = str(date_scope.get("label") or "not specified")
+    scope_text = {
+        "today": "today",
+        "yesterday": "yesterday",
+        "not specified": "in the available sales history",
+    }.get(scope_label, scope_label)
+
+    if not results:
+        answer = (
+            "I couldn't find completed product sales records "
+            + scope_text
+            + " in this shop."
+        )
+    elif len(results) == 1:
+        item = results[0]
+        answer = (
+            f"The best-selling product {scope_text} was {item['product_name']}, "
+            f"with a recorded sales quantity of {item['quantity_sold']:g}."
+        )
+    else:
+        tied_products = ", ".join(
+            f"{item['product_name']} ({item['quantity_sold']:g})"
+            for item in results
+        )
+        answer = (
+            f"These products are tied for the highest sales quantity {scope_text}: "
+            f"{tied_products} (recorded quantity)."
+        )
+
+    return {
+        "answer": answer,
+        "generated_sql": (
+            "DIRECT_QUERY: top product by quantity (canonical invoice lines; "
+            "legacy sales fallback only when no invoice lines exist) " + sql
+        ),
+        "generated_model_response": answer,
+        "results": results,
+        "has_more": False,
     }
 
 
@@ -4465,7 +4651,7 @@ async def ask_query(
     # Resolve names from this authenticated shop before planning, for both English
     # and translated questions. The vocabulary is bounded and typed; it is never
     # shared across owners or used as an authorization source.
-    shop_entity_vocabulary = _load_shop_entity_vocabulary(db, user_id)
+    shop_entity_vocabulary = await run_in_threadpool(_load_shop_entity_vocabulary, db, user_id)
     shop_vocabulary = tuple(
         name for values in shop_entity_vocabulary.values() for name in values
     )
@@ -4551,13 +4737,13 @@ async def ask_query(
     # If the question explicitly asks about both days, return two separate figures.
     # _resolve_explicit_date_scope intentionally resolves one date; it must not
     # accidentally reduce "yesterday and today" to today's value only.
-    day_comparison_result = _fast_sales_day_comparison_query(query, db, user_id)
+    day_comparison_result = await run_in_threadpool(_fast_sales_day_comparison_query, query, db, user_id)
     if day_comparison_result is not None:
         print(
             "ASKQUERY PATH=FAST_DAY_COMPARISON "
             f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
         )
-        _persist_query_history(
+        await run_in_threadpool(_persist_query_history, 
             db=db,
             user_id=user_id,
             question=original_query,
@@ -4588,7 +4774,7 @@ async def ask_query(
         for item in resolved_shop_entities
         if item.get("type") == "product" and item.get("name")
     ]
-    product_sales_history_result = _fast_product_sales_history_query(
+    product_sales_history_result = await run_in_threadpool(_fast_product_sales_history_query, 
         query,
         db,
         user_id,
@@ -4600,7 +4786,7 @@ async def ask_query(
             "ASKQUERY PATH=FAST_PRODUCT_SALES_HISTORY "
             f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
         )
-        _persist_query_history(
+        await run_in_threadpool(_persist_query_history, 
             db=db,
             user_id=user_id,
             question=original_query,
@@ -4627,13 +4813,13 @@ async def ask_query(
     # Ranked revenue questions must run before generic product listing and
     # generic total-sales matching, otherwise "highest revenue product" can
     # incorrectly return the overall shop sales total.
-    top_product_result = _fast_top_product_revenue_query(query, db, user_id, date_scope)
+    top_product_result = await run_in_threadpool(_fast_top_product_revenue_query, query, db, user_id, date_scope)
     if top_product_result is not None:
         print(
             "ASKQUERY PATH=FAST_TOP_PRODUCT_REVENUE "
             f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
         )
-        _persist_query_history(
+        await run_in_threadpool(_persist_query_history, 
             db=db,
             user_id=user_id,
             question=original_query,
@@ -4656,16 +4842,51 @@ async def ask_query(
             "has_more": False,
         }
 
+    # A plain "most sold" question means units/quantity, not revenue.
+    # Resolve it directly from invoice line quantities before generic product
+    # listing or LLM SQL generation can choose the wrong source or metric.
+    top_quantity_result = await run_in_threadpool(
+        _fast_top_product_quantity_query, query, db, user_id, date_scope
+    )
+    if top_quantity_result is not None:
+        print(
+            "ASKQUERY PATH=FAST_TOP_PRODUCT_QUANTITY "
+            f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
+        )
+        await run_in_threadpool(
+            _persist_query_history,
+            db=db,
+            user_id=user_id,
+            question=original_query,
+            answer=top_quantity_result["answer"],
+            result_count=len(top_quantity_result["results"]),
+        )
+        return {
+            "query_engine_version": QUERY_ENGINE_VERSION,
+            "query": original_query,
+            "original_query": original_query,
+            "translated_query": query,
+            "answer": top_quantity_result["answer"],
+            "message": top_quantity_result["answer"],
+            "generated_sql": top_quantity_result["generated_sql"],
+            "generated_model_response": top_quantity_result["generated_model_response"],
+            "retrieved_table_information": [],
+            "sql": top_quantity_result["generated_sql"],
+            "row_count": len(top_quantity_result["results"]),
+            "results": top_quantity_result["results"],
+            "has_more": False,
+        }
+
     # Product-list questions are answered directly from invoice lines. This is
     # the canonical source for completed sales and avoids unnecessary RAG/SQL LLM
     # calls (important for translated voice questions as well).
-    sold_products_result = _fast_sold_products_query(query, db, user_id, date_scope)
+    sold_products_result = await run_in_threadpool(_fast_sold_products_query, query, db, user_id, date_scope)
     if sold_products_result is not None:
         print(
             "ASKQUERY PATH=FAST_SOLD_PRODUCTS "
             f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
         )
-        _persist_query_history(
+        await run_in_threadpool(_persist_query_history, 
             db=db,
             user_id=user_id,
             question=original_query,
@@ -4688,13 +4909,13 @@ async def ask_query(
             "has_more": False,
         }
 
-    low_stock_result = _fast_low_stock_query(query, db, user_id)
+    low_stock_result = await run_in_threadpool(_fast_low_stock_query, query, db, user_id)
     if low_stock_result is not None:
         print(
             "ASKQUERY PATH=FAST_LOW_STOCK "
             f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
         )
-        _persist_query_history(
+        await run_in_threadpool(_persist_query_history, 
             db=db,
             user_id=user_id,
             question=original_query,
@@ -4719,13 +4940,13 @@ async def ask_query(
 
     # Financial totals and worker-pay questions use data-grounded deterministic
     # handlers; never ask the SQL-generating model to infer these formulas.
-    profit_result = _fast_profit_query(query, db, user_id, date_scope)
+    profit_result = await run_in_threadpool(_fast_profit_query, query, db, user_id, date_scope)
     if profit_result is not None:
         print(
             "ASKQUERY PATH=FAST_PROFIT "
             f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
         )
-        _persist_query_history(db=db, user_id=user_id, question=original_query,
+        await run_in_threadpool(_persist_query_history, db=db, user_id=user_id, question=original_query,
                                answer=profit_result["answer"], result_count=len(profit_result["results"]))
         return {
             "query_engine_version": QUERY_ENGINE_VERSION,
@@ -4743,13 +4964,13 @@ async def ask_query(
             "has_more": False,
         }
 
-    worker_pay_result = _fast_worker_payroll_query(query, db, user_id, date_scope)
+    worker_pay_result = await run_in_threadpool(_fast_worker_payroll_query, query, db, user_id, date_scope)
     if worker_pay_result is not None:
         print(
             "ASKQUERY PATH=FAST_WORKER_PAYROLL "
             f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
         )
-        _persist_query_history(db=db, user_id=user_id, question=original_query,
+        await run_in_threadpool(_persist_query_history, db=db, user_id=user_id, question=original_query,
                                answer=worker_pay_result["answer"], result_count=len(worker_pay_result["results"]))
         return {
             "query_engine_version": QUERY_ENGINE_VERSION,
@@ -4769,13 +4990,13 @@ async def ask_query(
 
     # Payment discrepancies have a canonical definition in the ledger:
     # an invoice is overpaid only when recorded payments exceed its total.
-    overpayment_result = _fast_overpayment_query(query, db, user_id, date_scope)
+    overpayment_result = await run_in_threadpool(_fast_overpayment_query, query, db, user_id, date_scope)
     if overpayment_result is not None:
         print(
             "ASKQUERY PATH=FAST_OVERPAYMENTS "
             f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
         )
-        _persist_query_history(
+        await run_in_threadpool(_persist_query_history, 
             db=db,
             user_id=user_id,
             question=original_query,
@@ -4802,13 +5023,13 @@ async def ask_query(
     # This prevents the text-to-SQL model from returning customer-only columns
     # when the question requires invoice details, and avoids unnecessary RAG/LLM
     # work for these known business operations.
-    receivables_result = _fast_receivables_query(query, db, user_id, date_scope)
+    receivables_result = await run_in_threadpool(_fast_receivables_query, query, db, user_id, date_scope)
     if receivables_result is not None:
         print(
             "ASKQUERY PATH=FAST_RECEIVABLES "
             f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
         )
-        _persist_query_history(
+        await run_in_threadpool(_persist_query_history, 
             db=db,
             user_id=user_id,
             question=original_query,
@@ -4849,13 +5070,13 @@ async def ask_query(
         f"fast_path_eligible={str(can_use_fast_path).lower()}"
     )
     if can_use_fast_path:
-        fast_result = _fast_business_query(query, db, user_id, date_scope)
+        fast_result = await run_in_threadpool(_fast_business_query, query, db, user_id, date_scope)
     if fast_result is not None:
         print(
             "ASKQUERY PATH=FAST_KPI "
             f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
         )
-        _persist_query_history(
+        await run_in_threadpool(_persist_query_history, 
             db=db,
             user_id=user_id,
             question=original_query,
@@ -4934,12 +5155,7 @@ async def ask_query(
         re.search(r"\b(sale|sales|sold|revenue|turnover|billed|billing|bill|bills)\b", query, re.IGNORECASE)
         and not re.search(r"\b(sales\s+table|raw\s+sales|raw\s+sale|sale\s+rows?)\b", query, re.IGNORECASE)
     )
-    raw_sales_intent = bool(
-        re.search(r"\b(sales\s+table|raw\s+sales|raw\s+sale|sale\s+rows?)\b", query, re.IGNORECASE)
-    )
-    invoice_intent = bool(
-        re.search(r"\b(invoice|invoices|bill|bills|billing)\b", query, re.IGNORECASE)
-    )
+    raw_sales_intent = _query_explicitly_requests_legacy_sales(query)
 
     if sales_intent and not raw_sales_intent and "invoices" not in processed_tables:
         invoice_content = full_table_catalog.get("invoices")
@@ -4972,6 +5188,32 @@ async def ask_query(
                 "retrieval": "full_table_catalog_intent",
             })
             processed_tables.add("sales")
+
+    # Normal sales reporting uses the canonical invoice flow. An invoice header
+    # alone has no product quantity/name rows, so include its line-item schema and
+    # product catalogue schema explicitly rather than relying on vector retrieval.
+    if sales_intent and not raw_sales_intent:
+        for canonical_table_key in ("invoice_line_items", "inventory"):
+            if canonical_table_key in processed_tables:
+                continue
+            catalog_entry = full_table_catalog.get(canonical_table_key)
+            if isinstance(catalog_entry, dict):
+                content = catalog_entry.get("content", "")
+                catalog_source = catalog_entry.get(
+                    "source", f"business_table_catalog/{canonical_table_key}.txt"
+                )
+            else:
+                content = catalog_entry or ""
+                catalog_source = f"business_table_catalog/{canonical_table_key}.txt"
+            if isinstance(content, str) and content.strip():
+                retrived_table_information.append(content)
+                retrieved_table_records.append({
+                    "table": canonical_table_key,
+                    "source": catalog_source,
+                    "content": content,
+                    "retrieval": "canonical_sales_schema",
+                })
+                processed_tables.add(canonical_table_key)
 
     # Exact entity matches also steer schema retrieval. Without this, a query
     # about a named customer or worker can retrieve only generic sales chunks,
@@ -5011,6 +5253,16 @@ async def ask_query(
         table_name = doc.metadata.get("table")
         source_name = Path(str(source_path).replace("\\", "/")).name if source_path else None
         catalog_key = table_name or (Path(source_name).stem if source_name else None)
+
+        # The legacy sales table is not the default source for normal reporting.
+        # It may be used only when a user explicitly asks for raw/legacy sales data.
+        if (
+            sales_intent
+            and not raw_sales_intent
+            and str(catalog_key or "").casefold() == "sales"
+        ):
+            print("ASKQUERY SCHEMA table=sales skipped reason=legacy_table_not_requested")
+            continue
 
         if source_path not in table_paths:
             table_paths.append(source_path)
@@ -5487,7 +5739,7 @@ async def ask_query(
             schema_context=retrived_table_information_str,
         )
         if retry_sql and (
-            _is_safe_read_only_tenant_select(retry_sql)
+            _is_safe_read_only_tenant_select(retry_sql, question=query)
             and _sql_preserves_resolved_date_scope(retry_sql, date_scope)
         ):
             retry_review_started = time.perf_counter()
@@ -5516,6 +5768,10 @@ async def ask_query(
         r"\s+", " ", sql
     ).strip().rstrip(";").casefold()
     sql = reviewed_sql
+    # The AST tenant-scope check is the final gate, independent of LLM review.
+    if not _is_safe_read_only_tenant_select(sql, question=query) or not _sql_preserves_resolved_date_scope(sql, date_scope):
+        print("ASKQUERY outcome=blocked reason=final_ast_or_date_scope_gate")
+        raise HTTPException(status_code=502, detail="I could not verify tenant isolation for this query, so no shop data was accessed.")
     generated_text += (
         "\n\nIndependent SQL review: "
         + ("approved the generated query." if same_reviewed_sql else "corrected the generated query.")
@@ -5544,14 +5800,14 @@ async def ask_query(
     db_started = time.perf_counter()
     try:
         business_date, previous_business_date = _business_dates()
-        rows = db.execute(
-            text(sql),
+        rows = await run_in_threadpool(
+            _execute_query_rows, db, sql,
             {
                 "user_id": user_id,
                 "business_date": business_date,
                 "previous_business_date": previous_business_date,
             },
-        ).mappings().all()
+        )
     except Exception as exc:
         db.rollback()
         print("SQL execution failed:")
@@ -5579,7 +5835,7 @@ async def ask_query(
                 schema_context=retrived_table_information_str,
             )
         if retry_sql and (
-            not _is_safe_read_only_tenant_select(retry_sql)
+            not _is_safe_read_only_tenant_select(retry_sql, question=query)
             or not _sql_preserves_resolved_date_scope(retry_sql, date_scope)
         ):
             print("ASKQUERY SQL_REPAIR outcome=rejected reason=unsafe_or_date_scope_changed")
@@ -5588,14 +5844,14 @@ async def ask_query(
         if retry_sql:
             try:
                 business_date, previous_business_date = _business_dates()
-                rows = db.execute(
-                    text(retry_sql),
+                rows = await run_in_threadpool(
+                    _execute_query_rows, db, retry_sql,
                     {
                         "user_id": user_id,
                         "business_date": business_date,
                         "previous_business_date": previous_business_date,
                     },
-                ).mappings().all()
+                )
                 sql = retry_sql
                 print("ASKQUERY SQL_REPAIR outcome=success repair_llm_calls=1")
             except Exception as retry_exc:
@@ -5619,7 +5875,7 @@ async def ask_query(
 
     answer_text = format_query_answer(encoded_rows, query_plan, sql)
 
-    _persist_query_history(
+    await run_in_threadpool(_persist_query_history, 
         db=db,
         user_id=user_id,
         question=original_query,
@@ -5635,8 +5891,7 @@ async def ask_query(
         "answer": answer_text,
         "message": answer_text,
         "generated_sql": sql,
-        "generated_model_response": generated_text,
-        "retrieved_table_information": retrieved_table_records,
+        # Generated prompt output and retrieved schema stay server-side.
         "sql": sql,
         "row_count": len(encoded_rows),
         "results": encoded_rows,

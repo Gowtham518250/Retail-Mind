@@ -1,5 +1,8 @@
 """Atomic per-shop daily AI quota gate for /askquery and /askquery/voice."""
 import logging
+import time
+from collections import defaultdict, deque
+from threading import Lock
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -16,7 +19,49 @@ from fastapi.security import HTTPAuthorizationCredentials
 
 logger = logging.getLogger(__name__)
 BUSINESS_TZ = ZoneInfo("Asia/Kolkata")
-AI_PATHS = {"/askquery", "/askquery/voice", "/api/agent/chat", "/api/agent/voice", "/api/agent/speech"}
+AI_PATHS = {
+    "/askquery", "/askquery/voice", "/askquery/translate-batch",
+    "/api/agent/chat", "/api/agent/voice", "/api/agent/speech",
+    "/api/inventory/voice-billing/parse-audio",
+}
+
+# Per-process burst guard complements the database-backed daily per-shop quota.
+# The daily quota remains the cross-worker hard cap; this short-window guard
+# prevents accidental rapid retries from multiplying paid provider requests.
+_AI_BURST_LOCK = Lock()
+_AI_BURST_EVENTS = defaultdict(deque)
+_AI_BURST_WINDOW_SECONDS = 60.0
+_AI_BURST_LIMITS = {
+    "/api/inventory/voice-billing/parse-audio": 4,
+    "/api/agent/voice": 6,
+    "/api/agent/speech": 10,
+    "/api/agent/chat": 12,
+    "/askquery": 15,
+    "/askquery/voice": 8,
+    "/askquery/translate-batch": 15,
+}
+
+
+def _allow_ai_burst(shop_id: int, path: str) -> bool:
+    limit = _AI_BURST_LIMITS.get(path)
+    if not limit:
+        return True
+    now = time.monotonic()
+    key = (int(shop_id), path)
+    with _AI_BURST_LOCK:
+        events = _AI_BURST_EVENTS[key]
+        while events and now - events[0] >= _AI_BURST_WINDOW_SECONDS:
+            events.popleft()
+        if len(events) >= limit:
+            return False
+        events.append(now)
+        if len(_AI_BURST_EVENTS) > 5000:
+            for stale_key, stale_events in list(_AI_BURST_EVENTS.items()):
+                while stale_events and now - stale_events[0] >= _AI_BURST_WINDOW_SECONDS:
+                    stale_events.popleft()
+                if not stale_events:
+                    _AI_BURST_EVENTS.pop(stale_key, None)
+        return True
 
 
 def _reserve_ai_quota_slot(auth: str):
@@ -132,6 +177,17 @@ class SubscriptionAIQuotaMiddleware(BaseHTTPMiddleware):
 
         if denied_response is not None:
             return denied_response
+
+        if not _allow_ai_burst(shop_id, request.url.path):
+            try:
+                await run_in_threadpool(_finalize_ai_quota_slot, shop_id, usage_date, consume=False)
+            except Exception:
+                logger.exception("AI quota reservation release after burst rejection failed")
+            return JSONResponse(
+                {"detail": "Too many AI requests in a short period. Please wait and try again.", "code": "AI_BURST_LIMIT"},
+                status_code=429,
+                headers={"Retry-After": "60"},
+            )
 
         try:
             response = await call_next(request)

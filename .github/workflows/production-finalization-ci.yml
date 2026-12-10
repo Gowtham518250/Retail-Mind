@@ -174,6 +174,8 @@ jobs:
           pytest -q tests/test_agent_voice_route.py
           pytest -q tests/test_voice_billing_core.py
           pytest -q tests/test_query_retrieval_quality.py
+          pytest -q tests/test_query_safety_cte_union.py
+          pytest -q tests/test_query_top_selling_quantity.py
           pytest -q tests/test_support_chat_contract.py
           pytest -q tests/test_support_chat_retrieval.py
           pytest -q tests/test_sales_analytics_regression.py
@@ -198,6 +200,8 @@ jobs:
           pytest -q tests/test_ai_query_handler_filters.py
           pytest -q tests/test_voice_billing_fastpath.py
           pytest -q tests/test_voice_billing_grounding.py
+          pytest -q tests/test_voice_billing_plural_and_fraction.py
+          pytest -q tests/test_live_test_safety.py
           pytest -q tests/test_agent_registry.py -k 'bill_follow_up or bill_instruction_filler or yes_confirmation or grounded_bill_facts'
           pytest -q tests/test_inventory_upload_ai_contract.py
           pytest -q tests/test_purchase_order_recommendations_contract.py

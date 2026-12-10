@@ -151,6 +151,7 @@ _FRACTION_WORDS: dict[str, Decimal] = {
     "quarter": Decimal("0.25"), "paav": Decimal("0.25"), "pav": Decimal("0.25"),
     "paavu": Decimal("0.25"), "పావు": Decimal("0.25"), "పావ్": Decimal("0.25"),
     "पाव": Decimal("0.25"),
+    "sawa": Decimal("1.25"), "सवा": Decimal("1.25"),
     "dedh": Decimal("1.5"), "deadh": Decimal("1.5"), "डेढ़": Decimal("1.5"),
     "डेढ": Decimal("1.5"), "okatinnara": Decimal("1.5"), "ఒకటిన్నర": Decimal("1.5"),
     "ఒకటిన్నర్": Decimal("1.5"), "dhai": Decimal("2.5"), "adhai": Decimal("2.5"),
@@ -334,8 +335,14 @@ _STOP = {
 }
 
 
+_PACKAGE_SIZE_RE = re.compile(
+    r"(?<![\w.])(\d+(?:\.\d+)?)\s*(packs?|packets?|boxes?|bottles?|sachets?|dozen|doz|pcs?|pieces?)(?![\w])",
+    re.IGNORECASE,
+)
+
+
 def size_tokens(text: str) -> frozenset[str]:
-    """Canonical pack-size tokens: "100 g" -> "100g", "1 kg" -> "1000g", "1.5 l" -> "1500ml"."""
+    """Canonical physical and package sizes without conflating dimensions."""
     out: set[str] = set()
     for value, unit in _SIZE_RE.findall(unicodedata.normalize("NFKC", text or "")):
         info = canonical_unit(unit)
@@ -347,6 +354,18 @@ def size_tokens(text: str) -> frozenset[str]:
             continue
         suffix = "g" if info.dimension == "mass" else "ml"
         out.add(f"{base:f}{suffix}")
+    package_aliases = {
+        "packets": "packet", "packet": "packet", "packs": "pack", "pack": "pack",
+        "boxes": "box", "box": "box", "bottles": "bottle", "bottle": "bottle",
+        "sachets": "sachet", "sachet": "sachet", "doz": "dozen", "dozen": "dozen",
+        "pcs": "piece", "pc": "piece", "pieces": "piece", "piece": "piece",
+    }
+    for value, unit in _PACKAGE_SIZE_RE.findall(unicodedata.normalize("NFKC", text or "")):
+        try:
+            amount = Decimal(value).normalize()
+        except InvalidOperation:
+            continue
+        out.add(f"{amount:f}{package_aliases[unit.casefold()]}")
     return frozenset(out)
 
 
@@ -520,7 +539,14 @@ def custom_name_is_grounded(
     """
     haystacks = [normalize(t) for t in transcripts if t]
     hay_tokens = {stem_token(tok) for h in haystacks for tok in h.split()}
-    hay_compact = " ".join(h.replace(" ", "") for h in haystacks)
+    hay_token_sequences = []
+    for haystack in haystacks:
+        words = haystack.split()
+        hay_token_sequences.extend(
+            "".join(words[start:end])
+            for start in range(len(words))
+            for end in range(start + 1, min(len(words), start + 5) + 1)
+        )
     testable = False
     for name in names:
         norm = normalize(name or "")
@@ -539,7 +565,8 @@ def custom_name_is_grounded(
         testable = True
         if all(t in hay_tokens for t in tokens):
             return True
-        compact = norm.replace(" ", "")
-        if len(compact) >= 4 and compact in hay_compact:
+        compact = "".join(norm.split())
+        # Compact phrase must align with complete transcript token edges.
+        if len(compact) >= 4 and compact in hay_token_sequences:
             return True
     return not testable

@@ -41,6 +41,7 @@ from growth_marketing_automation import enqueue_product_created_trigger
 from stock_service import StockService
 from voice_billing_fastpath import try_fast_parse as _vb_try_fast_parse
 from voice_billing_core import (
+    _FRACTION_WORDS as _VB_FRACTION_WORDS,
     canonical_unit as _vb_canonical_unit,
     convert_quantity as _vb_convert_quantity,
     custom_name_is_grounded as _vb_custom_name_is_grounded,
@@ -3174,22 +3175,89 @@ def _voice_billing_is_exact_family_alias(value: str, canonical_key: Optional[str
     )
 
 
+_VOICE_BILLING_IRREGULAR_PLURAL_SINGULARS = {
+    "children": "child", "men": "man", "women": "woman", "people": "person",
+    "mice": "mouse", "geese": "goose", "teeth": "tooth", "feet": "foot",
+    "knives": "knife", "wives": "wife", "lives": "life", "leaves": "leaf",
+    "loaves": "loaf", "wolves": "wolf", "shelves": "shelf", "halves": "half",
+    "calves": "calf", "thieves": "thief", "scarves": "scarf", "dwarves": "dwarf",
+    "buses": "bus", "tomatoes": "tomato", "potatoes": "potato", "heroes": "hero",
+    "echoes": "echo", "mangoes": "mango", "volcanoes": "volcano",
+    "tornadoes": "tornado", "mosquitoes": "mosquito",
+}
+_VOICE_BILLING_IE_PLURALS = {
+    # These are plurals of words ending in "ie", not consonant + "y".
+    "cookies", "movies", "brownies", "smoothies", "rookies", "zombies",
+    "genies", "collies", "hoodies", "freebies", "newbies", "selfies",
+    "pies", "ties", "fries", "lies", "dies",
+}
+_VOICE_BILLING_INVARIANT_PLURALS = {
+    "series", "species", "news", "status", "analysis", "basis", "crisis",
+    "axis", "asparagus", "mathematics",
+}
+
+
+def _voice_billing_singularize_english_token(token: str) -> str:
+    """Fold common English plurals conservatively without corrupting valid words."""
+    token = _voice_billing_normalize(str(token or "")).strip()
+    if not token or not token.isascii() or len(token) <= 3:
+        return token
+    if token in _VOICE_BILLING_INVARIANT_PLURALS:
+        return token
+    if token in _VOICE_BILLING_IRREGULAR_PLURAL_SINGULARS:
+        return _VOICE_BILLING_IRREGULAR_PLURAL_SINGULARS[token]
+    if token in _VOICE_BILLING_IE_PLURALS:
+        if token == "fries":
+            return "fry"
+        if token == "dies":
+            return "die"
+        return token[:-1]
+    if token.endswith("ies") and len(token) > 4:
+        return token[:-3] + "y"
+    if token.endswith(("ches", "shes", "xes", "zes", "sses")):
+        return token[:-2]
+    if token.endswith("oes") and len(token) > 4:
+        # Keep "shoes", "toes", "foes" as shoe/toe/foe; the common -oes
+        # product plurals above are handled by the explicit map.
+        return token[:-1]
+    if token.endswith("s") and not token.endswith(("ss", "us", "is")):
+        return token[:-1]
+    return token
+
+
 def _voice_billing_product_identity_tokens(value: str) -> set[str]:
-    """Return canonical identity tokens with conservative English plural folding."""
-    tokens = set(_voice_billing_normalize(str(value or "")).split())
-    result: set[str] = set()
-    for token in tokens:
-        if not token.isascii() or len(token) <= 3:
-            result.add(token)
-        elif token.endswith("ies") and len(token) > 4:
-            result.add(token[:-3] + "y")
-        elif token.endswith(("ches", "shes", "xes", "zes", "sses", "oes")):
-            result.add(token[:-2])
-        elif token.endswith("s") and not token.endswith(("ss", "us", "is")):
-            result.add(token[:-1])
-        else:
-            result.add(token)
-    return result
+    """Return identity tokens with conservative English plural normalization."""
+    return {
+        _voice_billing_singularize_english_token(token)
+        for token in _voice_billing_normalize(str(value or "")).split()
+        if token
+    }
+
+
+def _voice_billing_fold_phrase(value: str) -> str:
+    """Normalize a phrase and fold common English plurals without reordering words."""
+    return " ".join(
+        _voice_billing_singularize_english_token(token)
+        for token in _voice_billing_normalize(str(value or "")).split()
+        if token
+    )
+
+
+def _voice_billing_phrase_in_text(phrase: str, text: str) -> bool:
+    """Whole-word phrase containment that tolerates known singular/plural forms."""
+    folded_phrase = _voice_billing_fold_phrase(phrase)
+    folded_text = _voice_billing_fold_phrase(text)
+    return bool(folded_phrase) and f" {folded_phrase} " in f" {folded_text} "
+
+
+def _voice_billing_fold_token_set(tokens) -> set[str]:
+    """Fold token collections while preserving product identity words."""
+    folded: set[str] = set()
+    for value in tokens or ():
+        for token in _voice_billing_normalize(str(value or "")).split():
+            if token:
+                folded.add(_voice_billing_singularize_english_token(token))
+    return folded
 
 def _voice_billing_display_case_spoken_phrase(value: str) -> str:
     """Title-case plain lowercase words while preserving mixed-case brands."""
@@ -3218,9 +3286,27 @@ def _voice_billing_source_line_product_tokens(
         "ರೂಪಾಯಿಗಳು", "રૂપિયા", "রুপি", "টাকা",
     }
     product_tokens: list[str] = []
+    fraction_quantity_words = set(_VB_FRACTION_WORDS) | {"sawa"}
     for evidence in evidence_transcripts:
-        for raw_token in str(evidence or "").split():
-            normalized_tokens = _voice_billing_normalize(raw_token).split()
+        raw_tokens = str(evidence or "").split()
+        token_pairs = [
+            (token, raw_token)
+            for raw_token in raw_tokens
+            for token in _voice_billing_normalize(raw_token).split()
+        ]
+        evidence_tokens = [token for token, _raw_token in token_pairs]
+        for token_index, (token, raw_token) in enumerate(token_pairs):
+            following = evidence_tokens[token_index + 1:token_index + 3]
+            unit_follows = bool(following and _vb_canonical_unit(following[0]) is not None)
+            if (
+                not unit_follows
+                and len(following) == 2
+                and following[0] in {"a", "an", "of"}
+            ):
+                unit_follows = _vb_canonical_unit(following[1]) is not None
+            if token in fraction_quantity_words and unit_follows:
+                continue
+            normalized_tokens = [token]
             for token in normalized_tokens:
                 if token in ignored or token in _VOICE_BILLING_NUMBER_WORDS or token in _VOICE_BILLING_SCALE_WORDS:
                     continue
@@ -4531,7 +4617,7 @@ async def parse_voice_billing(
             for field in ("product_name_local", "product_name_en", "product_name")
         ]
         local_name_is_spoken = any(
-            phrase and f" {phrase} " in f" {source_text} "
+            phrase and _voice_billing_phrase_in_text(phrase, source_text)
             for phrase in extracted_phrases
         )
         identity_evidence = _voice_billing_item_evidence_transcripts(
@@ -4567,14 +4653,14 @@ async def parse_voice_billing(
         if (
             source_phrase_is_english
             and proposed_tokens_before_repair
-            and proposed_tokens_before_repair.issubset(set(spoken_identity_tokens))
+            and _voice_billing_fold_token_set(proposed_tokens_before_repair).issubset(_voice_billing_fold_token_set(spoken_identity_tokens))
             and (
                 not local_tokens_before_repair
-                or local_tokens_before_repair.issubset(set(spoken_identity_tokens))
+                or _voice_billing_fold_token_set(local_tokens_before_repair).issubset(_voice_billing_fold_token_set(spoken_identity_tokens))
             )
             and (
-                proposed_tokens_before_repair != set(spoken_identity_tokens)
-                or local_tokens_before_repair != set(spoken_identity_tokens)
+                _voice_billing_fold_token_set(proposed_tokens_before_repair) != _voice_billing_fold_token_set(spoken_identity_tokens)
+                or _voice_billing_fold_token_set(local_tokens_before_repair) != _voice_billing_fold_token_set(spoken_identity_tokens)
             )
         ):
             # Keep spelling/casing from the source transcript. title() corrupts
@@ -4670,7 +4756,7 @@ async def parse_voice_billing(
         )
         source_phrase_not_preserved = bool(
             spoken_product_token_set
-            and not spoken_product_token_set.issubset(extracted_identity_tokens)
+            and not _voice_billing_fold_token_set(spoken_product_token_set).issubset(_voice_billing_fold_token_set(extracted_identity_tokens))
             and not exact_source_family_alias
         )
         if confidence_too_low:
@@ -4714,12 +4800,12 @@ async def parse_voice_billing(
         exact_name_matches = []
         proposed_key = _voice_billing_normalize(proposed_name)
         proposed_name_is_spoken = bool(
-            proposed_key and f" {proposed_key} " in f" {source_text} "
+            proposed_key and _voice_billing_phrase_in_text(proposed_key, source_text)
         )
         if local_name_is_spoken and proposed_name_is_spoken:
             exact_name_matches = [
                 candidate for candidate in products
-                if _voice_billing_normalize(str(candidate.product_name or "")) == proposed_key
+                if _voice_billing_fold_phrase(str(candidate.product_name or "")) == _voice_billing_fold_phrase(proposed_key)
             ]
         if (
             (resolution is None or resolution.status == "none")
@@ -4794,7 +4880,7 @@ async def parse_voice_billing(
             # phrase and require the owner to verify its translation.
             complete_proposed_name_spoken = bool(
                 proposed_key
-                and f" {proposed_key} " in f" {source_text} "
+                and _voice_billing_phrase_in_text(proposed_key, source_text)
             )
             unverified_localized_identity = bool(
                 display_language not in {"auto", "en"}
@@ -5094,8 +5180,23 @@ async def parse_voice_billing(
         explicit_rate = bool(re.search(
             r"(?:\bper\s*(?:kg|kilo(?:gram)?s?|g(?:m|ram)?s?|lit(?:re|er)s?|ml)\b|"
             r"/\s*(?:kg|kilo(?:gram)?s?|g(?:m|ram)?s?|lit(?:re|er)s?|ml)\b|"
-            r"\b(?:rate|each)\s+(?:per\s+)?(?:kg|kilo(?:gram)?s?|g(?:m|ram)?s?|lit(?:re|er)s?|ml)\b)",
+            r"\b(?:rate|each|apiece)\b|"
+            r"\bper\s+(?:item|piece|unit|egg|soap|biscuit|packet|bottle)\b|"
+            r"\b(?:rate|each|apiece)\s+(?:per\s+)?(?:kg|kilo(?:gram)?s?|g(?:m|ram)?s?|lit(?:re|er)s?|ml)\b|"
+            # Telugu: per-unit/rate markers, with or without a named unit.
+            r"ప్రతి(?:\s*(?:ఒక్కటి|ఒక్కొక్కటి|కిలో|కేజీ|గ్రాము|గ్రాముకు|లీటరు|లీటర్))?|"
+            r"(?:కిలో|కేజీ|గ్రాము|లీటరు|లీటర్)(?:కు|కి)\b|చొప్పున|ఒక్కొక్కటి|"
+            # Hindi/Marathi: प्रति किलो, प्रति item, किलो के हिसाब से, प्रत्येकी.
+            r"प्रति(?:\s*(?:किलो|किलोग्राम|ग्राम|लीटर|वस्तु|नग|एक))?|प्रत्येक|प्रत्येकी|"
+            r"(?:किलो|किलोग्राम|ग्राम|लीटर)\s*के\s*हिसाब\s*से|एक-एक|"
+            # Tamil/Kannada/Malayalam: per-each / per-unit expressions.
+            r"ஒவ்வொன்றுக்கும்|ஒன்றுக்கு|ஒவ்வொன்றாக|ஒவ்வொரு|"
+            r"ಪ್ರತಿ|ಪ್ರತಿಯೊಂದು|ಪ್ರತಿಯೊಂದಕ್ಕೆ|ಒಂದಕ್ಕೆ|ಒಂದೊಂದು|"
+            r"ഓരോ|ഒന്നിന്|ഓരോന്നിനും|"
+            # Gujarati/Bengali: per-item/per-unit expressions.
+            r"દરેક|પ્રતિ|દરેકને|એકેક|প্রতি|প্রত্যেক|প্রতিটা|একেক)",
             price_context,
+            flags=re.IGNORECASE,
         ))
         if quantity == Decimal("1") and normalized_spoken_unit not in weighted_units and kind == "line_total":
             # For a single count-based item, per-unit price and line total are
@@ -5243,6 +5344,23 @@ async def parse_voice_billing(
                 if kind == "unit":
                     unit_price = amount
                     price_source = "spoken_unit"
+                    # If a multi-quantity unit amount equals catalog_price * quantity,
+                    # it may actually be a line total. Without an explicit per-unit
+                    # marker, ask instead of silently multiplying the customer's price.
+                    if (
+                        catalog_price > 0
+                        and quantity > Decimal("1")
+                        and amount != catalog_price
+                        and amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                        == (catalog_price * quantity).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                        and not explicit_rate
+                    ):
+                        price_needs_confirmation = True
+                        price_warning = (
+                            f"Heard {amount} as the price per item, but it equals the catalog "
+                            f"price for all {quantity.normalize():f}. Confirm whether it is per item or the total."
+                        )
+                        unresolved.append(f"{product_name}: per-item or total price needs confirmation")
                 else:
                     unit_price = (amount / quantity).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
                     price_source = "spoken_line_total"
@@ -5754,7 +5872,17 @@ async def parse_voice_billing_audio(
     db: Session = Depends(get_db),
 ):
     """Transcribe with Saaras v4, cross-check English translation, then run the item LLM."""
-    language_code = (language_code or "auto").strip().lower()
+    language_code = (language_code or "auto").strip().lower().replace("_", "-")
+    # Preserve the legacy UI/API alias while using the canonical BCP-47 base code.
+    if language_code == "english":
+        language_code = "en"
+    allowed_language_codes = {
+        "auto", "und", "en", "en-in", "hi", "hi-in", "te", "te-in",
+        "ta", "ta-in", "kn", "kn-in", "ml", "ml-in", "mr", "mr-in",
+        "bn", "bn-in", "gu", "gu-in", "pa", "pa-in",
+    }
+    if language_code not in allowed_language_codes:
+        raise HTTPException(status_code=422, detail="Unsupported voice language code.")
     # The legacy duration field is ignored; measured media duration drives limits and cost.
     audio_bytes, audio_filename, content_type, audio_duration_ms = await read_validated_audio_upload(
         audio, max_bytes=20 * 1024 * 1024, default_filename="voice-billing.wav"
@@ -5789,20 +5917,12 @@ async def parse_voice_billing_audio(
         except Exception as exc:
             return exc, (time.perf_counter() - started) * 1000.0
 
-    dual_pass_enabled = os.getenv("SARVAM_VOICE_BILLING_DUAL_PASS", "true").strip().lower() not in {
-        "0", "false", "no", "off",
-    }
-    should_translate_audio = dual_pass_enabled and language_code not in {"en", "en-in", "english"}
-    if should_translate_audio:
-        # Send the same clip through native transcription and English translation.
-        # Concurrent calls keep the additional cross-check latency low.
-        (transcription, asr_ms), (sarvam_translation, speech_translation_ms) = await asyncio.gather(
-            _call_sarvam("transcribe"),
-            _call_sarvam("translate"),
-        )
-    else:
-        transcription, asr_ms = await _call_sarvam("transcribe")
-        sarvam_translation, speech_translation_ms = None, 0.0
+    # Exactly one Sarvam request per recording. Non-English translation uses
+    # the existing Groq text fallback after ASR; numbers remain grounded in the
+    # original-language transcript, not the translated text.
+    should_translate_audio = False
+    transcription, asr_ms = await _call_sarvam("transcribe")
+    sarvam_translation, speech_translation_ms = None, 0.0
 
     if isinstance(transcription, Exception):
         exc = transcription
@@ -5890,8 +6010,6 @@ async def parse_voice_billing_audio(
     parsed["timing_ms"] = parse_timing
 
     modes_attempted = ["transcribe"]
-    if should_translate_audio:
-        modes_attempted.append("translate")
     estimated_cost_inr, cost_status = _voice_billing_estimated_sarvam_cost(
         audio_duration_ms=audio_duration_ms,
         modes_attempted=modes_attempted,

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
@@ -423,6 +423,25 @@ def update_agent_settings(
     return _build_agent_control_snapshot(db, shop_id)
 
 
+def _safe_provider_status(status_code) -> int:
+    """Map provider failures without confusing provider credentials with user auth.
+
+    A Sarvam 401/403 means the server's provider credentials or provider
+    permissions failed; returning those codes can make the app log the owner out.
+    """
+    try:
+        code = int(status_code)
+    except (TypeError, ValueError, OverflowError):
+        return 503
+    if code == 429:
+        return 429
+    if code in (408, 504):
+        return 504
+    if code < 400 or code > 599:
+        return 503
+    return 502
+
+
 @router.post("/chat")
 async def agent_chat(
     data: AgentChatRequest,
@@ -476,9 +495,7 @@ async def agent_voice(
             keyterms=[],
         )
     except SarvamSpeechError as exc:
-        status = int(exc.status_code or 503)
-        if status < 400 or status > 599:
-            status = 503
+        status = _safe_provider_status(exc.status_code)
         raise HTTPException(status_code=status, detail="Voice transcription is temporarily unavailable.") from exc
 
     transcript = str(transcription.get("transcript") or "").strip()
@@ -523,9 +540,7 @@ async def agent_speech(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except SarvamTTSError as exc:
-        status = int(exc.status_code or 503)
-        if status < 400 or status > 599:
-            status = 503
+        status = _safe_provider_status(exc.status_code)
         raise HTTPException(status_code=status, detail="Speech synthesis is temporarily unavailable.") from exc
 
     return Response(
@@ -592,7 +607,7 @@ def agent_pending_actions(
         .filter(
             AgentPendingAction.user_id == shop_id,
             AgentPendingAction.status == "PENDING",
-            AgentPendingAction.expires_at > datetime.utcnow(),
+            AgentPendingAction.expires_at > datetime.now(timezone.utc).replace(tzinfo=None),
         )
         .order_by(AgentPendingAction.created_at.desc())
         .limit(30)

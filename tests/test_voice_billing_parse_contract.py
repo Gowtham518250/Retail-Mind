@@ -880,17 +880,18 @@ def test_audio_endpoint_uses_sarvam_then_passes_transcript_to_parser(monkeypatch
 
     assert captured["transcribe_args"]["api_key"] == "unit-test-key"
     assert captured["transcribe_args"]["keyterms"] == []
-    assert captured["translate_args"]["keyterms"] == []
-    assert set(captured["sarvam_modes"]) == {"transcribe", "translate"}
+    assert captured["sarvam_modes"] == ["transcribe"]
+    assert "translate_args" not in captured
     assert captured["assess_kwargs"].get("catalog_names") == []
     assert captured["transcribe_args"]["language_code"] == "auto"
     assert captured["assessed_text"] == "రెండు కిలోల బియ్యం 50"
     assert captured["transcript"] == "రెండు కిలోల బియ్యం 50"
-    assert captured["english_translation"] == "2 kg rice 50"
+    assert captured["english_translation"] is None
     assert captured["language_code"] == "te"
     assert captured["user_id"] == 7
     assert result["transcription_provider"] == "Sarvam AI"
     assert result["transcription_model"] == "saaras:v4"
+    assert result["speech_translation_provider"] is None
     assert result["detected_language"] == "te"
 
 
@@ -1731,3 +1732,57 @@ def test_sarvam_cost_estimate_rejects_invalid_rate_configuration():
 )
 def test_sarvam_rest_audio_duration_validation(duration, expected):
     assert _voice_billing_validate_audio_duration_ms(duration) == expected
+
+
+def test_audio_endpoint_preserves_english_locale_alias(monkeypatch):
+    import asyncio
+    import inventory as inventory_module
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("SARVAM_API_KEY", "unit-test-key")
+    captured = {}
+
+    async def fake_read(*_args, **_kwargs):
+        return b"fake-audio", "audio.wav", "audio/wav", 1000
+
+    def fake_transcribe(**kwargs):
+        captured["sarvam_language_code"] = kwargs["language_code"]
+        return {
+            "transcript": "one rice",
+            "language_code": "en-IN",
+            "model": "saaras:v4",
+            "provider": "Sarvam AI",
+        }
+
+    def fake_assess(payload, **_kwargs):
+        return SimpleNamespace(
+            accepted=True,
+            reason="ok_unscored",
+            text=payload["text"],
+            kept_segments=1,
+            dropped_segments=0,
+            public=lambda: {"accepted": True},
+        )
+
+    async def fake_parse(request, *, user_id, db):
+        captured["parsed_language_code"] = request.language_code
+        return {"success": True, "items": [], "needs_clarification": False}
+
+    monkeypatch.setattr(inventory_module, "read_validated_audio_upload", fake_read)
+    monkeypatch.setattr(inventory_module, "transcribe_with_sarvam", fake_transcribe)
+    monkeypatch.setattr(inventory_module, "_assess_transcription", fake_assess)
+    monkeypatch.setattr(inventory_module, "parse_voice_billing", fake_parse)
+
+    result = asyncio.run(
+        inventory_module.parse_voice_billing_audio(
+            audio=object(),
+            language_code="english",
+            audio_duration_ms=None,
+            user_id=9,
+            db=object(),
+        )
+    )
+
+    assert captured["sarvam_language_code"] == "en"
+    assert captured["parsed_language_code"] == "en"
+    assert result["detected_language"] == "en"
