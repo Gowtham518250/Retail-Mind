@@ -9,7 +9,10 @@ os.environ.setdefault("SECRET_KEY", "retail-mind-agent-ci-only-not-for-productio
 
 from agentic.registry import list_capabilities
 from agentic.tools import KhataLedgerMovementArgs, TOOL_DEFINITIONS
-from agentic.khata_actions import prepare_khata_ledger_movement
+from agentic.khata_actions import (
+    _extract_spoken_khata_customer_name,
+    prepare_khata_ledger_movement,
+)
 from models import AgentPendingAction, Customer, KhataBalance, KhataHistory
 
 
@@ -122,6 +125,47 @@ def test_name_only_khata_credit_prepares_preview_without_mutating_ledger():
     assert result["preview"]["customer_phone_last4"] is None
     assert db.added[0].payload["customer_phone"] is None
     assert db.added[0].status == "PENDING"
+
+
+def test_spoken_telugu_customer_name_is_extracted_conservatively():
+    request_text = "గౌతమ్ అనే కస్టమర్కి ఐదు వేలు బాకీ రాయి. ఫోన్ నంబరు 9876543210."
+    assert _extract_spoken_khata_customer_name(request_text) == "గౌతమ్"
+    assert _extract_spoken_khata_customer_name("add 5000 to khata for a customer") is None
+
+
+def test_phone_only_credit_uses_spoken_name_when_tool_omits_name():
+    db = _Db(khata_matches=[], customer_matches=[])
+    result = prepare_khata_ledger_movement(
+        db,
+        shop_id=42,
+        conversation_id="conversation-telugu-name",
+        request_text="గౌతమ్ అనే కస్టమర్కి ఐదు వేలు బాకీ రాయి. ఫోన్ నంబరు 9876543210.",
+        operation="CREDIT",
+        customer_phone="9876543210",
+        amount=Decimal("5000"),
+        customer_name=None,
+    )
+    assert result["success"] is True
+    assert result["preview"]["customer_name"] == "గౌతమ్"
+    assert db.added[0].payload["customer_name"] == "గౌతమ్"
+
+
+def test_unknown_phone_without_spoken_or_saved_name_requests_clarification():
+    db = _Db(khata_matches=[], customer_matches=[])
+    result = prepare_khata_ledger_movement(
+        db,
+        shop_id=42,
+        conversation_id="conversation-missing-name",
+        request_text="record a Khata credit of 5000 for this phone number",
+        operation="CREDIT",
+        customer_phone="9876543210",
+        amount=Decimal("5000"),
+        customer_name=None,
+    )
+    assert result["success"] is False
+    assert result["needs_clarification"] is True
+    assert "customer's name" in result["message"]
+    assert db.added == []
 
 
 def test_name_only_khata_lookup_rejects_duplicate_names():
