@@ -5960,7 +5960,12 @@ def _voice_billing_supported_sarvam_language_code(value: str | None) -> str | No
         language_code = "en"
     if language_code in {"auto", "und"}:
         return language_code
-    return None if sarvam_language_code(language_code) == "unknown" else language_code
+    if sarvam_language_code(language_code) != "unknown":
+        return language_code
+    # Sarvam's Odia alias is registered as "or" / "od-IN", not "or-IN".
+    # Try the base locale for regional tags before rejecting a supported language.
+    base_code = language_code.split("-", 1)[0]
+    return base_code if sarvam_language_code(base_code) != "unknown" else None
 
 
 @router.post("/voice-billing/parse-audio")
