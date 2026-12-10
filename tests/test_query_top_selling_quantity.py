@@ -216,3 +216,39 @@ def test_normal_sales_question_is_blocked_from_legacy_sales_table(monkeypatch):
         legacy_sql,
         question="Show the raw sales table for this shop.",
     )
+
+
+def test_invoice_first_guarded_legacy_fallback_remains_allowed(monkeypatch):
+    catalog = {
+        "invoices": {
+            "content": (
+                "TABLE: invoices\\n"
+                "COLUMNS:\\n"
+                "- user_id (integer): authenticated shop scope\\n"
+            )
+        },
+        "sales": {
+            "content": (
+                "TABLE: sales\\n"
+                "COLUMNS:\\n"
+                "- shopkeeper_id (integer): authenticated shop scope\\n"
+                "- quantity (integer)\\n"
+            )
+        },
+    }
+    monkeypatch.setattr(query_retrival, "full_table_catalog", catalog)
+    invoice_first_sql = (
+        "WITH invoice_rows AS ("
+        "SELECT COUNT(*) AS cnt FROM invoices i WHERE i.user_id = :user_id"
+        "), sales_rows AS ("
+        "SELECT SUM(s.quantity) AS qty FROM sales s WHERE s.shopkeeper_id = :user_id"
+        ") "
+        "SELECT CASE WHEN invoice_rows.cnt > 0 THEN invoice_rows.cnt "
+        "ELSE sales_rows.qty END AS selected_total "
+        "FROM invoice_rows CROSS JOIN sales_rows"
+    )
+
+    assert query_retrival._is_safe_read_only_tenant_select(
+        invoice_first_sql,
+        question="How many units did I sell?",
+    )
