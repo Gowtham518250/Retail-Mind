@@ -336,7 +336,7 @@ _STOP = {
 
 
 _PACKAGE_SIZE_RE = re.compile(
-    r"(?<![\w.])(\d+(?:\.\d+)?)\s*(packs?|packets?|box(?:es)?|bottles?|sachets?|dozen|doz|pcs?|pieces?)(?![\w])",
+    r"(?<![\w.])(\d+(?:\.\d+)?)\s*-?\s*(packs?|packets?|box(?:es)?|bottles?|sachets?|dozen|doz|pcs?|pieces?)(?![\w])",
     re.IGNORECASE,
 )
 
