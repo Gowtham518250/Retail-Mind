@@ -5153,7 +5153,7 @@ async def parse_voice_billing(
                 reported_price = spoken_amount_value
                 price_grounded = (
                     reported_price is not None
-                    and reported_price != spoken_quantity
+                    and (price_amount_recovered or reported_price != spoken_quantity)
                     and _vb_quantity_is_grounded(
                         reported_price,
                         price_evidence_transcripts,
