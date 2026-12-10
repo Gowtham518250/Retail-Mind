@@ -2224,7 +2224,7 @@ def _fast_top_product_quantity_query(
         item = results[0]
         answer = (
             f"The best-selling product {scope_text} was {item['product_name']}, "
-            f"with {item['quantity_sold']:g} unit(s) sold."
+            f"with a recorded sales quantity of {item['quantity_sold']:g}."
         )
     else:
         tied_products = ", ".join(
@@ -2232,8 +2232,8 @@ def _fast_top_product_quantity_query(
             for item in results
         )
         answer = (
-            f"These products are tied for the highest quantity sold {scope_text}: "
-            f"{tied_products} unit(s)."
+            f"These products are tied for the highest sales quantity {scope_text}: "
+            f"{tied_products} (recorded quantity)."
         )
 
     return {
