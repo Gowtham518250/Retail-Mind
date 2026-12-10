@@ -172,3 +172,24 @@ def test_explicit_multilingual_per_unit_cue_avoids_false_total_warning(monkeypat
     assert item["unit_price"] == 72.0
     assert item["price_needs_confirmation"] is False
     assert item["needs_confirmation"] is False
+
+
+def test_telugu_product_name_containing_rate_prefix_keeps_line_total(monkeypatch):
+    line = _line("Pratibha Rice", 2, "kg", 100, "line_total")
+    line["product_name_local"] = "ప్రతిభ rice"
+    result, *_ = _run_voice_billing_endpoint(
+        monkeypatch,
+        [line],
+        transcript="2 kg ప్రతిభ rice 100",
+        language_code="te-IN",
+        translated_text="2 kg Pratibha Rice 100",
+        catalog_products=[_p(8, "Pratibha Rice", "kg", 50)],
+    )
+
+    assert result["items"]
+    item = result["items"][0]
+    assert item["product_id"] == 8
+    assert item["quantity"] == 2.0
+    assert item["unit_price"] == 50.0
+    assert item["price_source"] == "spoken_line_total"
+    assert item["price_needs_confirmation"] is False
