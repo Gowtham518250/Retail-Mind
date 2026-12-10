@@ -21,9 +21,16 @@ _SARVAM_TO_APP["od-in"] = "or"
 
 class SarvamSpeechError(RuntimeError):
     """Provider error carrying only a safe status code."""
-    def __init__(self, status_code: int | None, message: str = "Sarvam speech recognition failed"):
+    def __init__(
+        self,
+        status_code: int | None,
+        message: str = "Sarvam speech recognition failed",
+        *,
+        is_no_speech: bool = False,
+    ):
         super().__init__(message)
         self.status_code = status_code
+        self.is_no_speech = bool(is_no_speech)
 
 def sarvam_language_code(value: str | None) -> str:
     """Convert app locale codes to Sarvam BCP-47; unknown asks Sarvam to detect."""
@@ -96,7 +103,7 @@ def transcribe_with_sarvam(
         raise SarvamSpeechError(None) from exc
     transcript = str(payload.get("transcript") or "").strip()
     if not transcript:
-        raise SarvamSpeechError(422, "Sarvam returned an empty transcript")
+        raise SarvamSpeechError(422, "Sarvam returned an empty transcript", is_no_speech=True)
     return {
         "transcript": transcript,
         "language_code": str(payload.get("language_code") or "").strip() or None,
