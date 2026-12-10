@@ -1891,7 +1891,7 @@ def test_voice_billing_audio_locale_normalization_preserves_aliases_and_rejects_
     from inventory import _voice_billing_supported_sarvam_language_code
 
     assert _voice_billing_supported_sarvam_language_code("english") == "en"
-    assert _voice_billing_supported_sarvam_language_code("or-IN") == "or-in"
+    assert _voice_billing_supported_sarvam_language_code("or-IN") == "or"
     assert _voice_billing_supported_sarvam_language_code("auto") == "auto"
     assert _voice_billing_supported_sarvam_language_code("und") == "und"
     assert _voice_billing_supported_sarvam_language_code("xx") is None
