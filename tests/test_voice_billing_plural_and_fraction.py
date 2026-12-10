@@ -212,3 +212,18 @@ def test_telugu_rate_markers_are_not_product_identity_tokens():
     assert inv._voice_billing_source_line_product_tokens(
         ["2 kg ప్రతిభ rice 100"]
     ) == ("ప్రతిభ", "rice")
+
+
+def test_slash_per_kg_cue_prevents_weighted_line_total_reinterpretation(monkeypatch):
+    item = _one(
+        monkeypatch,
+        "2 kg sugar 100/kg",
+        _line("Sugar", 2, "kg", 100, "unit"),
+        catalog=[_p(6, "Sugar", "kg", 50)],
+    )
+
+    assert item["product_id"] == 6
+    assert item["spoken_price_kind"] == "unit"
+    assert item["unit_price"] == 100.0
+    assert item["price_source"] == "spoken_unit"
+    assert item["price_needs_confirmation"] is False
