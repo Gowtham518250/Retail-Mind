@@ -224,17 +224,17 @@ def test_normal_sales_question_rejects_invoice_cte_that_can_return_legacy_rows(m
     catalog = {
         "invoices": {
             "content": (
-                "TABLE: invoices\\n"
-                "COLUMNS:\\n"
-                "- user_id (integer): authenticated shop scope\\n"
+                "TABLE: invoices\n"
+                "COLUMNS:\n"
+                "- user_id (integer): authenticated shop scope\n"
             )
         },
         "sales": {
             "content": (
-                "TABLE: sales\\n"
-                "COLUMNS:\\n"
-                "- shopkeeper_id (integer): authenticated shop scope\\n"
-                "- quantity (integer)\\n"
+                "TABLE: sales\n"
+                "COLUMNS:\n"
+                "- shopkeeper_id (integer): authenticated shop scope\n"
+                "- quantity (integer)\n"
             )
         },
     }
