@@ -660,19 +660,24 @@ else:
 def _persist_query_history(db: Session, user_id: int, question: str, answer: str, result_count: int) -> None:
     """Persist a successful owner query without making history storage break the query itself."""
     try:
-        db.add(
-            AIQueryHistory(
+        # Keep this history write inside a savepoint; never commit or roll back
+        # unrelated work owned by the caller's shared request session.
+        with db.begin_nested():
+            db.add(AIQueryHistory(
                 user_id=user_id,
                 question=question.strip(),
                 answer=answer.strip(),
                 result_count=int(result_count or 0),
-            )
-        )
-        db.commit()
+            ))
+            db.flush()
     except Exception as exc:
-        db.rollback()
         print(f"⚠️ AI query history persistence failed: {type(exc).__name__}: {exc}")
 
+
+
+def _execute_query_rows(db: Session, sql: str, params: dict) -> list[dict]:
+    """Execute the final read query synchronously; callers offload it from the event loop."""
+    return db.execute(text(sql), params).mappings().all()
 
 
 def _recent_query_examples(db: Session, user_id: int, limit: int = 5) -> list[dict]:
@@ -4465,7 +4470,7 @@ async def ask_query(
     # Resolve names from this authenticated shop before planning, for both English
     # and translated questions. The vocabulary is bounded and typed; it is never
     # shared across owners or used as an authorization source.
-    shop_entity_vocabulary = _load_shop_entity_vocabulary(db, user_id)
+    shop_entity_vocabulary = await run_in_threadpool(_load_shop_entity_vocabulary, db, user_id)
     shop_vocabulary = tuple(
         name for values in shop_entity_vocabulary.values() for name in values
     )
@@ -4551,13 +4556,13 @@ async def ask_query(
     # If the question explicitly asks about both days, return two separate figures.
     # _resolve_explicit_date_scope intentionally resolves one date; it must not
     # accidentally reduce "yesterday and today" to today's value only.
-    day_comparison_result = _fast_sales_day_comparison_query(query, db, user_id)
+    day_comparison_result = await run_in_threadpool(_fast_sales_day_comparison_query, query, db, user_id)
     if day_comparison_result is not None:
         print(
             "ASKQUERY PATH=FAST_DAY_COMPARISON "
             f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
         )
-        _persist_query_history(
+        await run_in_threadpool(_persist_query_history, 
             db=db,
             user_id=user_id,
             question=original_query,
@@ -4588,7 +4593,7 @@ async def ask_query(
         for item in resolved_shop_entities
         if item.get("type") == "product" and item.get("name")
     ]
-    product_sales_history_result = _fast_product_sales_history_query(
+    product_sales_history_result = await run_in_threadpool(_fast_product_sales_history_query, 
         query,
         db,
         user_id,
@@ -4600,7 +4605,7 @@ async def ask_query(
             "ASKQUERY PATH=FAST_PRODUCT_SALES_HISTORY "
             f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
         )
-        _persist_query_history(
+        await run_in_threadpool(_persist_query_history, 
             db=db,
             user_id=user_id,
             question=original_query,
@@ -4627,13 +4632,13 @@ async def ask_query(
     # Ranked revenue questions must run before generic product listing and
     # generic total-sales matching, otherwise "highest revenue product" can
     # incorrectly return the overall shop sales total.
-    top_product_result = _fast_top_product_revenue_query(query, db, user_id, date_scope)
+    top_product_result = await run_in_threadpool(_fast_top_product_revenue_query, query, db, user_id, date_scope)
     if top_product_result is not None:
         print(
             "ASKQUERY PATH=FAST_TOP_PRODUCT_REVENUE "
             f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
         )
-        _persist_query_history(
+        await run_in_threadpool(_persist_query_history, 
             db=db,
             user_id=user_id,
             question=original_query,
@@ -4659,13 +4664,13 @@ async def ask_query(
     # Product-list questions are answered directly from invoice lines. This is
     # the canonical source for completed sales and avoids unnecessary RAG/SQL LLM
     # calls (important for translated voice questions as well).
-    sold_products_result = _fast_sold_products_query(query, db, user_id, date_scope)
+    sold_products_result = await run_in_threadpool(_fast_sold_products_query, query, db, user_id, date_scope)
     if sold_products_result is not None:
         print(
             "ASKQUERY PATH=FAST_SOLD_PRODUCTS "
             f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
         )
-        _persist_query_history(
+        await run_in_threadpool(_persist_query_history, 
             db=db,
             user_id=user_id,
             question=original_query,
@@ -4688,13 +4693,13 @@ async def ask_query(
             "has_more": False,
         }
 
-    low_stock_result = _fast_low_stock_query(query, db, user_id)
+    low_stock_result = await run_in_threadpool(_fast_low_stock_query, query, db, user_id)
     if low_stock_result is not None:
         print(
             "ASKQUERY PATH=FAST_LOW_STOCK "
             f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
         )
-        _persist_query_history(
+        await run_in_threadpool(_persist_query_history, 
             db=db,
             user_id=user_id,
             question=original_query,
@@ -4719,13 +4724,13 @@ async def ask_query(
 
     # Financial totals and worker-pay questions use data-grounded deterministic
     # handlers; never ask the SQL-generating model to infer these formulas.
-    profit_result = _fast_profit_query(query, db, user_id, date_scope)
+    profit_result = await run_in_threadpool(_fast_profit_query, query, db, user_id, date_scope)
     if profit_result is not None:
         print(
             "ASKQUERY PATH=FAST_PROFIT "
             f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
         )
-        _persist_query_history(db=db, user_id=user_id, question=original_query,
+        await run_in_threadpool(_persist_query_history, db=db, user_id=user_id, question=original_query,
                                answer=profit_result["answer"], result_count=len(profit_result["results"]))
         return {
             "query_engine_version": QUERY_ENGINE_VERSION,
@@ -4743,13 +4748,13 @@ async def ask_query(
             "has_more": False,
         }
 
-    worker_pay_result = _fast_worker_payroll_query(query, db, user_id, date_scope)
+    worker_pay_result = await run_in_threadpool(_fast_worker_payroll_query, query, db, user_id, date_scope)
     if worker_pay_result is not None:
         print(
             "ASKQUERY PATH=FAST_WORKER_PAYROLL "
             f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
         )
-        _persist_query_history(db=db, user_id=user_id, question=original_query,
+        await run_in_threadpool(_persist_query_history, db=db, user_id=user_id, question=original_query,
                                answer=worker_pay_result["answer"], result_count=len(worker_pay_result["results"]))
         return {
             "query_engine_version": QUERY_ENGINE_VERSION,
@@ -4769,13 +4774,13 @@ async def ask_query(
 
     # Payment discrepancies have a canonical definition in the ledger:
     # an invoice is overpaid only when recorded payments exceed its total.
-    overpayment_result = _fast_overpayment_query(query, db, user_id, date_scope)
+    overpayment_result = await run_in_threadpool(_fast_overpayment_query, query, db, user_id, date_scope)
     if overpayment_result is not None:
         print(
             "ASKQUERY PATH=FAST_OVERPAYMENTS "
             f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
         )
-        _persist_query_history(
+        await run_in_threadpool(_persist_query_history, 
             db=db,
             user_id=user_id,
             question=original_query,
@@ -4802,13 +4807,13 @@ async def ask_query(
     # This prevents the text-to-SQL model from returning customer-only columns
     # when the question requires invoice details, and avoids unnecessary RAG/LLM
     # work for these known business operations.
-    receivables_result = _fast_receivables_query(query, db, user_id, date_scope)
+    receivables_result = await run_in_threadpool(_fast_receivables_query, query, db, user_id, date_scope)
     if receivables_result is not None:
         print(
             "ASKQUERY PATH=FAST_RECEIVABLES "
             f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
         )
-        _persist_query_history(
+        await run_in_threadpool(_persist_query_history, 
             db=db,
             user_id=user_id,
             question=original_query,
@@ -4834,11 +4839,11 @@ async def ask_query(
     # Check only the reliable KPI rules first. Avoid even the deterministic
     # planner/history work for a query that can be answered by a fixed SQL path.
     fast_result = None
-    can_use_fast_path = _can_use_fast_business_query(query, date_scope)
+    can_use_fast_path = _can_useawait run_in_threadpool(_fast_business_query, query, date_scope)
     # For translated questions, require the combined classifier to agree with
     # the deterministic KPI intent before using the no-LLM path.
     if translation_used:
-        can_use_fast_path = _can_use_translated_fast_business_query(
+        can_use_fast_path = _can_use_translatedawait run_in_threadpool(_fast_business_query, 
             query,
             date_scope,
             query_classification,
@@ -4849,13 +4854,13 @@ async def ask_query(
         f"fast_path_eligible={str(can_use_fast_path).lower()}"
     )
     if can_use_fast_path:
-        fast_result = _fast_business_query(query, db, user_id, date_scope)
+        fast_result = await run_in_threadpool(_fast_business_query, query, db, user_id, date_scope)
     if fast_result is not None:
         print(
             "ASKQUERY PATH=FAST_KPI "
             f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
         )
-        _persist_query_history(
+        await run_in_threadpool(_persist_query_history, 
             db=db,
             user_id=user_id,
             question=original_query,
@@ -5516,6 +5521,10 @@ async def ask_query(
         r"\s+", " ", sql
     ).strip().rstrip(";").casefold()
     sql = reviewed_sql
+    # The AST tenant-scope check is the final gate, independent of LLM review.
+    if not _is_safe_read_only_tenant_select(sql) or not _sql_preserves_resolved_date_scope(sql, date_scope):
+        print("ASKQUERY outcome=blocked reason=final_ast_or_date_scope_gate")
+        raise HTTPException(status_code=502, detail="I could not verify tenant isolation for this query, so no shop data was accessed.")
     generated_text += (
         "\n\nIndependent SQL review: "
         + ("approved the generated query." if same_reviewed_sql else "corrected the generated query.")
@@ -5544,14 +5553,14 @@ async def ask_query(
     db_started = time.perf_counter()
     try:
         business_date, previous_business_date = _business_dates()
-        rows = db.execute(
-            text(sql),
+        rows = await run_in_threadpool(
+            _execute_query_rows, db, sql,
             {
                 "user_id": user_id,
                 "business_date": business_date,
                 "previous_business_date": previous_business_date,
             },
-        ).mappings().all()
+        )
     except Exception as exc:
         db.rollback()
         print("SQL execution failed:")
@@ -5588,14 +5597,14 @@ async def ask_query(
         if retry_sql:
             try:
                 business_date, previous_business_date = _business_dates()
-                rows = db.execute(
-                    text(retry_sql),
+                rows = await run_in_threadpool(
+                    _execute_query_rows, db, retry_sql,
                     {
                         "user_id": user_id,
                         "business_date": business_date,
                         "previous_business_date": previous_business_date,
                     },
-                ).mappings().all()
+                )
                 sql = retry_sql
                 print("ASKQUERY SQL_REPAIR outcome=success repair_llm_calls=1")
             except Exception as retry_exc:
@@ -5619,7 +5628,7 @@ async def ask_query(
 
     answer_text = format_query_answer(encoded_rows, query_plan, sql)
 
-    _persist_query_history(
+    await run_in_threadpool(_persist_query_history, 
         db=db,
         user_id=user_id,
         question=original_query,
@@ -5635,8 +5644,7 @@ async def ask_query(
         "answer": answer_text,
         "message": answer_text,
         "generated_sql": sql,
-        "generated_model_response": generated_text,
-        "retrieved_table_information": retrieved_table_records,
+        # Generated prompt output and retrieved schema stay server-side.
         "sql": sql,
         "row_count": len(encoded_rows),
         "results": encoded_rows,

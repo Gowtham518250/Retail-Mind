@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
@@ -607,7 +607,7 @@ def agent_pending_actions(
         .filter(
             AgentPendingAction.user_id == shop_id,
             AgentPendingAction.status == "PENDING",
-            AgentPendingAction.expires_at > datetime.utcnow(),
+            AgentPendingAction.expires_at > datetime.now(timezone.utc).replace(tzinfo=None),
         )
         .order_by(AgentPendingAction.created_at.desc())
         .limit(30)

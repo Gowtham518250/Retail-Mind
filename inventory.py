@@ -5873,6 +5873,13 @@ async def parse_voice_billing_audio(
 ):
     """Transcribe with Saaras v4, cross-check English translation, then run the item LLM."""
     language_code = (language_code or "auto").strip().lower()
+    allowed_language_codes = {
+        "auto", "und", "en", "en-in", "hi", "hi-in", "te", "te-in",
+        "ta", "ta-in", "kn", "kn-in", "ml", "ml-in", "mr", "mr-in",
+        "bn", "bn-in", "gu", "gu-in", "pa", "pa-in",
+    }
+    if language_code not in allowed_language_codes:
+        raise HTTPException(status_code=422, detail="Unsupported voice language code.")
     # The legacy duration field is ignored; measured media duration drives limits and cost.
     audio_bytes, audio_filename, content_type, audio_duration_ms = await read_validated_audio_upload(
         audio, max_bytes=20 * 1024 * 1024, default_filename="voice-billing.wav"
@@ -5907,20 +5914,12 @@ async def parse_voice_billing_audio(
         except Exception as exc:
             return exc, (time.perf_counter() - started) * 1000.0
 
-    dual_pass_enabled = os.getenv("SARVAM_VOICE_BILLING_DUAL_PASS", "true").strip().lower() not in {
-        "0", "false", "no", "off",
-    }
-    should_translate_audio = dual_pass_enabled and language_code not in {"en", "en-in", "english"}
-    if should_translate_audio:
-        # Send the same clip through native transcription and English translation.
-        # Concurrent calls keep the additional cross-check latency low.
-        (transcription, asr_ms), (sarvam_translation, speech_translation_ms) = await asyncio.gather(
-            _call_sarvam("transcribe"),
-            _call_sarvam("translate"),
-        )
-    else:
-        transcription, asr_ms = await _call_sarvam("transcribe")
-        sarvam_translation, speech_translation_ms = None, 0.0
+    # Exactly one Sarvam request per recording. Non-English translation uses
+    # the existing Groq text fallback after ASR; numbers remain grounded in the
+    # original-language transcript, not the translated text.
+    should_translate_audio = False
+    transcription, asr_ms = await _call_sarvam("transcribe")
+    sarvam_translation, speech_translation_ms = None, 0.0
 
     if isinstance(transcription, Exception):
         exc = transcription
@@ -6008,8 +6007,6 @@ async def parse_voice_billing_audio(
     parsed["timing_ms"] = parse_timing
 
     modes_attempted = ["transcribe"]
-    if should_translate_audio:
-        modes_attempted.append("translate")
     estimated_cost_inr, cost_status = _voice_billing_estimated_sarvam_cost(
         audio_duration_ms=audio_duration_ms,
         modes_attempted=modes_attempted,
