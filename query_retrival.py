@@ -275,7 +275,7 @@ def _is_safe_read_only_tenant_select(sql: str, question: str | None = None) -> b
             # legacy table only as a fallback when no qualifying invoice rows exist.
             # Permit those guarded CTE shapes, but reject a legacy-sales-only query
             # for an ordinary sales question.
-            normalized_sql = re.sub(r"\\s+", " ", str(sql or "").casefold())
+            normalized_sql = re.sub(r"\s+", " ", str(sql or "").casefold())
             safe_invoice_fallback = (
                 {"invoices", "sales"} <= referenced_tables
                 and "invoice_rows" in normalized_sql
