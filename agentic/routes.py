@@ -514,6 +514,8 @@ async def agent_voice(
     effective_language = language_code
     if language_code.strip().lower() in {"", "auto", "und"} and detected_language:
         effective_language = detected_language
+    # Sarvam was already marked as started above; if this call succeeds,
+    # any subsequent Groq call is within the same billable request.
     result = await run_chat_turn(
         db,
         shop_id=shop_id,
@@ -521,7 +523,6 @@ async def agent_voice(
         conversation_id=conversation_id,
         language_code=effective_language,
         allow_actions=snapshot["access"]["actions_enabled"],
-        http_request=request,
     )
     result["transcription"] = {
         "transcript": transcript,
