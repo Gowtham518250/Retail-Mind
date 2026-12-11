@@ -41,6 +41,27 @@ def upgrade() -> None:
               AND description ~ 'invoice [^;]+$'
         """))
 
+    if "email_notifications" in tables:
+        columns = {c["name"] for c in inspector.get_columns("email_notifications")}
+        if "customer_id" not in columns:
+            op.add_column(
+                "email_notifications",
+                sa.Column(
+                    "customer_id",
+                    sa.Integer(),
+                    sa.ForeignKey("online_customers.id", ondelete="CASCADE"),
+                    nullable=True,
+                ),
+            )
+        user_id_column = columns.get("user_id")
+        if user_id_column is not None and not user_id_column.get("nullable", False):
+            op.alter_column(
+                "email_notifications",
+                "user_id",
+                existing_type=sa.Integer(),
+                nullable=True,
+            )
+
     if "online_orders" in tables:
         columns = {c["name"] for c in inspector.get_columns("online_orders")}
         if "fulfillment_method" not in columns:
