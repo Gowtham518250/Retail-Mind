@@ -1784,6 +1784,7 @@ def place_order(
                 "order_id": order.id,
                 "customer_id": customer_id,
                 "status": "PENDING",
+                "fulfillment_method": order.fulfillment_method or "DELIVERY",
                 "total_amount": float(total_amount),
             }),
             append_sync_event(db, {
@@ -2253,6 +2254,7 @@ def get_my_orders(
                 ),
                 "status": o.order_status,
                 "payment_method": o.payment_method or "COD",
+                "fulfillment_method": o.fulfillment_method or "DELIVERY",
                 "payment_status": o.payment_status or "COD_DUE",
                 "payment_confirmation_source": o.payment_confirmation_source,
                 "subtotal": round(float(o.total_amount) - float(getattr(o, "online_setup_fee", 0) or 0), 2),
@@ -3007,6 +3009,7 @@ def get_incoming_orders(
             "payment_status": order.payment_status or "COD_DUE",
             "payment_confirmation_source": order.payment_confirmation_source,
             "payment_reference": order.payment_reference,
+            "fulfillment_method": order.fulfillment_method or "DELIVERY",
             "total_amount": float(order.total_amount or 0),
             "delivery_address": order.delivery_address,
             "items": json.loads(order.items_json or "[]"),
