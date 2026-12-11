@@ -140,3 +140,48 @@ def test_ambiguous_provider_failures_consume_only_after_provider_started():
     assert quota._should_consume_quota("/askquery/transcribe", 422, provider_started=True) is True
     assert quota._should_consume_quota("/api/inventory/voice-billing/parse-audio", 422, provider_started=True) is True
     assert quota._should_consume_quota("/askquery", 401) is False
+
+
+
+def test_cancelled_requests_finalize_according_to_provider_start(monkeypatch):
+    import asyncio
+
+    finalized = []
+    monkeypatch.setattr(
+        quota, "_reserve_ai_quota_slot",
+        lambda *_args: (7, "2026-12-11", None),
+    )
+    monkeypatch.setattr(
+        quota, "_finalize_ai_quota_slot",
+        lambda shop, day, *, consume: finalized.append((shop, day, consume)),
+    )
+
+    class _State:
+        ai_provider_started = False
+
+    class _Request:
+        method = "POST"
+        headers = {"authorization": "Bearer test"}
+        url = type("Url", (), {"path": "/askquery"})()
+
+        def __init__(self, provider_started):
+            self.state = _State()
+            self.state.ai_provider_started = provider_started
+
+    async def _cancelled(_request):
+        raise asyncio.CancelledError()
+
+    async def _dispatch(provider_started):
+        request = _Request(provider_started)
+        middleware = quota.SubscriptionAIQuotaMiddleware(app=None)
+        try:
+            await middleware.dispatch(request, _cancelled)
+        except asyncio.CancelledError:
+            return
+
+    asyncio.run(_dispatch(False))
+    asyncio.run(_dispatch(True))
+    assert finalized == [
+        (7, "2026-12-11", False),
+        (7, "2026-12-11", True),
+    ]
