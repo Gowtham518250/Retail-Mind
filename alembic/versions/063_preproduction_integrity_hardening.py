@@ -53,6 +53,13 @@ def upgrade() -> None:
                     nullable=True,
                 ),
             )
+        indexes = {i["name"] for i in sa.inspect(bind).get_indexes("email_notifications")}
+        if "ix_email_notifications_customer_id" not in indexes:
+            op.create_index(
+                "ix_email_notifications_customer_id",
+                "email_notifications",
+                ["customer_id"],
+            )
         user_id_column = columns.get("user_id")
         if user_id_column is not None and not user_id_column.get("nullable", False):
             op.alter_column(
