@@ -271,20 +271,27 @@ _CONTINUATION_CANCEL = (
 _CONTINUATION_OTHER_DOMAINS = re.compile(
     r"\b(?:stock|inventory|attendance|worker|workers|employee|employees|"
     r"order|orders|purchase order|supplier|payroll|salary|expense|expenses|"
-    r"product|products|item|items|price|prices|rate|rates|catalog|catalogue|"
-    r"sku|product master|"
     r"absent|present|late|leave|half day|check in|check out)\b|"
     r"(?:హాజరు|గైర్హాజరు|రాలేదు|"
-    r"ధర|రేటు|ఉత్పత్తి|వస్తువు|"
     r"अनुपस्थित|उपस्थित|छुट्टी|"
-    r"कीमत|मूल्य|दर|उत्पाद|"
     r"வரவில்லை|வருகை|விடுப்பு|"
-    r"விலை|விகிதம்|பொருள்|"
     r"ಗೈರು|ಹಾಜರಾತಿ|ರಜೆ|"
-    r"ಬೆಲೆ|ದರ|ಉತ್ಪನ್ನ|"
-    r"ഹാജർ|വരാത്ത|അവധി|"
-    r"വില|നിരക്ക്|ഉൽപ്പന്നം)",
+    r"ഹാജർ|വരാത്ത|അവധി)",
     re.IGNORECASE,
+)
+_CONTINUATION_PRODUCT_EDIT = re.compile(
+    r"\b(?:update|change|set|adjust|edit|modify|rename|delete|remove)\b"
+    r".{0,100}\b(?:product|products|item|items|catalog|catalogue|sku|"
+    r"price|prices|rate|rates)\b|"
+    r"\b(?:price|prices|rate|rates)\b.{0,60}\b(?:update|change|set|adjust|edit|modify)\b",
+    re.IGNORECASE,
+)
+_CONTINUATION_PRODUCT_EDIT_ACTIONS_INDIC = (
+    "ధర మార్చు", "ధర మార్చండి", "ధర సెట్", "ఉత్పత్తి మార్చు", "ధర సవరించు",
+    "कीमत बदलो", "मूल्य बदलें", "दर बदलो", "कीमत अपडेट",
+    "விலையை மாற்று", "விலையை மாற்றுங்கள்", "விலை திருத்து",
+    "ಬೆಲೆ ಬದಲಿಸು", "ಬೆಲೆ ಬದಲಿಸಿ", "ಬೆಲೆ ನವೀಕರಿಸು",
+    "വില മാറ്റു", "വില മാറ്റുക", "വില പുതുക്കു",
 )
 _CONTINUATION_OTHER_ACTIONS = re.compile(
     r"\b(?:add|remove|adjust|update|change|mark|record|move|dispatch|accept|"
@@ -315,6 +322,10 @@ def _continuation_interrupted(user_text: str) -> bool:
     if any(phrase in message for phrase in _CONTINUATION_CANCEL):
         return True
     if _CONTINUATION_READ_QUERY.match(message):
+        return True
+    if _CONTINUATION_PRODUCT_EDIT.search(message) or any(
+        phrase in message for phrase in _CONTINUATION_PRODUCT_EDIT_ACTIONS_INDIC
+    ):
         return True
     # A new explicit operation in another business domain supersedes the old
     # bill/Khata clarification instead of being interpreted as a missing value.
