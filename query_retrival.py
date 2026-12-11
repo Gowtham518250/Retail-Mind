@@ -4247,7 +4247,8 @@ async def transcribe_ask_query_audio(
         raise HTTPException(status_code=422, detail="Unsupported voice language.")
 
     content, filename, media_type = await _read_voice_upload(audio)
-    request.state.ai_provider_started = True
+    if os.getenv("SARVAM_API_KEY"):
+        request.state.ai_provider_started = True
     transcription = await run_in_threadpool(
         _transcribe_audio_with_sarvam,
         content,
@@ -4361,7 +4362,8 @@ async def ask_query_voice(
         raise HTTPException(status_code=422, detail="Unsupported voice language.")
 
     content, filename, media_type = await _read_voice_upload(audio)
-    request.state.ai_provider_started = True
+    if os.getenv("SARVAM_API_KEY"):
+        request.state.ai_provider_started = True
     transcript = await run_in_threadpool(
         _transcribe_audio_with_sarvam,
         content,
@@ -4692,7 +4694,7 @@ def ask_query(
     )
     translation_used = language_code != "en" or any(not char.isascii() for char in query)
     if translation_used:
-        if request is not None:
+        if request is not None and GROQ_API_KEY:
             request.state.ai_provider_started = True
         vocabulary_token = _QUERY_SHOP_VOCABULARY.set(shop_vocabulary)
         try:
