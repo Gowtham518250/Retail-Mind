@@ -5975,8 +5975,8 @@ def _voice_billing_supported_sarvam_language_code(value: str | None) -> str | No
 
 @router.post("/voice-billing/parse-audio")
 async def parse_voice_billing_audio(
-    http_request: Request = None,
     audio: UploadFile = File(...),
+    http_request: Request = None,
     language_code: str = Form("auto"),
     audio_duration_ms: Optional[int] = Form(None),
     user_id: int = Depends(check_current_user),
