@@ -19,7 +19,7 @@ import hmac
 import os
 import re
 from urllib.parse import quote
-from typing import Optional, List, Literal
+from typing import Any, Optional, List, Literal
 from datetime import datetime, timezone, timedelta, date
 from zoneinfo import ZoneInfo
 from decimal import Decimal
@@ -1634,6 +1634,8 @@ def _compute_online_order_pricing(
         "coupon_code": coupon_code,
         "selected_payment_method": selected_payment_method,
         "fulfillment_method": selected_fulfillment,
+        "accept_cod": accept_cod,
+        "accept_online": accept_online,
         "total_amount": total_amount,
     }
 
@@ -1754,6 +1756,8 @@ def place_order(
     discount_amount = pricing["discount_amount"]
     coupon_code = pricing["coupon_code"]
     selected_payment_method = pricing["selected_payment_method"]
+    accept_cod = pricing["accept_cod"]
+    accept_online = pricing["accept_online"]
     total_amount = pricing["total_amount"]
 
     order = OnlineOrder(
@@ -2255,7 +2259,6 @@ def get_my_orders(
                 ),
                 "status": o.order_status,
                 "payment_method": o.payment_method or "COD",
-                "fulfillment_method": o.fulfillment_method or "DELIVERY",
                 "payment_status": o.payment_status or "COD_DUE",
                 "payment_confirmation_source": o.payment_confirmation_source,
                 "subtotal": round(float(o.total_amount) - float(getattr(o, "online_setup_fee", 0) or 0), 2),
