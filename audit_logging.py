@@ -68,24 +68,18 @@ class AuditService:
         new_values: dict = None,
         ip_address: str = None,
         user_agent: str = None,
-        description: str = None
+        description: str = None,
+        status: str = "SUCCESS",
+        error_message: str = None,
     ):
+        """Persist an audit entry without committing/rolling back the caller's session.
+
+        Audit writes run in an independent session. A telemetry/audit failure
+        must never roll back an unrelated invoice, payment, or order transaction.
         """
-        Create an audit log entry
-        
-        Args:
-            db: Database session
-            user_id: ID of user performing action
-            action: Type of action (CREATE, UPDATE, DELETE, etc.)
-            table_name: Name of affected table
-            record_id: ID of affected record
-            old_values: Previous data (for updates)
-            new_values: New data (for updates/creates)
-            ip_address: Client IP address
-            user_agent: Browser/client info
-            description: Human-readable description
-        """
+        audit_db = None
         try:
+            audit_db = Session(bind=db.get_bind(), expire_on_commit=False)
             audit_log = AuditLog(
                 user_id=user_id,
                 action=action,
@@ -96,18 +90,18 @@ class AuditService:
                 ip_address=ip_address,
                 user_agent=user_agent,
                 description=description,
-                status="SUCCESS"
+                status=status or "SUCCESS",
+                error_message=error_message,
             )
-            db.add(audit_log)
-            db.commit()
+            audit_db.add(audit_log)
+            audit_db.commit()
             return audit_log
         except Exception as e:
-            # Roll back immediately so a missing/errored audit write never poisons
-            # the caller's SQLAlchemy session or crashes an already-committed payment.
-            try:
-                db.rollback()
-            except Exception:
-                pass
+            if audit_db is not None:
+                try:
+                    audit_db.rollback()
+                except Exception:
+                    pass
             logging.getLogger(__name__).warning(
                 "Audit log write failed for action=%s table=%s: %s",
                 action,
@@ -115,7 +109,10 @@ class AuditService:
                 type(e).__name__,
             )
             return None
-    
+        finally:
+            if audit_db is not None:
+                audit_db.close()
+
     @staticmethod
     def get_user_audit_history(db: Session, user_id: int, limit: int = 100):
         """Get audit history for specific user"""
