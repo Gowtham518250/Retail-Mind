@@ -2,10 +2,6 @@ import os
 
 os.environ.setdefault("SECRET_KEY", "retail-mind-agent-ci-only-not-for-production")
 
-import os
-
-os.environ.setdefault("SECRET_KEY", "retail-mind-agent-ci-only-not-for-production")
-
 from agentic.tools import (
     _extract_bill_customer_name,
     _is_bill_follow_up_message,
