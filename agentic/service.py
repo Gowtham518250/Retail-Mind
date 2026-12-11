@@ -356,6 +356,25 @@ async def run_chat_turn(
                 "preview": tool_result["preview"],
             })
 
+    # When a bill could not be finished, expose the understood fields so the
+    # app can show an editable form instead of another chat question.
+    bill_draft = None
+    form_draft = None
+    if not pending_actions:
+        for output in reversed(result.get("tool_outputs", [])):
+            tool_result = output.get("result") if isinstance(output, dict) else None
+            if not isinstance(tool_result, dict):
+                continue
+            if bill_draft is None and isinstance(tool_result.get("bill_draft"), dict):
+                bill_draft = tool_result["bill_draft"]
+            if form_draft is None and isinstance(tool_result.get("draft"), dict):
+                form_draft = tool_result["draft"]
+            if bill_draft is not None or form_draft is not None:
+                # The latest unfinished action wins; never show two forms.
+                break
+        if bill_draft is not None:
+            form_draft = None
+
     pending_intent = _turn_pending_intent(
         clean_message,
         continuation_intent,
@@ -404,6 +423,8 @@ async def run_chat_turn(
         "request_id": request_id,
         "answer": answer,
         "pending_actions": pending_actions,
+        "bill_draft": bill_draft,
+        "draft": form_draft,
         "tool_rounds": int(result.get("tool_rounds", 0)),
     }
 

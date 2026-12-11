@@ -357,8 +357,8 @@ def _extract_bill_customer_name(value: str) -> Optional[str]:
     """Read a customer name only from explicit bill/customer identity wording."""
     text = " ".join(str(value or "").split())
     patterns = (
-        r"\bcustomer(?:\s+name)?\s*(?:is|:|-)\s*([^,;()]{2,100}?)"
-        r"(?=\s*(?:\(|,|;|\b(?:phone|mobile|contact)\b|$))",
+        r"\b(?:customer(?:\s+name)?\s*(?:is|:|-)\s*|customer\s+name\s+)([^,;()]{2,100}?)"
+        r"(?=\s*(?:\(|,|;|\b(?:phone|mobile|contact|number|amount|products?|items?)\b|$))",
         r"\b(?:invoice|bill)\s+(?:for|to)\s+([^,;()]{2,100}?)"
         r"(?=\s*(?:\(\s*(?:phone|mobile|contact)\b|"
         r"\b(?:phone|mobile|contact)\b|[,;]?\s+for\b|$))",
@@ -406,13 +406,28 @@ def _strip_customer_identity_from_bill_text(
             flags=re.IGNORECASE,
         )
         text = re.sub(
-            rf"\bcustomer(?:\s+name)?\s*(?:is|:|-)\s*{escaped}"
-            rf"(?=\s*(?:\(|,|;|\b(?:phone|mobile|contact)\b|$))",
+            rf"\b(?:customer(?:\s+name)?\s*(?:is|:|-)\s*|customer\s+name\s+){escaped}"
+            rf"(?=\s*(?:\(|,|;|\b(?:phone|mobile|contact|number|amount|products?|items?)\b|$))",
             " ",
             text,
             flags=re.IGNORECASE,
         )
     text = re.sub(r"\(\s*(?:phone|mobile|contact)\s*\)", " ", text, flags=re.IGNORECASE)
+    # The number itself is already removed above; drop the orphaned label too
+    # ("phone number") so it cannot leak into a product name.
+    text = re.sub(
+        r"\b(?:phone|mobile|contact)(?:\s+(?:number|no\.?))?\b\s*(?:is|:|-)?",
+        " ",
+        text,
+        flags=re.IGNORECASE,
+    )
+    # Leading command wording ("create a invoice with ...") is not item data.
+    text = re.sub(
+        r"^\s*(?:please\s+)?(?:create|make|prepare|generate)\s+(?:an?\s+)?(?:invoice|bill)\s*(?:with|for)?\s*",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
     text = re.sub(r"^\s*(?:for|to)\s+", "", text, flags=re.IGNORECASE)
     return " ".join(text.split()).strip(" ,;.")
 
@@ -927,7 +942,17 @@ def _is_bill_follow_up_message(user_text: str) -> bool:
     )
     if re.search(prefixes, text):
         return True
+    if _is_bare_phone_reply(text):
+        return True
     return bool(re.fullmatch(r"(?:₹\s*)?\d+(?:\.\d+)?\s*(?:rupees?|rs\.?)", text))
+
+
+def _is_bare_phone_reply(user_text: str) -> bool:
+    """True when the whole message is just a customer mobile number."""
+    text = str(user_text or "").strip()
+    if not text:
+        return False
+    return not _INDIAN_MOBILE_RE.sub(" ", text).strip(" ,.;:-")
 
 
 def _recent_bill_source_transcript(context: dict, user_text: str) -> str:
@@ -957,6 +982,10 @@ def _recent_bill_source_transcript(context: dict, user_text: str) -> str:
         ))
         has_item_and_number = bool(re.search(r"[A-Za-z\u0080-\uFFFF]", candidate)) and bool(re.search(r"\d", candidate))
         if has_bill_context and (has_item_and_number or len(candidate.split()) >= 2):
+            # A phone-number-only reply fills the customer slot; it must not be
+            # appended to the item text (it polluted the product name).
+            if _is_bare_phone_reply(user_text):
+                return candidate[:1200]
             approval_only = bool(re.fullmatch(
                 r"(?:yes|yeah|yep|sure|ok(?:ay)?|avunu|అవును|సరే|ஆம்|ಹೌದು|हाँ)(?:\s+please)?[.!]?",
                 user_text.strip(),
@@ -1060,6 +1089,142 @@ def _bill_missing_details_message(items: list[dict]) -> str | None:
     )[:1200]
 
 
+def _bill_draft(
+    parsed: Optional[dict],
+    customer_name: Optional[str],
+    customer_phone: Optional[str],
+    force_missing: Optional[list] = None,
+) -> dict:
+    """Describe a partly understood bill so the app can show editable fields.
+
+    Only owner-supplied facts are copied. Anything unknown is left empty and
+    listed in `missing`, never guessed. The draft is not persisted: it becomes
+    a real preview only through `build_bill_from_fields`, which re-validates
+    every value on the server.
+    """
+    rows: list[dict] = []
+    any_item_missing: set[str] = set()
+    for item in ((parsed or {}).get("items") or [])[:30]:
+        if not isinstance(item, dict):
+            continue
+        name = str(
+            item.get("product_name_en") or item.get("product_name") or item.get("display_name") or ""
+        ).strip()[:120]
+        try:
+            quantity = float(item.get("quantity") or 0)
+        except (TypeError, ValueError):
+            quantity = 0.0
+        try:
+            unit_price = float(item.get("unit_price") or 0)
+        except (TypeError, ValueError):
+            unit_price = 0.0
+        row_missing: list[str] = []
+        if not name:
+            row_missing.append("product_name")
+        if quantity <= 0 or item.get("quantity_grounded") is False:
+            row_missing.append("quantity")
+        if (
+            item.get("price_missing")
+            or item.get("price_needs_confirmation")
+            or item.get("price_role_inferred")
+            or unit_price <= 0
+        ):
+            row_missing.append("unit_price")
+        any_item_missing.update(row_missing)
+        rows.append({
+            "product_name": name,
+            "quantity": quantity if quantity > 0 else None,
+            "unit": item.get("unit") or item.get("spoken_unit") or None,
+            "unit_price": unit_price if unit_price > 0 else None,
+            "missing": row_missing,
+        })
+    if not rows:
+        rows.append({
+            "product_name": "", "quantity": None, "unit": None, "unit_price": None,
+            "missing": ["product_name", "quantity", "unit_price"],
+        })
+        any_item_missing.update(["product_name", "quantity", "unit_price"])
+    missing_fields = set(any_item_missing)
+    missing_fields.update(force_missing or [])
+    return {
+        "draft_type": "CREATE_INVOICE",
+        "customer_name": str(customer_name or "").strip() or None,
+        "customer_phone": customer_phone or None,
+        "items": rows,
+        "missing_fields": sorted(missing_fields),
+        "required_fields": ["product_name", "quantity", "unit_price"],
+    }
+
+
+def build_bill_from_fields(db: Session, shop_id: int, conversation_id: str, fields: dict) -> dict:
+    """Create the normal confirmable bill preview from owner-edited form fields.
+
+    The app is not trusted: names, phone, quantities and prices are validated
+    here, products are re-matched inside this shop only, and the result is the
+    same PENDING preview the chat flow produces (the owner still confirms it).
+    """
+    phone_raw = str(fields.get("customer_phone") or "").strip()
+    customer_phone = _extract_indian_mobile(phone_raw) if phone_raw else None
+    if phone_raw and (not customer_phone or _INDIAN_MOBILE_RE.sub("", phone_raw).strip()):
+        return {"success": False, "needs_clarification": True,
+                "message": "Enter a valid 10-digit mobile number starting with 6-9.",
+                "field_errors": {"customer_phone": "invalid"}}
+    customer_name = " ".join(str(fields.get("customer_name") or "").split())[:100] or None
+    if customer_name and re.search(r"\d", customer_name):
+        return {"success": False, "needs_clarification": True,
+                "message": "Customer name cannot contain numbers.",
+                "field_errors": {"customer_name": "invalid"}}
+
+    raw_items = fields.get("items")
+    if not isinstance(raw_items, list) or not raw_items or len(raw_items) > 30:
+        return {"success": False, "needs_clarification": True,
+                "message": "Add at least one item (maximum 30).",
+                "field_errors": {"items": "invalid"}}
+    items: list[dict] = []
+    errors: dict[str, str] = {}
+    for index, row in enumerate(raw_items):
+        row = row if isinstance(row, dict) else {}
+        name = " ".join(str(row.get("product_name") or "").split())[:120]
+        try:
+            quantity = Decimal(str(row.get("quantity")))
+            unit_price = _money(row.get("unit_price"))
+        except (InvalidOperation, TypeError, ValueError):
+            quantity, unit_price = Decimal("0"), Decimal("0")
+        if not name:
+            errors[f"items.{index}.product_name"] = "required"
+        if not quantity.is_finite() or quantity <= 0 or quantity > Decimal("100000"):
+            errors[f"items.{index}.quantity"] = "invalid"
+        if unit_price <= 0 or unit_price > Decimal("10000000"):
+            errors[f"items.{index}.unit_price"] = "invalid"
+        items.append({
+            "product_name": name,
+            "product_name_en": name,
+            "quantity": str(quantity),
+            "unit_price": str(unit_price),
+            "unit": str(row.get("unit") or "")[:20] or None,
+        })
+    if errors:
+        return {"success": False, "needs_clarification": True,
+                "message": "Please fix the highlighted fields.", "field_errors": errors}
+    if customer_phone and not customer_name:
+        # An unsaved customer needs a name; a saved one is resolved by phone.
+        saved = db.query(Customer).filter(
+            Customer.user_id == shop_id, Customer.phone == customer_phone
+        ).first()
+        if saved is None:
+            return {"success": False, "needs_clarification": True,
+                    "message": "Enter the customer's name for this phone number.",
+                    "field_errors": {"customer_name": "required"}}
+
+    # Stable key: the same submitted form retried returns the same preview.
+    facts = _json_dump({"name": customer_name, "phone": customer_phone, "items": items})
+    context = {"shop_id": shop_id, "conversation_id": conversation_id}
+    return _build_bill_preview(
+        db, context, {"items": items}, customer_phone, customer_name,
+        f"BILL_FORM:{facts}", facts,
+    )
+
+
 async def _prepare_bill(db: Session, context: dict) -> dict:
     """Use the existing parser; produce only a persisted, expiring preview."""
     user_text = str(context.get("user_text") or "").strip()
@@ -1110,6 +1275,7 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
             "needs_clarification": True,
             "message": (parsed or {}).get("clarification_question") or "I could not identify bill items. Please say the product, quantity and price again.",
             "parser": parsed,
+            "bill_draft": _bill_draft(parsed, explicit_customer_name, customer_phone),
         }
 
     combined_missing_details = _bill_missing_details_message(parsed.get("items") or [])
@@ -1119,6 +1285,7 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
             "needs_clarification": True,
             "message": combined_missing_details,
             "parser": parsed,
+            "bill_draft": _bill_draft(parsed, explicit_customer_name, customer_phone),
         }
 
     if parsed.get("needs_clarification"):
@@ -1144,8 +1311,25 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
                 "needs_clarification": True,
                 "message": parsed.get("clarification_question") or "Please clarify only the missing bill details before I prepare a preview.",
                 "parser": parsed,
+                "bill_draft": _bill_draft(parsed, explicit_customer_name, customer_phone),
             }
 
+    return _build_bill_preview(
+        db, context, parsed, customer_phone, explicit_customer_name,
+        user_text, parser_text,
+    )
+
+
+def _build_bill_preview(
+    db: Session,
+    context: dict,
+    parsed: dict,
+    customer_phone: Optional[str],
+    explicit_customer_name: Optional[str],
+    user_text: str,
+    parser_text: str,
+) -> dict:
+    """Validate parsed/edited bill facts and persist the owner-confirmable preview."""
     shop_id = int(context["shop_id"])
     # Link only exact inventory matches verified against this shop. The
     # owner-provided selling price is invoice-specific and never changes the
@@ -1183,6 +1367,7 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
                     or f"Please confirm the product identity, quantity and price for {item.get('product_name') or 'this item'}."
                 ),
                 "parser": parsed,
+                "bill_draft": _bill_draft(parsed, explicit_customer_name, customer_phone),
             }
         try:
             quantity = Decimal(str(item.get("quantity")))
@@ -1351,6 +1536,7 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
                 f"I found the phone number ending {customer_phone[-4:]}, but no saved customer name. "
                 "Please provide the customer's name before I prepare the invoice preview."
             ),
+            "bill_draft": _bill_draft(parsed, None, customer_phone, force_missing=["customer_name"]),
         }
 
     action_id = str(uuid.uuid4())
@@ -1673,6 +1859,7 @@ async def dispatch_tool(tool_name: str, raw_arguments: str, context: dict) -> di
     conversation_id = context.get("conversation_id")
     result: dict[str, Any]
     error_code = None
+    args: Any = {}
 
     try:
         try:
@@ -1771,6 +1958,22 @@ async def dispatch_tool(tool_name: str, raw_arguments: str, context: dict) -> di
         db.rollback()
         error_code = "TOOL_EXECUTION_FAILED"
         result = {"success": False, "error_code": error_code, "message": "This information is temporarily unavailable. Please try again."}
+
+    # An unfinished action becomes an editable form (what the owner already
+    # said is kept; the rest is left for them to fill in) instead of another
+    # chat question. Read-only; the form is re-validated on submit.
+    if (
+        not result.get("success")
+        and "draft" not in result
+        and (
+            error_code in {"INVALID_TOOL_ARGUMENTS", "INVALID_REQUEST"}
+            or result.get("needs_clarification")
+        )
+    ):
+        from .drafts import build_draft_for_tool
+        draft = build_draft_for_tool(db, shop_id, tool_name, args)
+        if draft:
+            result["draft"] = draft
 
     audit_success = bool(result.get("success", error_code is None))
     try:

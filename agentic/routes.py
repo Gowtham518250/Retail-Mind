@@ -80,6 +80,44 @@ class AgentConfirmRequest(BaseModel):
     preview_hash: str = Field(..., min_length=64, max_length=64)
 
 
+class BillDraftItem(BaseModel):
+    product_name: str = Field(default="", max_length=120)
+    quantity: Optional[float] = None
+    unit: Optional[str] = Field(default=None, max_length=20)
+    unit_price: Optional[float] = None
+
+
+class BillDraftSubmit(BaseModel):
+    conversation_id: str = Field(..., min_length=1, max_length=64)
+
+    @field_validator("conversation_id")
+    @classmethod
+    def validate_conversation_id(cls, value):
+        return _parse_conversation_id(value)
+
+    customer_name: Optional[str] = Field(default=None, max_length=100)
+    customer_phone: Optional[str] = Field(default=None, max_length=20)
+    items: list[BillDraftItem] = Field(default_factory=list, max_length=30)
+
+
+class DraftSubmit(BaseModel):
+    conversation_id: str = Field(..., min_length=1, max_length=64)
+    draft_type: str = Field(..., min_length=1, max_length=40)
+    values: dict = Field(default_factory=dict)
+
+    @field_validator("conversation_id")
+    @classmethod
+    def validate_conversation_id(cls, value):
+        return _parse_conversation_id(value)
+
+    @field_validator("values")
+    @classmethod
+    def limit_values(cls, value):
+        if len(value) > 20:
+            raise ValueError("too many fields")
+        return value
+
+
 class AgentSpeechRequest(BaseModel):
     text: str = Field(..., min_length=1, max_length=1800)
     language_code: str = Field(default="en", min_length=2, max_length=8)
@@ -639,6 +677,83 @@ def agent_pending_actions(
             }
             for row in rows
         ]
+    }
+
+
+@router.post("/bill-draft/submit")
+def submit_bill_draft(
+    data: BillDraftSubmit,
+    current_user: dict = Depends(owner_only),
+    db: Session = Depends(get_db),
+):
+    """Turn owner-edited draft fields into the normal confirmable bill preview."""
+    from .tools import build_bill_from_fields
+
+    shop_id = resolve_shop_id(current_user)
+    _require_agent_access(db, shop_id, "actions")
+    owns_conversation = db.query(AgentConversation.id).filter(
+        AgentConversation.id == data.conversation_id,
+        AgentConversation.user_id == shop_id,
+    ).first()
+    if not owns_conversation:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    result = build_bill_from_fields(
+        db, shop_id, data.conversation_id, data.model_dump()
+    )
+    if not result.get("success"):
+        db.rollback()
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "message": result.get("message") or "Please check the bill details.",
+                "field_errors": result.get("field_errors") or {},
+            },
+        )
+    db.commit()
+    return {
+        "success": True,
+        "action": {
+            "action_id": result["action_id"],
+            "status": result.get("status", "PENDING"),
+            "preview_hash": result["preview_hash"],
+            "preview": result["preview"],
+        },
+    }
+
+
+@router.post("/drafts/submit")
+def submit_draft_form(
+    data: DraftSubmit,
+    current_user: dict = Depends(owner_only),
+    db: Session = Depends(get_db),
+):
+    """Create the normal confirmable preview from an owner-completed form."""
+    from .drafts import DraftError, submit_draft
+
+    shop_id = resolve_shop_id(current_user)
+    _require_agent_access(db, shop_id, "actions")
+    owns_conversation = db.query(AgentConversation.id).filter(
+        AgentConversation.id == data.conversation_id,
+        AgentConversation.user_id == shop_id,
+    ).first()
+    if not owns_conversation:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    try:
+        result = submit_draft(db, shop_id, data.conversation_id, data.draft_type, data.values)
+    except DraftError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"message": exc.message, "field_errors": exc.field_errors},
+        ) from exc
+    db.commit()
+    return {
+        "success": True,
+        "action": {
+            "action_id": result["action_id"],
+            "status": result.get("status", "PENDING"),
+            "preview_hash": result["preview_hash"],
+            "preview": result["preview"],
+        },
     }
 
 
