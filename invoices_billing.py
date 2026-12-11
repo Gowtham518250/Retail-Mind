@@ -565,6 +565,7 @@ def _record_below_cost_sale_loss(
             category="SALE_LOSS",
             amount=loss_amount,
             description=description,
+            reference_id=invoice_number,
             expense_date=sale_date,
             payment_method="non_cash_adjustment",
         )
@@ -2482,6 +2483,9 @@ class InvoiceUpdate(BaseModel):
     # Optional[date] also permits an explicit null to clear the deadline.
     due_date: Optional[date] = None
 
+    class Config:
+        extra = "forbid"
+
 @router.put("/{invoice_id}")
 def update_invoice(
     invoice_id: int,
@@ -2505,6 +2509,11 @@ def update_invoice(
             raise HTTPException(
                 status_code=422,
                 detail=f"Invalid invoice status '{data.status}'. Allowed: {[s.value for s in InvoiceStatus]}",
+            )
+        if normalized_status in {"PAID", "PARTIAL"}:
+            raise HTTPException(
+                status_code=422,
+                detail="Payment-derived invoice statuses cannot be edited directly. Record a payment through the payment endpoint.",
             )
         invoice.status = normalized_status
     
@@ -2587,29 +2596,84 @@ def delete_invoice(
     invoice = db.query(Invoice).filter(
         Invoice.id == invoice_id,
         Invoice.user_id == shop_id
-    ).first()
+    ).with_for_update().first()
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice not found")
-    line_items = db.query(InvoiceLineItem).filter(
-        InvoiceLineItem.invoice_id == invoice.id
-    ).all()
-    restored_changes = []
-    for li in line_items:
-        if li.product_id and float(li.quantity or 0) > 0:
-            product = db.query(Product).filter(
-                Product.id == li.product_id,
-                Product.user_id == shop_id,
-            ).with_for_update().first()
-            if product is not None:
-                qty = float(li.quantity or 0)
-                product.current_stock = round(float(product.current_stock or 0) + qty, 3)
-                restored_changes.append({
-                    "product_id": product.id,
-                    "product_name": product.product_name,
-                    "delta": qty,
-                    "current_stock": float(product.current_stock),
-                })
 
+    # Online-order stock was deducted at checkout, not invoice creation.
+    # Order cancellation/rejection owns the complete stock/payment reversal.
+    if str(invoice.source or "").upper() == "ONLINE_ORDER":
+        raise HTTPException(
+            status_code=409,
+            detail="Online-order invoices cannot be deleted independently. Cancel or reject the linked order so stock and payment records are reversed together.",
+        )
+
+    recorded_payment = db.query(Payment.id).filter(
+        Payment.invoice_id == invoice.id
+    ).limit(1).first()
+    if recorded_payment or Decimal(str(invoice.paid_amount or 0)) > Decimal("0.00"):
+        raise HTTPException(
+            status_code=409,
+            detail="This invoice has recorded payments. Reverse or reconcile those payments before deleting the invoice.",
+        )
+
+    # Restore only stock supported by a persisted outbound movement.
+    # Every restoration writes the matching inbound movement in this transaction.
+    outbound_movements = (
+        db.query(StockMovement)
+        .join(Product, Product.id == StockMovement.product_id)
+        .filter(
+            Product.user_id == shop_id,
+            StockMovement.reference_id == invoice.invoice_number,
+            StockMovement.movement_type == "OUT",
+        )
+        .with_for_update()
+        .all()
+    )
+    restored_changes = []
+    for movement in outbound_movements:
+        quantity = Decimal(str(movement.quantity or 0))
+        if quantity <= Decimal("0"):
+            continue
+        product = db.query(Product).filter(
+            Product.id == movement.product_id,
+            Product.user_id == shop_id,
+        ).with_for_update().first()
+        if product is None:
+            continue
+
+        reversal_key = f"invoice-delete:{shop_id}:{invoice.id}:{movement.id}"
+        already_reversed = db.query(StockMovement.id).filter(
+            StockMovement.idempotency_key == reversal_key
+        ).first()
+        if already_reversed:
+            continue
+
+        product.current_stock = (
+            Decimal(str(product.current_stock or 0)) + quantity
+        ).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)
+        db.add(StockMovement(
+            product_id=product.id,
+            movement_type="IN",
+            quantity=quantity,
+            reason="Invoice deletion stock reversal",
+            reference_id=invoice.invoice_number,
+            idempotency_key=reversal_key,
+        ))
+        restored_changes.append({
+            "product_id": product.id,
+            "product_name": product.product_name,
+            "delta": float(quantity),
+            "current_stock": float(product.current_stock),
+        })
+
+    # Payment rows are protected above. Remove the linked sale-loss adjustment
+    # and journal entries so deleted unpaid invoices do not leave stale expenses.
+    db.query(ShopExpense).filter(
+        ShopExpense.shop_id == shop_id,
+        ShopExpense.category == "SALE_LOSS",
+        ShopExpense.reference_id == invoice.invoice_number,
+    ).delete(synchronize_session=False)
     db.query(UniversalTransaction).filter(
         UniversalTransaction.shop_id == shop_id,
         UniversalTransaction.reference_id == invoice.invoice_number,
@@ -2634,17 +2698,21 @@ def delete_invoice(
         if restored_changes
         else None
     )
-    db.delete(invoice)
     try:
+        db.delete(invoice)
         append_sync_event(db, deleted_event)
         if inv_changed_event is not None:
             append_sync_event(db, inv_changed_event)
         db.commit()
-    except Exception as e:
+    except Exception:
         db.rollback()
-        logging.getLogger(__name__).exception('Failed to delete invoice')
+        logger.exception("Failed to delete invoice")
         raise HTTPException(status_code=500, detail="Failed to delete invoice. Please try again.")
+
     publish_realtime_event(deleted_event)
     if inv_changed_event is not None:
         publish_realtime_event(inv_changed_event)
-    return {"message": "Invoice deleted securely.", "stock_restored": len(restored_changes)}
+    return {
+        "message": "Invoice deleted securely.",
+        "stock_restored": len(restored_changes),
+    }
