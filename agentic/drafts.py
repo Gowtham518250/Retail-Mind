@@ -51,6 +51,7 @@ WORKFLOW_TO_DRAFT_TYPE = {
     "invoice_payment": "INVOICE_PAYMENT",
     "khata_ledger": "KHATA_LEDGER",
     "create_product": "CREATE_PRODUCT",
+    "create_worker": "CREATE_WORKER",
     "update_product": "UPDATE_PRODUCT",
     "delete_product": "DELETE_PRODUCT",
     "inventory_stock": "INVENTORY_STOCK",
@@ -682,6 +683,31 @@ def _create_customer_draft(db: Session, shop_id: int, args: dict) -> dict:
     return _draft("CREATE_CUSTOMER", "New customer", fields)
 
 
+def _create_worker_draft(db: Session, shop_id: int, args: dict) -> dict:
+    name = _clean(args.get("name") or args.get("worker_name"), 100)
+    name_error = "Worker name cannot contain numbers." if name and re.search(r"\d", name) else None
+    salary = _non_negative_decimal(args.get("salary"), Decimal("99999999.99"))
+    salary_error = (
+        "Enter a valid non-negative monthly salary."
+        if args.get("salary") is not None and salary is None else None
+    )
+    raw_phone = _clean(args.get("phone"), 20)
+    phone = _normalize_phone(raw_phone) if raw_phone else None
+    phone_error = "Enter a valid 10-digit mobile number starting with 6-9." if raw_phone and not phone else None
+    fields = [
+        _field("name", "Worker name", "text", value=name, error=name_error),
+        _field("salary", "Monthly salary", "money", value=float(salary) if salary is not None else None, error=salary_error),
+        _field("phone", "Phone (optional)", "phone", required=False, value=phone or raw_phone, error=phone_error),
+        _field("position", "Position", "text", required=False, value=_clean(args.get("position"), 100) or "Staff"),
+        _field("assigned_work", "Assigned work (optional)", "text", required=False, value=_clean(args.get("assigned_work"), 200)),
+        _field("address", "Address (optional)", "multiline", required=False, value=_clean(args.get("address"), 250)),
+    ]
+    return _draft(
+        "CREATE_WORKER", "New worker", fields,
+        note="A worker is created only after owner confirmation. Set the attendance PIN later in Worker Management.",
+    )
+
+
 def _update_customer_draft(db: Session, shop_id: int, args: dict) -> dict:
     rows = (
         db.query(Customer.id, Customer.customer_name, Customer.phone)
@@ -914,6 +940,7 @@ WORKFLOW_BUILDERS: dict[str, Callable[[Session, int, dict], dict]] = {
     "delete_product": _delete_product_draft,
     "inventory_stock": _inventory_draft,
     "create_customer": _create_customer_draft,
+    "create_worker": _create_worker_draft,
     "update_customer": _update_customer_draft,
     "create_purchase_order": _create_purchase_order_draft,
     "receive_purchase_order": _receive_purchase_order_draft,
@@ -936,6 +963,7 @@ DRAFT_BUILDERS: dict[str, Callable[[Session, int, dict], dict]] = {
     "prepare_update_product": _update_product_draft,
     "prepare_delete_product": _delete_product_draft,
     "prepare_create_customer": _create_customer_draft,
+    "prepare_create_worker": _create_worker_draft,
     "prepare_update_customer": _update_customer_draft,
     "prepare_create_purchase_order": _create_purchase_order_draft,
     "prepare_receive_purchase_order": _receive_purchase_order_draft,
@@ -1151,6 +1179,16 @@ def submit_draft(
                 phone=_optional(values, "phone") or "",
                 email=_optional(values, "email"),
                 address=_optional(values, "address"),
+            )
+
+        elif norm_type == "CREATE_WORKER":
+            result = ba.prepare_create_worker(
+                db, shop_id=shop_id, conversation_id=conversation_id,
+                request_text=request_text, name=_optional(values, "name") or "",
+                salary=values.get("salary"), phone=_optional(values, "phone"),
+                address=_optional(values, "address"),
+                assigned_work=_optional(values, "assigned_work"),
+                position=_optional(values, "position") or "Staff",
             )
 
         elif norm_type == "UPDATE_CUSTOMER":

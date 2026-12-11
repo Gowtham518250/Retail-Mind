@@ -113,6 +113,15 @@ class AttendanceRecordPreviewArgs(ToolArgs):
     notes: Optional[str] = Field(default=None, max_length=500)
 
 
+class CreateWorkerArgs(ToolArgs):
+    name: Optional[str] = Field(default=None, min_length=2, max_length=100)
+    salary: Optional[Decimal] = Field(default=None, ge=0, le=Decimal("99999999.99"))
+    phone: Optional[str] = Field(default=None, max_length=20)
+    address: Optional[str] = Field(default=None, max_length=250)
+    assigned_work: Optional[str] = Field(default=None, max_length=200)
+    position: Optional[str] = Field(default="Staff", max_length=100)
+
+
 class InventoryStockMovementArgs(ToolArgs):
     product_id: int = Field(..., gt=0)
     movement_type: Literal["IN", "OUT", "ADJUSTMENT"]
@@ -302,6 +311,25 @@ TOOL_DEFINITIONS = [
             "name": "list_shop_workers",
             "description": "List the authenticated shop's workers with ID, name, position and status so the assistant can resolve an employee without guessing. Does not return salary, PIN, phone or address.",
             "parameters": {"type": "object", "properties": {}, "additionalProperties": False}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "prepare_create_worker",
+            "description": "Prepare a shop-scoped owner-confirmed worker creation preview. The worker name and monthly salary are required before confirmation; if either is missing, the app shows an editable draft rather than guessing. Phone, address, assigned work and position are optional. Does not create a worker or generate a PIN until owner confirmation.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "minLength": 2, "maxLength": 100},
+                    "salary": {"type": "number", "minimum": 0, "maximum": 99999999.99},
+                    "phone": {"type": "string", "maxLength": 20},
+                    "address": {"type": "string", "maxLength": 250},
+                    "assigned_work": {"type": "string", "maxLength": 200},
+                    "position": {"type": "string", "maxLength": 100}
+                },
+                "additionalProperties": False
+            }
         }
     },
     {
@@ -2332,6 +2360,16 @@ async def dispatch_tool(tool_name: str, raw_arguments: str, context: dict) -> di
                 movement_type=parsed.movement_type,
                 quantity=parsed.quantity,
                 reason=parsed.reason,
+            )
+        elif tool_name == "prepare_create_worker":
+            parsed = CreateWorkerArgs.model_validate(args)
+            from .business_actions import prepare_create_worker
+            result = prepare_create_worker(
+                db, shop_id=shop_id, conversation_id=conversation_id,
+                request_text=str(context.get("user_text") or ""),
+                name=parsed.name or "", salary=parsed.salary, phone=parsed.phone,
+                address=parsed.address, assigned_work=parsed.assigned_work,
+                position=parsed.position or "Staff",
             )
         elif tool_name == "prepare_attendance_record":
             parsed = AttendanceRecordPreviewArgs.model_validate(args)

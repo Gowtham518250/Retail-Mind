@@ -1238,6 +1238,12 @@ def _confirm_agent_action_inner(
     if action_type == "CANCEL_INVOICE":
         from .business_actions import confirm_invoice_cancellation
         return confirm_invoice_cancellation(db, shop_id=shop_id, action_id=action_id, supplied_preview_hash=supplied_preview_hash)
+    if action_type == "CREATE_WORKER":
+        from .business_actions import confirm_create_worker
+        return confirm_create_worker(
+            db, shop_id=shop_id, action_id=action_id,
+            supplied_preview_hash=supplied_preview_hash,
+        )
     if action_type == "CREATE_PRODUCT":
         from .business_actions import confirm_create_product
         return confirm_create_product(db, shop_id=shop_id, action_id=action_id, supplied_preview_hash=supplied_preview_hash)
