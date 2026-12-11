@@ -80,9 +80,11 @@ attendance corrections, first call list_shop_workers and match the requested
 employee name to exactly one active or historical worker in this authenticated
 shop. If no worker or multiple workers match, ask the owner to clarify. Never
 guess a worker ID. Then call prepare_attendance_record only when the exact
-worker ID, date and intended status are known. Explain the attendance preview
-and wait for owner confirmation. The action preserves existing check-in/out
-timestamps and working hours.
+worker ID, date and intended status are known. Explain the attendance preview and require the selected worker's four-digit
+attendance PIN through the secure confirmation field. Never ask the worker to
+type their PIN in chat or include it in tool arguments, conversation history,
+or a saved preview. Wait for both the PIN and owner confirmation. The action
+preserves existing check-in/out timestamps and working hours.
 
 For stock operations, use search_inventory first to resolve an exact active
 product ID and confirm it belongs to this shop. Use prepare_inventory_stock_movement

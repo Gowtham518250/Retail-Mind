@@ -233,3 +233,87 @@ def test_attendance_note_merge_keeps_legacy_plain_text():
     assert _merge_attendance_note("Existing note", "New note") == "Existing note\nNew note"
     assert _merge_attendance_note(None, "New note") == "New note"
 
+
+
+
+def test_attendance_preview_requires_pin_in_secure_confirmation_warning():
+    worker = SimpleNamespace(id=8, shopkeeper_id=42, name="Ravi", pin="1234")
+    db = _Db(worker, None)
+    today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    result = prepare_attendance_record(
+        db,
+        shop_id=42,
+        conversation_id="conversation-pin-required",
+        request_text="mark Ravi present today",
+        worker_id=8,
+        attendance_date=today,
+        status="PRESENT",
+    )
+    assert "4-digit attendance PIN" in result["preview"]["warning"]
+    assert "1234" not in str(result["preview"])
+    assert "pin" not in result["preview"]
+
+
+def test_attendance_confirmation_rejects_missing_or_wrong_worker_pin():
+    from agentic.attendance_actions import confirm_attendance_record
+    from fastapi import HTTPException
+
+    worker = SimpleNamespace(id=8, shopkeeper_id=42, name="Ravi", pin="1234")
+    action = SimpleNamespace(
+        id="action-1",
+        user_id=42,
+        action_type="ATTENDANCE_RECORD",
+        status="PENDING",
+        preview_hash="",
+        preview={},
+        payload={"worker_id": 8, "attendance_date": datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat(),
+                 "status": "PRESENT"},
+        expires_at=datetime.now(ZoneInfo("UTC")) + timedelta(minutes=15),
+        result=None,
+        updated_at=None,
+    )
+
+    class ConfirmQuery(_Query):
+        def first(self):
+            if self.result is Worker:
+                return worker
+            return action
+
+    class ConfirmDb:
+        def query(self, model):
+            if model is AgentPendingAction:
+                return ConfirmQuery(action)
+            if model is User:
+                return ConfirmQuery(SimpleNamespace(id=42))
+            if model is Worker:
+                return ConfirmQuery(worker)
+            if model is Attendance:
+                return ConfirmQuery(None)
+            raise AssertionError(f"Unexpected model: {model}")
+
+        def commit(self):
+            return None
+
+    db = ConfirmDb()
+    # Pin validation is reached after a valid preview-hash check. This test
+    # exercises the dedicated PIN branch with a minimally valid action digest.
+    from agentic.attendance_actions import _hash
+    action.preview = {"operation": "UPDATE_ATTENDANCE"}
+    action.payload["expected"] = _attendance_snapshot(None)
+    action.preview_hash = _hash(action.id, 42, action.preview, action.payload)
+
+    with pytest.raises(HTTPException) as missing:
+        confirm_attendance_record(
+            db, shop_id=42, action_id=action.id,
+            supplied_preview_hash=action.preview_hash, worker_pin=None,
+        )
+    assert missing.value.status_code == 422
+
+    with pytest.raises(HTTPException) as wrong:
+        confirm_attendance_record(
+            db, shop_id=42, action_id=action.id,
+            supplied_preview_hash=action.preview_hash, worker_pin="9999",
+        )
+    assert wrong.value.status_code == 403
+    assert action.result["pin_attempts"] == 1
+    assert action.status == "PENDING"

@@ -88,6 +88,7 @@ class AgentChatRequest(BaseModel):
 
 class AgentConfirmRequest(BaseModel):
     preview_hash: str = Field(..., min_length=64, max_length=64)
+    worker_pin: Optional[str] = Field(default=None, pattern=r"^\d{4}$")
 
 
 class BillDraftItem(BaseModel):
@@ -790,6 +791,7 @@ def confirm_agent_action(
         current_user=current_user,
         action_id=action_id,
         supplied_preview_hash=data.preview_hash,
+        worker_pin=data.worker_pin,
     )
 
 
