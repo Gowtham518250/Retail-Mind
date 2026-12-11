@@ -192,14 +192,19 @@ def _reserve_ai_quota_slot(auth: str, path: str):
 
         shop_id = int(user["user_id"])
         usage_date = datetime.now(BUSINESS_TZ).date()
+
+        # Reject burst traffic before entitlement lookups or daily quota SQL.
+        # A rejected retry must not reach the database-backed reservation path.
+        if not _allow_ai_burst(shop_id, path):
+            return None, None, JSONResponse(
+                {"detail": "Too many AI requests in a short period. Please wait and try again.", "code": "AI_BURST_LIMIT"},
+                status_code=429,
+                headers={"Retry-After": "60"},
+            )
+
         if path in QUOTA_EXEMPT_PATHS:
-            if not _allow_ai_burst(shop_id, path):
-                return None, None, JSONResponse(
-                    {"detail": "Too many AI requests in a short period. Please wait and try again.", "code": "AI_BURST_LIMIT"},
-                    status_code=429,
-                    headers={"Retry-After": "60"},
-                )
             return shop_id, None, None
+
         business_default = get_business_default_entitlement(db, shop_id)
         if business_default:
             limit = int(business_default["daily_ai_query_limit"])
@@ -253,16 +258,8 @@ def _reserve_ai_quota_slot(auth: str, path: str):
                 "remaining": max(0, limit - used),
                 "timezone": "Asia/Kolkata",
             }, status_code=429)
-        # The reservation is still inside this transaction. If the burst gate
-        # rejects it, rollback removes the reservation and the initial usage row.
-        if not _allow_ai_burst(shop_id, path):
-            db.rollback()
-            return None, None, JSONResponse(
-                {"detail": "Too many AI requests in a short period. Please wait and try again.", "code": "AI_BURST_LIMIT"},
-                status_code=429,
-                headers={"Retry-After": "60"},
-            )
-
+        # The burst guard has already admitted this request before any daily
+        # quota reads/writes. Commit the reserved slot only after capacity exists.
         db.commit()
         return shop_id, usage_date, None
     except Exception:
