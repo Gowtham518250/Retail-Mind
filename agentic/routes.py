@@ -678,4 +678,12 @@ def cancel_agent_action(
     action.status = "CANCELLED"
     action.updated_at = datetime.utcnow()
     db.flush()
+    db.commit()
+    from .service import record_action_outcome
+    record_action_outcome(
+        db,
+        shop_id=shop_id,
+        action_id=action_id,
+        text="Cancelled. Nothing was saved.",
+    )
     return {"success": True, "action_id": action_id, "status": "CANCELLED"}
