@@ -43,14 +43,17 @@ def test_bill_and_khata_short_replies_continue_the_matching_tool():
 
 
 def test_read_query_clears_old_pending_intent():
-    assert _forced_action_tool(_state("show today's sales", "bill")) is None
-    assert _turn_pending_intent(
-        "show today's sales", "bill", True, [], []
-    ) is None
+    for message in (
+        "show today's sales",
+        "Can you show today's sales?",
+        "Please tell me today's sales",
+    ):
+        assert _forced_action_tool(_state(message, "bill")) is None
+        assert _turn_pending_intent(message, "bill", True, [], []) is None
 
 
 def test_english_and_indic_cancellation_breaks_continuation():
-    for message in ("cancel this", "stop", "never mind", "రద్దు చేయండి", "यह रद्द करो", "வேண்டாம்"):
+    for message in ("cancel this", "stop", "never mind", "please cancel this", "రద్దు చేయండి", "यह रद्द करो", "வேண்டாம்"):
         assert _continuation_interrupted(message)
         assert _forced_action_tool(_state(message, "bill")) is None
 
