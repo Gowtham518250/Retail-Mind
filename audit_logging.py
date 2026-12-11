@@ -170,17 +170,20 @@ class AuditMiddleware(BaseHTTPMiddleware):
             try:
                 # Get database session
                 from db import get_db
-                db = next(get_db())
-                
-                AuditService.log_action(
-                    db=db,
-                    action=request.method,
-                    table_name=request.url.path.split("/")[1] if "/" in request.url.path else "unknown",
-                    ip_address=client_ip,
-                    user_agent=user_agent,
-                    description=f"{request.method} {request.url.path}",
-                    status="SUCCESS" if response.status_code < 400 else "FAILED"
-                )
+                db_generator = get_db()
+                db = next(db_generator)
+                try:
+                    AuditService.log_action(
+                        db=db,
+                        action=request.method,
+                        table_name=request.url.path.split("/")[1] if "/" in request.url.path else "unknown",
+                        ip_address=client_ip,
+                        user_agent=user_agent,
+                        description=f"{request.method} {request.url.path}",
+                        status="SUCCESS" if response.status_code < 400 else "FAILED",
+                    )
+                finally:
+                    db_generator.close()
             except Exception as e:
                 print(f"Audit logging error: {e}")
         
