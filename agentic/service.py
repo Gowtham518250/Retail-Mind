@@ -129,18 +129,12 @@ def _turn_pending_intent(
     ):
         return None
 
-    required_intent = continuation_intent
-    required_tool = {
-        "bill": "prepare_bill_from_current_message",
-        "khata": "prepare_khata_ledger_movement",
-    }.get(required_intent) if required_intent else None
-
     for output in reversed(tool_outputs or []):
         if not isinstance(output, dict):
             continue
         tool_name = str(output.get("name") or "")
         intent = _INTENT_BY_TOOL.get(tool_name)
-        if not intent or (required_intent and intent != required_intent):
+        if not intent:
             continue
         result = output.get("result")
         if (
@@ -149,11 +143,12 @@ def _turn_pending_intent(
             and str(result.get("message") or "").strip()
             and not result.get("error_code")
         ):
+            # Record whichever financial operation actually asked the
+            # clarification; it may be a new bill/Khata request that replaced
+            # the previous pending intent during this turn.
             return intent
-        # If the continuation's expected tool errored or returned anything
-        # other than an explicit clarification, do not retain the old marker.
-        if required_tool and tool_name == required_tool:
-            return None
+        # A tool error or non-clarification result never preserves old state.
+        return None
     return None
 
 
