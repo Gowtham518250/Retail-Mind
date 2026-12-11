@@ -261,7 +261,7 @@ def confirm_attendance_record(
             detail=f"{worker.name or 'This worker'} does not have a valid 4-digit attendance PIN configured. Set or reset it in Worker Management before using AI attendance.",
         )
     supplied_pin = str(worker_pin or "").strip()
-    if len(supplied_pin) != 4 or not supplied_pin.isdigit():
+    if len(supplied_pin) != 4 or not supplied_pin.isascii() or not supplied_pin.isdigit():
         raise HTTPException(
             status_code=422,
             detail="Enter the worker's 4-digit attendance PIN in the secure confirmation field.",
