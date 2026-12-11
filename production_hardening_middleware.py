@@ -147,16 +147,6 @@ def install(app) -> None:
 
         response = await call_next(request)
 
-        # Add a non-guessable tracking credential to successful guest orders.
-        if guest_order and response.status_code < 300 and guest_payload:
-            try:
-                body = b"".join([chunk async for chunk in response.body_iterator])
-                payload = json.loads(body.decode("utf-8"))
-                order_id = int(payload["order_id"])
-                phone = str(guest_payload["phone"]).strip()
-                payload["tracking_token"] = _tracking_token(order_id, phone)
-                return _json_response_like(response, payload)
-            except Exception:
-                return response
-
+        # tracking_token is now returned directly by place_guest_order; never
+        # consume response.body_iterator here (it breaks gzip-compressed bodies).
         return response

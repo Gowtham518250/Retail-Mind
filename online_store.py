@@ -684,12 +684,10 @@ def register_customer(
     try:
         if EmailNotificationService and data.email:
             subject, body = EmailNotificationService.welcome_credentials_template(data.name, "[HIDDEN FOR SECURITY]", "Customer")
-            EmailNotificationService.create_notification(
-                db=db,
+            EmailNotificationService.send_email(
                 recipient_email=data.email,
                 subject=subject,
                 body=body,
-                event_type="WELCOME"
             )
     except Exception as e:
         logger.warning("Failed to send welcome email (%s)", type(e).__name__)
@@ -1518,6 +1516,78 @@ def browse_shop_products(
 # =====================
 # ORDER PLACEMENT
 # =====================
+def _compute_online_order_pricing(
+    db: Session,
+    shop_id: int,
+    profile: Any,
+    items_subtotal: float,
+    payment_method: str,
+    raw_coupon_code: Optional[str],
+) -> dict[str, Any]:
+    """Shared order pricing & validation for logged-in and guest checkout."""
+    online_setup_fee = round(float(getattr(profile, "online_setup_fee", 0) or 0), 2)
+    min_order = round(float(getattr(profile, "online_min_order", 0) or 0), 2)
+    delivery_fee = round(float(getattr(profile, "online_delivery_fee", 0) or 0), 2)
+    offer_delivery = bool(getattr(profile, "online_offer_delivery", True))
+    offer_pickup = bool(getattr(profile, "online_offer_pickup", True))
+    accept_cod = bool(getattr(profile, "online_accept_cod", True))
+    accept_online = bool(getattr(profile, "online_accept_online", False))
+
+    if min_order > 0 and items_subtotal < min_order:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Minimum online order is ₹{min_order:.2f}. Add ₹{max(0.0, min_order - items_subtotal):.2f} more.",
+        )
+    if not offer_delivery and not offer_pickup:
+        raise HTTPException(status_code=400, detail="This shop is not accepting online delivery or pickup orders.")
+    if not accept_cod and not accept_online:
+        raise HTTPException(status_code=400, detail="This shop has no online payment method enabled.")
+    selected_payment_method = (payment_method or "COD").upper()
+    if selected_payment_method == "COD" and not accept_cod:
+        raise HTTPException(status_code=400, detail="Cash on delivery is disabled for this shop.")
+    if selected_payment_method == "UPI" and not accept_online:
+        raise HTTPException(status_code=400, detail="Online UPI payment is not enabled for this shop.")
+
+    discount_amount = 0.0
+    coupon_code = (raw_coupon_code or "").strip().upper() or None
+    if coupon_code:
+        from models import RetailCoupon
+        from growth_suite import _coupon_value
+        coupon = db.query(RetailCoupon).filter(
+            RetailCoupon.shop_id == shop_id,
+            RetailCoupon.code == coupon_code,
+            RetailCoupon.is_active.is_(True),
+        ).with_for_update().first()
+        now = datetime.now(timezone.utc)
+        if not coupon:
+            raise HTTPException(status_code=400, detail="Invalid or inactive coupon.")
+        if is_after_utc(coupon.starts_at, now):
+            raise HTTPException(status_code=400, detail="Coupon is not active yet.")
+        if is_before_utc(coupon.expires_at, now):
+            raise HTTPException(status_code=400, detail="Coupon has expired.")
+        if coupon.usage_limit is not None and coupon.used_count >= coupon.usage_limit:
+            raise HTTPException(status_code=400, detail="Coupon usage limit reached.")
+        discount_amount = _coupon_value(coupon, items_subtotal)
+        if discount_amount <= 0:
+            raise HTTPException(status_code=400, detail="Order does not meet the coupon requirements.")
+        coupon.used_count = int(coupon.used_count or 0) + 1
+
+    delivery_charge = delivery_fee if offer_delivery else 0.0
+    total_amount = round(
+        max(0.0, items_subtotal - discount_amount) + online_setup_fee + delivery_charge,
+        2,
+    )
+    return {
+        "online_setup_fee": online_setup_fee,
+        "min_order": min_order,
+        "delivery_charge": delivery_charge,
+        "discount_amount": discount_amount,
+        "coupon_code": coupon_code,
+        "selected_payment_method": selected_payment_method,
+        "total_amount": total_amount,
+    }
+
+
 @router.post("/order")
 def place_order(
     data: PlaceOrder,
@@ -1613,61 +1683,21 @@ def place_order(
         })
 
     delivery_address = sanitize_input(data.delivery_address, "delivery_address")
-    online_setup_fee = round(float(getattr(profile, "online_setup_fee", 0) or 0), 2)
-    min_order = round(float(getattr(profile, "online_min_order", 0) or 0), 2)
-    delivery_fee = round(float(getattr(profile, "online_delivery_fee", 0) or 0), 2)
-    offer_delivery = bool(getattr(profile, "online_offer_delivery", True))
-    offer_pickup = bool(getattr(profile, "online_offer_pickup", True))
-    accept_cod = bool(getattr(profile, "online_accept_cod", True))
-    accept_online = bool(getattr(profile, "online_accept_online", False))
-
-    if min_order > 0 and items_subtotal < min_order:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Minimum online order is ₹{min_order:.2f}. Add ₹{max(0.0, min_order - items_subtotal):.2f} more.",
-        )
-    if not offer_delivery and not offer_pickup:
-        raise HTTPException(status_code=400, detail="This shop is not accepting online delivery or pickup orders.")
-    if not accept_cod and not accept_online:
-        raise HTTPException(status_code=400, detail="This shop has no online payment method enabled.")
-    selected_payment_method = data.payment_method.upper()
-    if selected_payment_method == "COD" and not accept_cod:
-        raise HTTPException(status_code=400, detail="Cash on delivery is disabled for this shop.")
-    if selected_payment_method == "UPI" and not accept_online:
-        raise HTTPException(status_code=400, detail="Online UPI payment is not enabled for this shop.")
-
-    discount_amount = 0.0
-    coupon_code = (data.coupon_code or "").strip().upper() or None
-
-    if coupon_code:
-        from models import RetailCoupon
-        from growth_suite import _coupon_value
-        coupon = db.query(RetailCoupon).filter(
-            RetailCoupon.shop_id == data.shop_id,
-            RetailCoupon.code == coupon_code,
-            RetailCoupon.is_active.is_(True),
-        ).with_for_update().first()
-        now = datetime.now(timezone.utc)
-        if not coupon:
-            raise HTTPException(status_code=400, detail="Invalid or inactive coupon.")
-        if is_after_utc(coupon.starts_at, now):
-            raise HTTPException(status_code=400, detail="Coupon is not active yet.")
-        if is_before_utc(coupon.expires_at, now):
-            raise HTTPException(status_code=400, detail="Coupon has expired.")
-        if coupon.usage_limit is not None and coupon.used_count >= coupon.usage_limit:
-            raise HTTPException(status_code=400, detail="Coupon usage limit reached.")
-        discount_amount = _coupon_value(coupon, items_subtotal)
-        if discount_amount <= 0:
-            raise HTTPException(status_code=400, detail="Order does not meet the coupon requirements.")
-        coupon.used_count = int(coupon.used_count or 0) + 1
-
-    delivery_charge = delivery_fee if offer_delivery else 0.0
-    total_amount = round(
-        max(0.0, items_subtotal - discount_amount)
-        + online_setup_fee
-        + delivery_charge,
-        2,
+    pricing = _compute_online_order_pricing(
+        db=db,
+        shop_id=data.shop_id,
+        profile=profile,
+        items_subtotal=items_subtotal,
+        payment_method=data.payment_method,
+        raw_coupon_code=data.coupon_code,
     )
+    online_setup_fee = pricing["online_setup_fee"]
+    min_order = pricing["min_order"]
+    delivery_charge = pricing["delivery_charge"]
+    discount_amount = pricing["discount_amount"]
+    coupon_code = pricing["coupon_code"]
+    selected_payment_method = pricing["selected_payment_method"]
+    total_amount = pricing["total_amount"]
 
     order = OnlineOrder(
         shop_id=data.shop_id,
@@ -1976,33 +2006,21 @@ def place_guest_order(
             "discount_pct": discount,
         })
 
-    # 4. Create Order
-    online_setup_fee = round(float(getattr(profile, "online_setup_fee", 0) or 0), 2)
-    discount_amount = 0.0
-    coupon_code = (data.coupon_code or "").strip().upper() or None
-    if coupon_code:
-        from models import RetailCoupon
-        from growth_suite import _coupon_value
-        coupon = db.query(RetailCoupon).filter(
-            RetailCoupon.shop_id == data.shop_id,
-            RetailCoupon.code == coupon_code,
-            RetailCoupon.is_active.is_(True),
-        ).with_for_update().first()
-        now = datetime.now(timezone.utc)
-        if not coupon:
-            raise HTTPException(status_code=400, detail="Invalid or inactive coupon.")
-        if is_after_utc(coupon.starts_at, now):
-            raise HTTPException(status_code=400, detail="Coupon is not active yet.")
-        if is_before_utc(coupon.expires_at, now):
-            raise HTTPException(status_code=400, detail="Coupon has expired.")
-        if coupon.usage_limit is not None and coupon.used_count >= coupon.usage_limit:
-            raise HTTPException(status_code=400, detail="Coupon usage limit reached.")
-        discount_amount = _coupon_value(coupon, items_subtotal)
-        if discount_amount <= 0:
-            raise HTTPException(status_code=400, detail="Order does not meet the coupon requirements.")
-        coupon.used_count = int(coupon.used_count or 0) + 1
-
-    total_amount = round(max(0.0, items_subtotal - discount_amount) + online_setup_fee, 2)
+    # 4. Create Order (using shared pricing + minimum order + delivery fee logic)
+    pricing = _compute_online_order_pricing(
+        db=db,
+        shop_id=data.shop_id,
+        profile=profile,
+        items_subtotal=items_subtotal,
+        payment_method=selected_payment_method,
+        raw_coupon_code=data.coupon_code,
+    )
+    online_setup_fee = pricing["online_setup_fee"]
+    min_order = pricing["min_order"]
+    delivery_charge = pricing["delivery_charge"]
+    discount_amount = pricing["discount_amount"]
+    coupon_code = pricing["coupon_code"]
+    total_amount = pricing["total_amount"]
     order = OnlineOrder(
         shop_id=data.shop_id,
         customer_id=customer_id,
@@ -2053,6 +2071,7 @@ def place_guest_order(
                 OnlineOrder.idempotency_key == idempotency_key,
             ).first()
             if duplicate_order:
+                from production_hardening_middleware import _tracking_token
                 return {
                     "message": "Guest order already placed.",
                     "order_id": duplicate_order.id,
@@ -2063,6 +2082,7 @@ def place_guest_order(
                     "payment_method": duplicate_order.payment_method or "COD",
                     "payment_status": duplicate_order.payment_status or "COD_DUE",
                     "payment_confirmation_source": duplicate_order.payment_confirmation_source,
+                    "tracking_token": _tracking_token(duplicate_order.id, data.phone.strip()),
                     "duplicate": True,
                 }
         logger.warning(
@@ -2102,6 +2122,7 @@ def place_guest_order(
     for event in durable_events:
         publish_realtime_event(event)
 
+    from production_hardening_middleware import _tracking_token
     return {
         "message": "Guest order placed successfully!",
         "order_id": order.id,
@@ -2109,11 +2130,14 @@ def place_guest_order(
         "discount_amount": discount_amount,
         "coupon_code": coupon_code,
         "online_setup_fee": online_setup_fee,
+        "delivery_fee": delivery_charge,
+        "min_order": min_order,
         "total_amount": total_amount,
         "status": "PENDING",
         "payment_method": order.payment_method,
         "payment_status": order.payment_status,
         "payment_confirmation_source": order.payment_confirmation_source,
+        "tracking_token": _tracking_token(order.id, data.phone.strip()),
     }
 
 
@@ -2377,6 +2401,16 @@ def guest_track_order(
     STATUS_STEPS = ["PENDING", "ACCEPTED", "DISPATCHED", "DELIVERED"]
     current_step = STATUS_STEPS.index(order.order_status) if order.order_status in STATUS_STEPS else 0
 
+    active_otp = (
+        db.query(OnlineOrderDeliveryOtp)
+        .filter(
+            OnlineOrderDeliveryOtp.order_id == order.id,
+            OnlineOrderDeliveryOtp.used == False,
+            OnlineOrderDeliveryOtp.otp_expires_at > datetime.utcnow(),
+        )
+        .order_by(OnlineOrderDeliveryOtp.id.desc())
+        .first()
+    )
     return {
         "order_id": order.id,
         "status": order.order_status,
@@ -2386,6 +2420,7 @@ def guest_track_order(
         "delivery_address": order.delivery_address,
         "items": json.loads(order.items_json),
         "created_at": order.created_at,
+        "delivery_otp": active_otp.otp_display if active_otp and active_otp.otp_display else None,
     }
 
 
@@ -2935,16 +2970,11 @@ def request_order_delivery_otp(
         )
 
     customer_email = (customer.email or "").strip().lower()
-    if not customer_email:
-        raise HTTPException(
-            status_code=409,
-            detail="Customer does not have a registered email address. Add an email to the customer account before delivery.",
-        )
-    if not EmailNotificationService:
-        raise HTTPException(
-            status_code=503,
-            detail="Email delivery is not configured on the server.",
-        )
+    is_placeholder_email = (
+        not customer_email
+        or customer_email.endswith("@example.com")
+        or customer_email.startswith("guest_")
+    )
 
     now = datetime.utcnow()
     latest = db.query(OnlineOrderDeliveryOtp).filter(
@@ -2971,12 +3001,31 @@ def request_order_delivery_otp(
         order_id=order.id,
         customer_id=customer.id,
         otp_hash=hashlib.sha256(otp.encode("utf-8")).hexdigest(),
+        otp_display=otp,
         otp_expires_at=now + timedelta(minutes=10),
         otp_attempts=0,
         used=False,
         created_at=now,
     )
     db.add(challenge)
+
+    if is_placeholder_email:
+        db.commit()
+        return {
+            "success": True,
+            "delivery_channel": "order_tracking",
+            "message": "Delivery OTP generated. Customer can view it on their order tracking screen.",
+            "expires_in": 600,
+        }
+
+    if not EmailNotificationService:
+        db.commit()
+        return {
+            "success": True,
+            "delivery_channel": "order_tracking",
+            "message": "Delivery OTP generated and available on the customer's order tracking screen.",
+            "expires_in": 600,
+        }
 
     subject, body = EmailNotificationService.send_otp_template(
         otp,
@@ -2990,15 +3039,18 @@ def request_order_delivery_otp(
             body=body,
         )
         if not sent:
-            db.rollback()
-            raise HTTPException(
-                status_code=503,
-                detail="Customer delivery OTP email could not be delivered. Please try again.",
-            )
+            db.commit()
+            return {
+                "success": True,
+                "delivery_channel": "order_tracking",
+                "message": "Email delivery unavailable; delivery OTP is available on the customer's order tracking screen.",
+                "expires_in": 600,
+            }
 
         db.commit()
         return {
             "success": True,
+            "delivery_channel": "email_and_tracking",
             "message": "Delivery OTP sent to the customer's registered email.",
             "email": _mask_delivery_email(customer_email),
             "expires_in": 600,

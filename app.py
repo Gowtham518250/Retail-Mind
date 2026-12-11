@@ -99,7 +99,6 @@ from attendance import router as attendance_router
 from invoices_billing import router as invoices_router
 from customers import router as customers_router, get_customers as customers_get_customers, CustomerResponse
 from shop_management import router as shop_management_router
-from bill_generated import router as bill_router
 
 # New Enterprise Modules
 from shop_settings import router as shop_settings_router
@@ -478,8 +477,17 @@ ALLOWED_ORIGINS = build_allowed_origins(
 )
 
 # 1. CORS — Restrict to known origins only (no wildcard *)
+_MANAGED_PROXY_ENV = any(
+    bool(os.getenv(var, "").strip())
+    for var in ("RENDER", "RENDER_SERVICE_ID", "FLY_APP_NAME", "RAILWAY_ENVIRONMENT")
+)
 _IS_PRODUCTION = (
     os.getenv("ENVIRONMENT", os.getenv("ENV", "")).strip().lower() in {"prod", "production"}
+    or _MANAGED_PROXY_ENV
+)
+_TRUST_PROXY_HEADERS = (
+    os.getenv("TRUST_PROXY_HEADERS", "false").strip().lower() in {"1", "true", "yes", "on"}
+    or _MANAGED_PROXY_ENV
 )
 _ALLOW_LOCALHOST_CORS = (
     not _IS_PRODUCTION
@@ -523,12 +531,23 @@ async def security_headers_middleware(request: Request, call_next):
     response.headers["X-XSS-Protection"] = "1; mode=block"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
-    forwarded_proto = (
-        (request.headers.get("x-forwarded-proto") or "")
-        .split(",")[0]
-        .strip()
-        .lower()
-    )
+    forwarded_proto = ""
+    client_host = request.client.host if request.client else ""
+    is_private_proxy = False
+    if client_host:
+        try:
+            import ipaddress
+            ip_obj = ipaddress.ip_address(client_host)
+            is_private_proxy = ip_obj.is_private or ip_obj.is_loopback
+        except ValueError:
+            is_private_proxy = False
+    if _TRUST_PROXY_HEADERS or is_private_proxy:
+        forwarded_proto = (
+            (request.headers.get("x-forwarded-proto") or "")
+            .split(",")[0]
+            .strip()
+            .lower()
+        )
     if request.url.scheme == "https" or forwarded_proto == "https":
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return response
@@ -543,7 +562,8 @@ async def log_requests(request: Request, call_next):
     # Mask sensitive paths in logs
 
     path = request.url.path
-    client_ip = request.client.host if request.client else "unknown"
+    from rate_limiter import get_client_ip
+    client_ip = get_client_ip(request)
     logger.info(f"{request.method} {path} -> {response.status_code} [{duration_ms}ms] from {client_ip}")
     response.headers["X-Response-Time"] = f"{duration_ms}ms"
     return response
@@ -576,7 +596,6 @@ api.include_router(session_router, tags=["Session Management"])
 api.include_router(logs_router, tags=["Client Logging"])
 
 # Core ERP
-api.include_router(bill_router, prefix="/bill", tags=["Bill Generation"])
 api.include_router(inventory_router, tags=["Inventory Management"])
 api.include_router(inventory_sync_router, tags=["Inventory Sync Service"])
 api.include_router(inventory_reconcile_router, tags=["Inventory Reconciliation"])

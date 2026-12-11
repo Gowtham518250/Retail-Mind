@@ -194,7 +194,14 @@ class StoreResetOTPRequest(BaseModel):
 class VerifyResetOTPRequest(BaseModel):
     email: str
     otp: str
-    password: str
+    password: str = Field(..., min_length=8, max_length=128)
+
+    @field_validator("password")
+    @classmethod
+    def password_not_blank(cls, v: str) -> str:
+        if not v or not v.strip():
+            raise ValueError("Password must be at least 8 non-whitespace characters.")
+        return v
 
 
 class OwnerOTPRequest(BaseModel):

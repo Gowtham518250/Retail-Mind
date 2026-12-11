@@ -115,7 +115,7 @@ def readiness_check(db: Session = Depends(get_db)):
 
 
 @router.get("/metrics")
-def get_metrics(db: Session = Depends(get_db)):
+def get_metrics(db: Session = Depends(get_db), current_user: dict = Depends(owner_only)):
     """Application metrics endpoint."""
     try:
         metrics = {}
@@ -156,7 +156,7 @@ class LogEntry(BaseModel):
 
 
 @router.post("/log")
-def log_event(entry: LogEntry):
+def log_event(entry: LogEntry, current_user: dict = Depends(owner_only)):
     try:
         log_data = {
             "timestamp": entry.timestamp.isoformat() if entry.timestamp else datetime.utcnow().isoformat(),
@@ -173,7 +173,7 @@ def log_event(entry: LogEntry):
 
 
 @router.post("/error")
-def log_error(error_data: Dict[str, Any]):
+def log_error(error_data: Dict[str, Any], current_user: dict = Depends(owner_only)):
     try:
         error_entry = {
             "timestamp": datetime.utcnow().isoformat(),
@@ -195,7 +195,7 @@ def log_error(error_data: Dict[str, Any]):
 # ==================== PERFORMANCE MONITORING ====================
 
 @router.get("/performance/summary")
-def get_performance_summary(db: Session = Depends(get_db)):
+def get_performance_summary(db: Session = Depends(get_db), current_user: dict = Depends(owner_only)):
     try:
         summary = {}
         try:
@@ -220,7 +220,7 @@ def get_performance_summary(db: Session = Depends(get_db)):
 
 
 @router.get("/performance/database")
-def get_database_performance(db: Session = Depends(get_db)):
+def get_database_performance(db: Session = Depends(get_db), current_user: dict = Depends(owner_only)):
     try:
         metrics = {}
         tables = ['user_details', 'products', 'invoices', 'customers']

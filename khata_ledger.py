@@ -16,7 +16,9 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Path, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
+import hashlib
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 
 from db import get_db
 from models import KhataBalance, KhataHistory, UniversalTransaction, User
@@ -104,6 +106,85 @@ def _write_universal_tx(db: Session, shop_id: int, tx_type: str, category: str, 
 # ENDPOINTS
 # =====================
 
+def _scoped_khata_idempotency_key(
+    operation: str, shop_id: int, khata_id: int, raw_key: Optional[str]
+) -> Optional[str]:
+    cleaned = (raw_key or "").strip()
+    if not cleaned:
+        return None
+    digest = hashlib.sha256(
+        f"{operation}:{shop_id}:{khata_id}:{cleaned}".encode("utf-8")
+    ).hexdigest()
+    return f"{operation}:{digest}"
+
+
+def _verify_khata_idempotent_replay(
+    existing: KhataHistory,
+    expected_type: str,
+    expected_amount: float,
+    expected_description: Optional[str],
+) -> None:
+    existing_type = (
+        existing.transaction_type.value
+        if hasattr(existing.transaction_type, "value")
+        else str(existing.transaction_type)
+    )
+    if existing_type != expected_type:
+        raise HTTPException(
+            status_code=409,
+            detail="Idempotency key already used for a different khata operation.",
+        )
+    if abs(float(existing.amount or 0) - float(expected_amount)) > 0.009:
+        raise HTTPException(
+            status_code=409,
+            detail="Idempotency key already used with a different amount.",
+        )
+    if (existing.description or "").strip() != (expected_description or "").strip():
+        raise HTTPException(
+            status_code=409,
+            detail="Idempotency key already used with a different description.",
+        )
+
+
+def _khata_idempotent_replay_response(
+    db: Session,
+    scoped_idem_key: Optional[str],
+    expected_type: str,
+    expected_amount: float,
+    expected_description: Optional[str],
+    customer_phone: str,
+    balance_field: str,
+) -> Optional[dict]:
+    """Return the stored result for a retried write, or None when not a replay."""
+    if not scoped_idem_key:
+        return None
+    existing = db.query(KhataHistory).filter(
+        KhataHistory.idempotency_key == scoped_idem_key,
+    ).first()
+    if not existing:
+        return None
+    _verify_khata_idempotent_replay(existing, expected_type, expected_amount, expected_description)
+    khata = db.query(KhataBalance).filter(
+        KhataBalance.id == existing.khata_id,
+    ).first()
+    balance = float(khata.khata_balance or 0) if khata else 0.0
+    if balance_field == "amount_paid":
+        return {
+            "message": "Repayment already recorded (idempotent retry)",
+            "duplicate": True,
+            "customer_phone": customer_phone,
+            "amount_paid": float(existing.amount or 0),
+            "remaining_balance": balance,
+        }
+    return {
+        "message": "Khata credit already recorded (idempotent retry)",
+        "duplicate": True,
+        "customer_phone": customer_phone,
+        "amount_added": float(existing.amount or 0),
+        "total_outstanding": balance,
+    }
+
+
 @router.post("/credit")
 def add_khata_credit(
     data: KhataEntryCreate,
@@ -116,21 +197,16 @@ def add_khata_credit(
     desc = sanitize_input(data.description or "Purchased on Khata", "description")
 
     khata = _get_or_create_khata(db, shop_id, data.customer_phone, data.customer_name)
-    idem_key = (data.idempotency_key or "").strip()
-    ref_id = f"idem:{idem_key}" if idem_key else f"KHATA-{khata.id}-{int(datetime.now(timezone.utc).timestamp())}"
-    if idem_key:
-        existing = db.query(KhataHistory).filter(
-            KhataHistory.khata_id == khata.id,
-            KhataHistory.reference_id == ref_id,
-        ).first()
-        if existing:
-            return {
-                "message": "Khata credit already recorded (idempotent retry)",
-                "duplicate": True,
-                "customer_phone": data.customer_phone,
-                "amount_added": float(existing.amount or 0),
-                "total_outstanding": float(khata.khata_balance or 0),
-            }
+    scoped_idem_key = _scoped_khata_idempotency_key(
+        "credit", shop_id, khata.id, data.idempotency_key
+    )
+    ref_id = f"KHATA-{khata.id}-{int(datetime.now(timezone.utc).timestamp())}"
+    replay = _khata_idempotent_replay_response(
+        db, scoped_idem_key, "INVOICE", data.amount, desc,
+        data.customer_phone, "amount_added",
+    )
+    if replay:
+        return replay
 
     khata.khata_balance = float(khata.khata_balance or 0) + float(data.amount)
     khata.last_transaction = datetime.now(timezone.utc)
@@ -141,6 +217,7 @@ def add_khata_credit(
         amount=data.amount,
         description=desc,
         reference_id=ref_id,
+        idempotency_key=scoped_idem_key,
     )
     db.add(history)
 
@@ -161,6 +238,15 @@ def add_khata_credit(
             publish_realtime_event(sync_event)
         except Exception:
             pass
+    except IntegrityError:
+        db.rollback()
+        replay = _khata_idempotent_replay_response(
+            db, scoped_idem_key, "INVOICE", data.amount, desc,
+            data.customer_phone, "amount_added",
+        )
+        if replay:
+            return replay
+        raise HTTPException(status_code=409, detail="Khata credit conflicts with an existing entry.")
     except Exception as e:
         db.rollback()
         logging.getLogger(__name__).exception('Failed to record khata credit')
@@ -191,21 +277,17 @@ def record_repayment(
     if not khata:
         raise HTTPException(status_code=404, detail="No Khata account found for this customer.")
 
-    idem_key = (data.idempotency_key or "").strip()
-    ref_id = f"idem:{idem_key}" if idem_key else f"PAY-{khata.id}-{int(datetime.now(timezone.utc).timestamp())}"
-    if idem_key:
-        existing = db.query(KhataHistory).filter(
-            KhataHistory.khata_id == khata.id,
-            KhataHistory.reference_id == ref_id,
-        ).first()
-        if existing:
-            return {
-                "message": "Repayment already recorded (idempotent retry)",
-                "duplicate": True,
-                "customer_phone": data.customer_phone,
-                "amount_paid": float(existing.amount or 0),
-                "remaining_balance": float(khata.khata_balance or 0),
-            }
+    repay_desc = sanitize_input(data.description or "Payment received", "description")
+    scoped_idem_key = _scoped_khata_idempotency_key(
+        "repayment", shop_id, khata.id, data.idempotency_key
+    )
+    ref_id = f"PAY-{khata.id}-{int(datetime.now(timezone.utc).timestamp())}"
+    replay = _khata_idempotent_replay_response(
+        db, scoped_idem_key, "PAYMENT", data.amount, repay_desc,
+        data.customer_phone, "amount_paid",
+    )
+    if replay:
+        return replay
 
     current_balance = float(khata.khata_balance or 0)
     if data.amount > current_balance:
@@ -221,8 +303,9 @@ def record_repayment(
         khata_id=khata.id,
         transaction_type="PAYMENT",
         amount=data.amount,
-        description=data.description,
+        description=repay_desc,
         reference_id=ref_id,
+        idempotency_key=scoped_idem_key,
     )
     db.add(history)
 
@@ -243,6 +326,15 @@ def record_repayment(
             publish_realtime_event(sync_event)
         except Exception:
             pass
+    except IntegrityError:
+        db.rollback()
+        replay = _khata_idempotent_replay_response(
+            db, scoped_idem_key, "PAYMENT", data.amount, repay_desc,
+            data.customer_phone, "amount_paid",
+        )
+        if replay:
+            return replay
+        raise HTTPException(status_code=409, detail="Khata repayment conflicts with an existing entry.")
     except Exception as e:
         db.rollback()
         logging.getLogger(__name__).exception('Failed to record repayment')

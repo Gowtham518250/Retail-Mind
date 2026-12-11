@@ -12,6 +12,7 @@ from datetime import datetime
 from enum import Enum as PythonEnum
 from db import Base
 import json
+import logging
 
 
 class AuditAction(str, PythonEnum):
@@ -101,19 +102,19 @@ class AuditService:
             db.commit()
             return audit_log
         except Exception as e:
-            # Log the error
-            audit_log = AuditLog(
-                user_id=user_id,
-                action=action,
-                table_name=table_name,
-                record_id=record_id,
-                ip_address=ip_address,
-                status="FAILED",
-                error_message=str(e)
+            # Roll back immediately so a missing/errored audit write never poisons
+            # the caller's SQLAlchemy session or crashes an already-committed payment.
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            logging.getLogger(__name__).warning(
+                "Audit log write failed for action=%s table=%s: %s",
+                action,
+                table_name,
+                type(e).__name__,
             )
-            db.add(audit_log)
-            db.commit()
-            raise
+            return None
     
     @staticmethod
     def get_user_audit_history(db: Session, user_id: int, limit: int = 100):

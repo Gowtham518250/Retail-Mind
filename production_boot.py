@@ -1017,7 +1017,15 @@ def _patch_routes():
             patch_invoice_sync_route(route)
 
 
-    def shift_check_in(employee_id, db, current_user_id):
+    from fastapi import Depends
+    from db import get_db
+    from security import get_current_user as check_current_user
+
+    def shift_check_in(
+        employee_id: int,
+        db=Depends(get_db),
+        current_user_id=Depends(check_current_user),
+    ):
         shift, now = _current_shift()
         if not shift:
             raise HTTPException(
@@ -1111,7 +1119,11 @@ def _patch_routes():
             "checkout_reason": None,
         }
 
-    def shift_check_out(employee_id, db, current_user_id):
+    def shift_check_out(
+        employee_id: int,
+        db=Depends(get_db),
+        current_user_id=Depends(check_current_user),
+    ):
         actual_employee_id, worker_id = _resolve_employee(employee_id, current_user_id, db)
         today = datetime.now(IST).date()
         row = db.execute(text("""

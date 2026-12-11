@@ -216,6 +216,7 @@ class OnlineOrderDeliveryOtp(Base):
         index=True,
     )
     otp_hash = Column(String(128), nullable=False)
+    otp_display = Column(String(16), nullable=True)
     otp_expires_at = Column(DateTime, nullable=False, index=True)
     otp_attempts = Column(Integer, nullable=False, default=0, server_default="0")
     used = Column(Boolean, nullable=False, default=False, index=True)

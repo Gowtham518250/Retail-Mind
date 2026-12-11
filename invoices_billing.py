@@ -2476,8 +2476,6 @@ def get_invoice(
 
 
 class InvoiceUpdate(BaseModel):
-    paid_amount: Optional[float] = None
-    payment_status: Optional[str] = None
     status: Optional[str] = None
     notes: Optional[str] = None
     # Invoice-page deadline edits must be part of the persisted PUT payload.
@@ -2498,21 +2496,17 @@ def update_invoice(
     ).first()
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice not found")
-    
-    if data.paid_amount is not None:
-        invoice.paid_amount = data.paid_amount
-        if invoice.paid_amount >= invoice.total_amount:
-            invoice.payment_status = "PAID"
-        elif invoice.paid_amount > 0:
-            invoice.payment_status = "PARTIAL"
-        else:
-            invoice.payment_status = "UNPAID"
-    
-    if data.payment_status is not None:
-        invoice.payment_status = data.payment_status.upper()
-    
+
     if data.status is not None:
-        invoice.status = data.status.upper()
+        normalized_status = data.status.strip().upper()
+        try:
+            InvoiceStatus(normalized_status)
+        except ValueError:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid invoice status '{data.status}'. Allowed: {[s.value for s in InvoiceStatus]}",
+            )
+        invoice.status = normalized_status
     
     if data.notes is not None:
         invoice.notes = data.notes
@@ -2596,6 +2590,31 @@ def delete_invoice(
     ).first()
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice not found")
+    line_items = db.query(InvoiceLineItem).filter(
+        InvoiceLineItem.invoice_id == invoice.id
+    ).all()
+    restored_changes = []
+    for li in line_items:
+        if li.product_id and float(li.quantity or 0) > 0:
+            product = db.query(Product).filter(
+                Product.id == li.product_id,
+                Product.user_id == shop_id,
+            ).with_for_update().first()
+            if product is not None:
+                qty = float(li.quantity or 0)
+                product.current_stock = round(float(product.current_stock or 0) + qty, 3)
+                restored_changes.append({
+                    "product_id": product.id,
+                    "product_name": product.product_name,
+                    "delta": qty,
+                    "current_stock": float(product.current_stock),
+                })
+
+    db.query(UniversalTransaction).filter(
+        UniversalTransaction.shop_id == shop_id,
+        UniversalTransaction.reference_id == invoice.invoice_number,
+    ).delete(synchronize_session=False)
+
     deleted_event = {
         "event_id": str(uuid.uuid4()),
         "type": "invoice.deleted",
@@ -2603,13 +2622,29 @@ def delete_invoice(
         "invoice_id": invoice.id,
         "invoice_number": invoice.invoice_number,
     }
+    inv_changed_event = (
+        {
+            "event_id": str(uuid.uuid4()),
+            "type": "inventory.changed",
+            "shop_id": shop_id,
+            "reference_type": "INVOICE_DELETED",
+            "reference_id": str(invoice.id),
+            "changes": restored_changes,
+        }
+        if restored_changes
+        else None
+    )
     db.delete(invoice)
     try:
         append_sync_event(db, deleted_event)
+        if inv_changed_event is not None:
+            append_sync_event(db, inv_changed_event)
         db.commit()
     except Exception as e:
         db.rollback()
         logging.getLogger(__name__).exception('Failed to delete invoice')
         raise HTTPException(status_code=500, detail="Failed to delete invoice. Please try again.")
     publish_realtime_event(deleted_event)
-    return {"message": "Invoice deleted securely."}
+    if inv_changed_event is not None:
+        publish_realtime_event(inv_changed_event)
+    return {"message": "Invoice deleted securely.", "stock_restored": len(restored_changes)}
