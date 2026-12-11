@@ -483,7 +483,8 @@ async def agent_voice(
     )
 
     try:
-        request.state.ai_provider_started = True
+        if os.getenv("SARVAM_API_KEY"):
+            request.state.ai_provider_started = True
         # Do not bias the speech recognizer with this shop's product catalog.
         # The follow-on chat/voice-billing AI must first understand what the
         # owner actually said; inventory lookup belongs after extraction.
@@ -539,7 +540,8 @@ async def agent_speech(
 ):
     """Synthesize a bounded assistant response as a WAV stream."""
     _require_agent_access(db, resolve_shop_id(current_user), "voice")
-    request.state.ai_provider_started = True
+    if os.getenv("SARVAM_API_KEY"):
+        request.state.ai_provider_started = True
     try:
         result = await run_in_threadpool(
             synthesize_with_sarvam,
