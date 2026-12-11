@@ -22,8 +22,10 @@ class _FakeDB:
 
     def execute(self, statement, _params=None):
         sql = str(statement)
-        if "UPDATE rm_ai_daily_usage" in sql:
+        if "INSERT INTO rm_ai_daily_usage AS u" in sql:
             return _Result(self.reservation)
+        if "reserved_count=0" in sql:
+            return _Result(None)
         if "SELECT used_count" in sql:
             return _Result((7,))
         return _Result(None)
@@ -109,3 +111,26 @@ def test_burst_denial_rolls_back_daily_reservation(monkeypatch):
     assert db.commits == 0
     assert db.rollbacks == 1
     assert db.closed == 1
+
+
+def test_only_local_translation_paths_are_daily_quota_exempt():
+    assert quota.QUOTA_EXEMPT_PATHS == {
+        "/askquery/translate-batch",
+        "/askquery/translate-answer",
+    }
+    assert "/askquery/transcribe" not in quota.QUOTA_EXEMPT_PATHS
+    assert "/api/agent/speech" not in quota.QUOTA_EXEMPT_PATHS
+
+
+def test_stale_reservation_window_exceeds_enforced_request_timeout():
+    assert quota._STALE_RESERVATION_SECONDS >= 2 * quota._AI_REQUEST_HARD_TIMEOUT_SECONDS
+
+
+def test_ambiguous_provider_failures_consume_quota_but_validation_rejects_do_not():
+    assert quota._should_consume_quota("/askquery", 200) is True
+    assert quota._should_consume_quota("/askquery", 500) is True
+    assert quota._should_consume_quota("/askquery", 429) is True
+    assert quota._should_consume_quota("/askquery", 422) is False
+    assert quota._should_consume_quota("/askquery/transcribe", 422) is True
+    assert quota._should_consume_quota("/api/inventory/voice-billing/parse-audio", 422) is True
+    assert quota._should_consume_quota("/askquery", 401) is False
