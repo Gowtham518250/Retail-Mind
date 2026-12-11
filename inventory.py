@@ -4,7 +4,7 @@ CRUD operations for Products, Stock Movements, Batches
 Low stock alerts, inventory analytics
 """
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Form, File, UploadFile
+from fastapi import APIRouter, Depends, HTTPException, Query, Form, File, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 import asyncio
 import base64
@@ -4467,6 +4467,7 @@ def _voice_billing_item_price_evidence_transcripts(
 @router.post("/voice-billing/parse")
 async def parse_voice_billing(
     request: VoiceBillingParseRequest,
+    http_request: Request = None,
     user_id: int = Depends(check_current_user),
     db: Session = Depends(get_db),
 ):
