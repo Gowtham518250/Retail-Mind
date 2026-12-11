@@ -19,6 +19,7 @@ _IMPLEMENTED = {
     "orders.transition",
     "voice.transcription",
     "voice.synthesis",
+    "invoices.manage",
 }
 _CAPABILITIES: tuple[dict[str, Any], ...] = (
     {"name": "inventory.lookup", "description": "Read active catalog products and stock for the authenticated shop.", "risk": "read", "requires_confirmation": False, "provider": "groq"},
@@ -38,6 +39,12 @@ _CAPABILITIES: tuple[dict[str, Any], ...] = (
     {"name": "khata.record", "description": "Add legacy Khata credit or record a repayment using an atomic, idempotent history and journal write after owner confirmation.", "risk": "financial_write", "requires_confirmation": True, "provider": "backend"},
     {"name": "orders.manage", "description": "Accept, reject, cancel or refund an order. Disabled until every transition is wrapped and tested.", "risk": "business_write", "requires_confirmation": True, "provider": "disabled"},
     {"name": "attendance.manage", "description": "Record a daily worker attendance correction through a 15-minute owner-confirmed preview. Check-in/out timestamps and calculated working hours are preserved; payroll payouts remain disabled.", "risk": "employee_data_write", "requires_confirmation": True, "provider": "backend"},
+    {"name": "invoices.manage", "description": "Update or cancel invoices with stock and income reversal after owner confirmation.", "risk": "financial_write", "requires_confirmation": True, "provider": "backend"},
+    {"name": "products.manage", "description": "Create, update, or archive shop catalogue products after owner confirmation.", "risk": "inventory_write", "requires_confirmation": True, "provider": "backend"},
+    {"name": "customers.manage", "description": "Create or update shop customer records after owner confirmation.", "risk": "personal_data_write", "requires_confirmation": True, "provider": "backend"},
+    {"name": "purchases.manage", "description": "Create, receive, or cancel supplier purchase orders after owner confirmation.", "risk": "inventory_write", "requires_confirmation": True, "provider": "backend"},
+    {"name": "expenses.manage", "description": "Record shop expenses and universal ledger entries after owner confirmation.", "risk": "financial_write", "requires_confirmation": True, "provider": "backend"},
+    {"name": "multi_action.manage", "description": "Prepare and atomically execute combined multi-step business workflows after owner confirmation.", "risk": "financial_write", "requires_confirmation": True, "provider": "backend"},
 )
 
 
