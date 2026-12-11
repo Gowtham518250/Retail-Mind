@@ -76,6 +76,11 @@ def test_product_price_edit_interrupts_pending_bill_or_khata():
         assert _forced_action_tool(_state(message, "bill")) is None
         assert _forced_action_tool(_state(message, "khata")) is None
 
+def test_new_bill_with_explicit_price_is_not_mistaken_for_product_master_edit():
+    message = "Create a bill for rice, quantity 1, price ₹200"
+    assert not _continuation_interrupted(message)
+    assert _forced_action_tool(_state(message, "khata")) == "prepare_bill_from_current_message"
+
 
 def test_new_bill_or_khata_request_replaces_opposite_pending_intent():
     assert _forced_action_tool(_state("create a bill for rice", "khata")) == "prepare_bill_from_current_message"
