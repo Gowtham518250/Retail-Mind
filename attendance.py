@@ -266,7 +266,7 @@ class WorkerCreate(BaseModel):
     salary: float = 0
     assigned_work: Optional[str] = ""
     position: Optional[str] = "Staff"
-    pin: Optional[str] = ""
+    pin: Optional[str] = Field(default="", pattern=r"^(?:[0-9]{4})?$", max_length=4)
 
 class WorkerUpdate(BaseModel):
     name: Optional[str] = None
@@ -275,7 +275,22 @@ class WorkerUpdate(BaseModel):
     salary: Optional[float] = None
     assigned_work: Optional[str] = None
     position: Optional[str] = None
-    pin: Optional[str] = None
+    pin: Optional[str] = Field(default=None, pattern=r"^(?:[0-9]{4})?$", max_length=4)
+
+def _worker_public_payload(worker) -> dict:
+    """Return worker profile fields without disclosing the attendance PIN."""
+    return {
+        "id": worker.id,
+        "shopkeeper_id": worker.shopkeeper_id,
+        "name": worker.name or "Worker",
+        "phone": worker.phone or "",
+        "address": worker.address or "",
+        "salary": float(worker.salary or 0),
+        "assigned_work": worker.assigned_work or "",
+        "position": worker.position or "Staff",
+        "join_date": worker.join_date.isoformat() if worker.join_date else None,
+        "status": worker.status or "active",
+    }
 
 # ==================== WORKER MANAGEMENT ====================
 
@@ -298,7 +313,7 @@ def create_worker(
         db.rollback()
         logging.getLogger(__name__).exception('Failed to create worker')
         raise HTTPException(status_code=500, detail="Failed to create worker. Please try again.")
-    return worker
+    return _worker_public_payload(worker)
 
 @router.get("/workers")
 def get_workers(
@@ -322,28 +337,12 @@ def get_workers(
                 Worker.position,
                 Worker.join_date,
                 Worker.status,
-                Worker.pin,
             )
             .filter(Worker.shopkeeper_id == user_id)
             .order_by(Worker.id.asc())
             .all()
         )
-        return [
-            {
-                "id": row.id,
-                "shopkeeper_id": row.shopkeeper_id,
-                "name": row.name or "Worker",
-                "phone": row.phone or "",
-                "address": row.address or "",
-                "salary": float(row.salary or 0),
-                "assigned_work": row.assigned_work or "",
-                "position": row.position or "Staff",
-                "join_date": row.join_date.isoformat() if row.join_date else None,
-                "status": row.status or "active",
-                "pin": row.pin or "",
-            }
-            for row in rows
-        ]
+        return [_worker_public_payload(row) for row in rows]
     except Exception as exc:
         db.rollback()
         logger.exception(
@@ -380,7 +379,7 @@ def update_worker(
         db.rollback()
         logging.getLogger(__name__).exception('Failed to update worker')
         raise HTTPException(status_code=500, detail="Failed to update worker. Please try again.")
-    return worker
+    return _worker_public_payload(worker)
 
 @router.delete("/workers/{worker_id}")
 def delete_worker(

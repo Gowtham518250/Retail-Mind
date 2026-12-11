@@ -469,7 +469,7 @@ def reset_worker_pin(
     normalized_email = pin_request.email.strip().lower()
     new_pin = pin_request.new_pin.strip()
 
-    if not __import__("re").fullmatch(r"\d{4}", new_pin):
+    if not __import__("re").fullmatch(r"[0-9]{4}", new_pin):
         raise HTTPException(status_code=400, detail="Worker PIN must be exactly 4 digits")
 
     user = db.query(User).filter(User.id == current_user).first()
