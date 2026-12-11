@@ -695,6 +695,17 @@ _COMMON_NON_CUSTOMER_WORDS = {
 def _extract_bill_customer_name(value: str) -> Optional[str]:
     """Read a customer name only from explicit bill/customer identity wording."""
     text = " ".join(str(value or "").split())
+    telugu_patterns = (
+        r"([\u0C00-\u0C7F]+(?:\s+[\u0C00-\u0C7F]+){0,2})\s+అనే\s+కస్టమర్",
+        r"కస్టమర్(?:\s+పేరు)?\s+([\u0C00-\u0C7F]+(?:\s+[\u0C00-\u0C7F]+){0,2})",
+    )
+    for pattern in telugu_patterns:
+        match = re.search(pattern, text)
+        if match:
+            name = re.sub(r"\s+", " ", match.group(1)).strip()
+            if 2 <= len(name) <= 100 and not re.search(r"\d", name):
+                return name
+
     patterns = (
         r"\b(?:customer(?:\s+name)?\s*(?:is|:|-)\s*|customer\s+name\s+)([^,;()]{2,100}?)"
         r"(?=\s*(?:\(|,|;|\b(?:phone|mobile|contact|number|amount|products?|items?)\b|$))",
@@ -751,6 +762,10 @@ def _strip_customer_identity_from_bill_text(
             text,
             flags=re.IGNORECASE,
         )
+    if name:
+        escaped = re.escape(name)
+        text = re.sub(rf"{escaped}\s+అనే\s+కస్టమర్", " ", text)
+        text = re.sub(rf"కస్టమర్(?:\s+పేరు)?\s+{escaped}", " ", text)
     text = re.sub(r"\(\s*(?:phone|mobile|contact)\s*\)", " ", text, flags=re.IGNORECASE)
     # The number itself is already removed above; drop the orphaned label too
     # ("phone number") so it cannot leak into a product name.
@@ -1484,6 +1499,10 @@ def _bill_draft(
         })
         any_item_missing.update(["product_name", "quantity", "unit_price"])
     missing_fields = set(any_item_missing)
+    if not str(customer_name or "").strip():
+        missing_fields.add("customer_name")
+    if not str(customer_phone or "").strip():
+        missing_fields.add("customer_phone")
     missing_fields.update(force_missing or [])
     return {
         "draft_type": "CREATE_INVOICE",
@@ -1491,7 +1510,13 @@ def _bill_draft(
         "customer_phone": customer_phone or None,
         "items": rows,
         "missing_fields": sorted(missing_fields),
-        "required_fields": ["product_name", "quantity", "unit_price"],
+        "required_fields": [
+            "customer_name",
+            "customer_phone",
+            "product_name",
+            "quantity",
+            "unit_price",
+        ],
     }
 
 
@@ -1503,13 +1528,21 @@ def build_bill_from_fields(db: Session, shop_id: int, conversation_id: str, fiel
     same PENDING preview the chat flow produces (the owner still confirms it).
     """
     phone_raw = str(fields.get("customer_phone") or "").strip()
-    customer_phone = _extract_indian_mobile(phone_raw) if phone_raw else None
-    if phone_raw and (not customer_phone or _INDIAN_MOBILE_RE.sub("", phone_raw).strip()):
+    if not phone_raw:
+        return {"success": False, "needs_clarification": True,
+                "message": "Customer phone number is required to create an invoice.",
+                "field_errors": {"customer_phone": "required"}}
+    customer_phone = _extract_indian_mobile(phone_raw)
+    if not customer_phone or _INDIAN_MOBILE_RE.sub("", phone_raw).strip():
         return {"success": False, "needs_clarification": True,
                 "message": "Enter a valid 10-digit mobile number starting with 6-9.",
                 "field_errors": {"customer_phone": "invalid"}}
     customer_name = " ".join(str(fields.get("customer_name") or "").split())[:100] or None
-    if customer_name and re.search(r"\d", customer_name):
+    if not customer_name:
+        return {"success": False, "needs_clarification": True,
+                "message": "Customer name is required to create an invoice.",
+                "field_errors": {"customer_name": "required"}}
+    if re.search(r"\d", customer_name):
         return {"success": False, "needs_clarification": True,
                 "message": "Customer name cannot contain numbers.",
                 "field_errors": {"customer_name": "invalid"}}
@@ -1587,6 +1620,29 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
         if customer_phone and explicit_customer_name:
             break
 
+    # Complete one missing identity value only through one exact active CRM match.
+    if customer_phone and not explicit_customer_name:
+        saved_customer = db.query(Customer).filter(
+            Customer.user_id == int(context["shop_id"]),
+            Customer.phone == customer_phone,
+            Customer.is_active.is_(True),
+        ).first()
+        if saved_customer is not None:
+            explicit_customer_name = str(saved_customer.customer_name or "").strip() or None
+    elif explicit_customer_name and not customer_phone:
+        exact_matches = db.query(Customer).filter(
+            Customer.user_id == int(context["shop_id"]),
+            Customer.is_active.is_(True),
+            func.lower(func.trim(Customer.customer_name)) == explicit_customer_name.casefold(),
+        ).limit(2).all()
+        if len(exact_matches) == 1:
+            saved_phone = _extract_indian_mobile(str(exact_matches[0].phone or ""))
+            if saved_phone:
+                customer_phone = saved_phone
+            explicit_customer_name = str(
+                exact_matches[0].customer_name or explicit_customer_name
+            ).strip()
+
     parser_text = _recent_bill_source_transcript(context, user_text)
     parser_text = _strip_customer_identity_from_bill_text(
         parser_text, explicit_customer_name
@@ -1652,6 +1708,31 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
                 "parser": parsed,
                 "bill_draft": _bill_draft(parsed, explicit_customer_name, customer_phone),
             }
+
+    identity_missing = []
+    if not explicit_customer_name:
+        identity_missing.append("customer_name")
+    if not customer_phone:
+        identity_missing.append("customer_phone")
+    if identity_missing:
+        missing_labels = []
+        if "customer_name" in identity_missing:
+            missing_labels.append("customer name")
+        if "customer_phone" in identity_missing:
+            missing_labels.append("10-digit customer phone number")
+        return {
+            "success": False,
+            "needs_clarification": True,
+            "message": (
+                "Please provide the " + " and ".join(missing_labels)
+                + " before I prepare the invoice preview."
+            ),
+            "parser": parsed,
+            "bill_draft": _bill_draft(
+                parsed, explicit_customer_name, customer_phone,
+                force_missing=identity_missing,
+            ),
+        }
 
     return _build_bill_preview(
         db, context, parsed, customer_phone, explicit_customer_name,

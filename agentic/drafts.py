@@ -849,14 +849,21 @@ def _create_invoice_draft(db: Session, shop_id: int, args: dict) -> dict:
             "customer_name",
             "Customer name",
             "text",
-            required=False,
+            required=True,
             value=name,
             candidates=candidates if len(candidates) > 1 else None,
             state="ambiguous" if len(candidates) > 1 else ("invalid" if name_err else None),
             error=name_err,
             hint="Multiple customers match this name." if len(candidates) > 1 else None,
         ),
-        _field("customer_phone", "Customer phone", "phone", required=False, value=phone or raw_phone, error=phone_err),
+        _field(
+            "customer_phone",
+            "Customer phone",
+            "phone",
+            required=True,
+            value=phone or raw_phone,
+            error=phone_err,
+        ),
     ]
     return _draft("CREATE_INVOICE", "Invoice draft", fields, items=items)
 
