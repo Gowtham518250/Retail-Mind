@@ -814,6 +814,36 @@ def _strip_customer_identity_from_bill_text(
     return " ".join(text.split()).strip(" ,;.")
 
 
+def _strip_receivable_amounts_from_bill_text(value: str) -> str:
+    """Keep customer debt balances out of sale-line price extraction.
+
+    Only remove amounts directly tied to debt/receivable language. Genuine
+    product prices such as "Milk 2 kg at ₹50" remain untouched.
+    """
+    text = str(value or "")
+    debt_terms = (
+        r"(?:బాకీ|అప్పు|due|outstanding|balance|owed|owes|owe|pending|receivable)"
+    )
+    # Amount first: "10,000 బాకీ", "₹10,000 due", "10,000 రూపాయలు బాకీ".
+    text = re.sub(
+        rf"(?:₹\s*)?\d[\d,]*(?:\.\d{{1,2}})?"
+        rf"(?:\s*(?:రూ\.?|రూపాయలు?))?\s*{debt_terms}"
+        rf"(?:\s*(?:ఉంది|ఉన్నాడు|ఉన్నది|ఉన్నారు|ఉన్నాయి))?",
+        " ",
+        text,
+        flags=re.IGNORECASE,
+    )
+    # Debt term first: "బాకీ 10,000", "owed ₹10,000", "due: 10000".
+    text = re.sub(
+        rf"{debt_terms}\s*(?:(?:of|is|:|=)\s*)?"
+        rf"(?:₹\s*)?\d[\d,]*(?:\.\d{{1,2}})?",
+        " ",
+        text,
+        flags=re.IGNORECASE,
+    )
+    return " ".join(text.split()).strip(" ,;.")
+
+
 def _money(value: Any) -> Decimal:
     try:
         result = Decimal(str(value))
@@ -1675,6 +1705,7 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
     parser_text = _strip_customer_identity_from_bill_text(
         parser_text, explicit_customer_name
     )
+    parser_text = _strip_receivable_amounts_from_bill_text(parser_text)
 
     from inventory import VoiceBillingParseRequest, parse_voice_billing
     http_request = context.get("http_request")

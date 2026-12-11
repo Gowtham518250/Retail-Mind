@@ -6,6 +6,7 @@ from agentic.tools import (
     _bill_draft,
     _extract_bill_customer_name,
     _strip_customer_identity_from_bill_text,
+    _strip_receivable_amounts_from_bill_text,
 )
 
 
@@ -47,3 +48,22 @@ def test_extract_telugu_customer_name_from_spoken_bill_request():
     assert _extract_bill_customer_name(transcript) == "గణేష్"
     stripped = _strip_customer_identity_from_bill_text(transcript, "గణేష్")
     assert "గణేష్ అనే కస్టమర్" not in stripped
+
+
+
+def test_receivable_amount_is_not_treated_as_a_bill_line_price():
+    spoken = (
+        "గణేష్ అనే కస్టమర్ నాకు 10,000 బాకీ ఉన్నాడు. "
+        "Milk 2 kg at ₹50. Create an invoice."
+    )
+    cleaned = _strip_receivable_amounts_from_bill_text(spoken)
+    assert "10,000" not in cleaned
+    assert "బాకీ" not in cleaned
+    assert "Milk 2 kg at ₹50" in cleaned
+
+
+def test_receivable_amount_in_english_is_removed_but_product_price_is_kept():
+    spoken = "Ganesh owes ₹10,000. Bill 2 kg rice at ₹50 per kg."
+    cleaned = _strip_receivable_amounts_from_bill_text(spoken)
+    assert "10,000" not in cleaned
+    assert "₹50" in cleaned
