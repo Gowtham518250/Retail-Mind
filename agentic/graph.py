@@ -278,13 +278,15 @@ _CONTINUATION_OTHER_DOMAINS = re.compile(
 )
 _CONTINUATION_OTHER_ACTIONS = re.compile(
     r"\b(?:add|remove|adjust|update|change|mark|record|move|dispatch|accept|"
-    r"reject|increase|decrease|reduce|set|create|prepare|"
-    r"పెట్టు|పెట్టండి|చేయి|చేయండి|నమోదు|మార్చు|తొలగించు|"
-    r"बनाओ|करो|लिखो|लगाओ|दर्ज|बदलो|"
-    r"செய்|பதிவு|மாற்று|சேர்க்க|"
-    r"ಮಾಡು|ಮಾಡಿ|ನಮೂದಿಸು|ಬದಲಿಸು|ಸೇರಿಸು|"
-    r"ചെയ്യു|ചെയ്യുക|രേഖപ്പെടുത്തു|മാറ്റു|ചേർക്കു)\b",
+    r"reject|increase|decrease|reduce|set|create|prepare)\b",
     re.IGNORECASE,
+)
+_CONTINUATION_OTHER_ACTIONS_INDIC = (
+    "పెట్టు", "పెట్టండి", "చేయి", "చేయండి", "నమోదు", "మార్చు", "తొలగించు",
+    "बनाओ", "करो", "लिखो", "लगाओ", "दर्ज", "बदलो",
+    "செய்", "பதிவு", "மாற்று", "சேர்க்க",
+    "ಮಾಡು", "ಮಾಡಿ", "ನಮೂದಿಸು", "ಬದಲಿಸು", "ಸೇರಿಸು",
+    "ചെയ്യു", "ചെയ്യുക", "രേഖപ്പെടുത്തു", "മാറ്റു", "ചേർക്കു",
 )
 
 
@@ -306,10 +308,10 @@ def _continuation_interrupted(user_text: str) -> bool:
         return True
     # A new explicit operation in another business domain supersedes the old
     # bill/Khata clarification instead of being interpreted as a missing value.
-    if (
-        _CONTINUATION_OTHER_DOMAINS.search(message)
-        and _CONTINUATION_OTHER_ACTIONS.search(message)
-    ):
+    has_other_action = bool(_CONTINUATION_OTHER_ACTIONS.search(message)) or any(
+        term in message for term in _CONTINUATION_OTHER_ACTIONS_INDIC
+    )
+    if _CONTINUATION_OTHER_DOMAINS.search(message) and has_other_action:
         return True
     return False
 
