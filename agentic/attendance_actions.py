@@ -255,10 +255,10 @@ def confirm_attendance_record(
         raise HTTPException(status_code=404, detail="The employee no longer belongs to this shop.")
 
     configured_pin = str(worker.pin or "").strip()
-    if not configured_pin:
+    if len(configured_pin) != 4 or not configured_pin.isascii() or not configured_pin.isdigit():
         raise HTTPException(
             status_code=409,
-            detail=f"{worker.name or 'This worker'} does not have an attendance PIN configured. Set a 4-digit PIN in Worker Management before using AI attendance.",
+            detail=f"{worker.name or 'This worker'} does not have a valid 4-digit attendance PIN configured. Set or reset it in Worker Management before using AI attendance.",
         )
     supplied_pin = str(worker_pin or "").strip()
     if len(supplied_pin) != 4 or not supplied_pin.isdigit():
