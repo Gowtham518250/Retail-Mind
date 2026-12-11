@@ -68,10 +68,10 @@ def test_worker_list_returns_stable_json_fields_and_numeric_salary():
         "position": "Cashier",
         "join_date": "2026-10-01",
         "status": "active",
-        "pin": "1234",
     }]
     assert Worker.shopkeeper_id in db.selected_columns
-    assert Worker.pin in db.selected_columns
+    assert Worker.pin not in db.selected_columns
+    assert "pin" not in result[0]
     assert db.query_result.filter_expression is not None
     assert db.query_result.ordering is not None
     assert db.rollbacks == 0
