@@ -4362,8 +4362,7 @@ async def ask_query_voice(
         raise HTTPException(status_code=422, detail="Unsupported voice language.")
 
     content, filename, media_type = await _read_voice_upload(audio)
-    if os.getenv("SARVAM_API_KEY"):
-        if request is not None and os.getenv("SARVAM_API_KEY"):
+    if request is not None and os.getenv("SARVAM_API_KEY"):
         request.state.ai_provider_started = True
     transcript = await run_in_threadpool(
         _transcribe_audio_with_sarvam,
