@@ -679,6 +679,15 @@ def cancel_agent_action(
     if not action:
         raise HTTPException(status_code=404, detail="Pending action not found.")
     if action.status == "CANCELLED":
+        # Retry the best-effort chat outcome write if a previous cancellation
+        # committed but the conversation-history append failed.
+        from .service import record_action_outcome
+        record_action_outcome(
+            db,
+            shop_id=shop_id,
+            action_id=action_id,
+            text="Cancelled. Nothing was saved.",
+        )
         return {"success": True, "action_id": action_id, "status": "CANCELLED"}
     if action.status == "EXPIRED":
         return {"success": True, "action_id": action_id, "status": "EXPIRED"}
