@@ -60,7 +60,11 @@ def upgrade() -> None:
                 "email_notifications",
                 ["customer_id"],
             )
-        user_id_column = columns.get("user_id")
+        email_columns = {
+            column["name"]: column
+            for column in sa.inspect(bind).get_columns("email_notifications")
+        }
+        user_id_column = email_columns.get("user_id")
         if user_id_column is not None and not user_id_column.get("nullable", False):
             op.alter_column(
                 "email_notifications",
