@@ -278,7 +278,12 @@ _CONTINUATION_OTHER_DOMAINS = re.compile(
 )
 _CONTINUATION_OTHER_ACTIONS = re.compile(
     r"\b(?:add|remove|adjust|update|change|mark|record|move|dispatch|accept|"
-    r"reject|increase|decrease|reduce|set|create|prepare)\b",
+    r"reject|increase|decrease|reduce|set|create|prepare|"
+    r"పెట్టు|పెట్టండి|చేయి|చేయండి|నమోదు|మార్చు|తొలగించు|"
+    r"बनाओ|करो|लिखो|लगाओ|दर्ज|बदलो|"
+    r"செய்|பதிவு|மாற்று|சேர்க்க|"
+    r"ಮಾಡು|ಮಾಡಿ|ನಮೂದಿಸು|ಬದಲಿಸು|ಸೇರಿಸು|"
+    r"ചെയ്യു|ചെയ്യുക|രേഖപ്പെടുത്തു|മാറ്റു|ചേർക്കു)\b",
     re.IGNORECASE,
 )
 
