@@ -928,7 +928,7 @@ def _is_bill_follow_up_message(user_text: str) -> bool:
 
 def _recent_bill_source_transcript(context: dict, user_text: str) -> str:
     """Use only the original item utterance as numeric evidence on short follow-ups."""
-    if not _is_bill_follow_up_message(user_text):
+    if not (_is_bill_follow_up_message(user_text) or context.get("continuation_intent") == "bill"):
         return _clean_bill_instruction_filler(user_text)[:1200]
 
     messages = context.get("recent_user_messages")
@@ -969,7 +969,7 @@ def _recent_bill_source_transcript(context: dict, user_text: str) -> str:
 
 
 def _recent_bill_context(context: dict, user_text: str) -> str | None:
-    if not _is_bill_follow_up_message(user_text):
+    if not (_is_bill_follow_up_message(user_text) or context.get("continuation_intent") == "bill"):
         return None
     messages = context.get("recent_user_messages")
     if not isinstance(messages, list):
