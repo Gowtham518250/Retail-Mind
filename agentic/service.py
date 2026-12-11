@@ -26,7 +26,7 @@ from models import (
     StockMovementType,
 )
 
-from .graph import SYSTEM_PROMPT, invoke_agent
+from .graph import SYSTEM_PROMPT, invoke_agent, _continuation_interrupted
 from .preview_policy import expired_preview_detail
 
 
@@ -61,14 +61,19 @@ def _action_hash(action_id: str, shop_id: int, preview: dict, payload: dict) -> 
 
 def _message_history(db: Session, conversation_id: str, shop_id: int) -> list[dict[str, Any]]:
     rows = (
-        db.query(AgentMessage)
+        db.query(
+            AgentMessage.role,
+            AgentMessage.content,
+            AgentMessage.created_at,
+            AgentMessage.pending_intent,
+        )
         .filter(
             AgentMessage.conversation_id == conversation_id,
             AgentMessage.user_id == shop_id,
             AgentMessage.role.in_(["user", "assistant"]),
         )
         .order_by(AgentMessage.id.desc())
-        .limit(12)
+        .limit(24)
         .all()
     )
     rows.reverse()
@@ -77,9 +82,79 @@ def _message_history(db: Session, conversation_id: str, shop_id: int) -> list[di
             "role": row.role,
             "content": row.content[:6000],
             "created_at": row.created_at,
+            "pending_intent": row.pending_intent,
         }
         for row in rows
     ]
+
+
+_INTENT_BY_TOOL = {
+    "prepare_bill_from_current_message": "bill",
+    "prepare_khata_ledger_movement": "khata",
+}
+_CONTINUATION_MAX_AGE = timedelta(minutes=30)
+
+
+def _detect_continuation_intent(
+    history_rows: list[dict[str, Any]],
+    allow_actions: bool,
+) -> str | None:
+    """Use only the latest, recent assistant clarification marker."""
+    if not allow_actions or not history_rows:
+        return None
+    last = history_rows[-1]
+    intent = last.get("pending_intent")
+    if last["role"] != "assistant" or intent not in {"bill", "khata"}:
+        return None
+    created = last.get("created_at")
+    if isinstance(created, datetime):
+        now = datetime.now(created.tzinfo) if created.tzinfo else datetime.utcnow()
+        if now - created > _CONTINUATION_MAX_AGE:
+            return None
+    return intent
+
+
+def _turn_pending_intent(
+    message: str,
+    continuation_intent: str | None,
+    allow_actions: bool,
+    pending_actions: list,
+    tool_outputs: list[dict[str, Any]],
+) -> str | None:
+    """Remember an intent only when its own tool explicitly requests clarification."""
+    if (
+        not allow_actions
+        or pending_actions
+        or _continuation_interrupted(message)
+    ):
+        return None
+
+    required_intent = continuation_intent
+    required_tool = {
+        "bill": "prepare_bill_from_current_message",
+        "khata": "prepare_khata_ledger_movement",
+    }.get(required_intent) if required_intent else None
+
+    for output in reversed(tool_outputs or []):
+        if not isinstance(output, dict):
+            continue
+        tool_name = str(output.get("name") or "")
+        intent = _INTENT_BY_TOOL.get(tool_name)
+        if not intent or (required_intent and intent != required_intent):
+            continue
+        result = output.get("result")
+        if (
+            isinstance(result, dict)
+            and result.get("needs_clarification") is True
+            and str(result.get("message") or "").strip()
+            and not result.get("error_code")
+        ):
+            return intent
+        # If the continuation's expected tool errored or returned anything
+        # other than an explicit clarification, do not retain the old marker.
+        if required_tool and tool_name == required_tool:
+            return None
+    return None
 
 
 async def run_chat_turn(
@@ -138,6 +213,8 @@ async def run_chat_turn(
         if row["role"] == "user":
             recent_user_messages.append(row["content"][:1200])
 
+    continuation_intent = _detect_continuation_intent(history_rows, allow_actions)
+
     # End the read transaction before calling Groq. Tool executions open their
     # own short transactions and commit their audit/action records individually.
     db.rollback()
@@ -174,17 +251,21 @@ async def run_chat_turn(
         "language_code": str(language_code or "auto")[:16],
         "allow_actions": bool(allow_actions),
         "recent_user_messages": recent_user_messages[-5:],
+        "continuation_intent": continuation_intent,
     }
 
     # Persist the incoming owner message before the external LLM call. If the
     # provider times out or returns an error, the request still remains visible
     # in chat history instead of being rolled back with the failed response.
-    db.add(AgentMessage(
+    user_message = AgentMessage(
         conversation_id=conversation_id,
         user_id=shop_id,
         role="user",
         content=clean_message,
-    ))
+    )
+    db.add(user_message)
+    db.flush()
+    user_message_id = int(user_message.id or 0)
     conversation.updated_at = _utcnow()
     db.commit()
 
@@ -247,15 +328,6 @@ async def run_chat_turn(
     if not answer:
         answer = "I could not complete that request. Please try again."
 
-    db.add(AgentMessage(
-        conversation_id=conversation_id,
-        user_id=shop_id,
-        role="assistant",
-        content=answer,
-    ))
-    conversation.updated_at = _utcnow()
-    db.commit()
-
     pending_actions = []
     for output in result.get("tool_outputs", []):
         tool_result = output.get("result") if isinstance(output, dict) else None
@@ -273,6 +345,48 @@ async def run_chat_turn(
                 "preview_hash": tool_result["preview_hash"],
                 "preview": tool_result["preview"],
             })
+
+    pending_intent = _turn_pending_intent(
+        clean_message,
+        continuation_intent,
+        allow_actions,
+        pending_actions,
+        result.get("tool_outputs", []),
+    )
+
+    # Retry safely after an ambiguous commit: if the first commit succeeded but
+    # the acknowledgement was lost, the same assistant reply already exists.
+    for attempt in range(2):
+        try:
+            already_saved = db.query(AgentMessage.id).filter(
+                AgentMessage.conversation_id == conversation_id,
+                AgentMessage.user_id == shop_id,
+                AgentMessage.role == "assistant",
+                AgentMessage.id > user_message_id,
+                AgentMessage.content == answer,
+                AgentMessage.action_id.is_(None),
+            ).first()
+            if not already_saved:
+                db.add(AgentMessage(
+                    conversation_id=conversation_id,
+                    user_id=shop_id,
+                    role="assistant",
+                    content=answer,
+                    pending_intent=pending_intent,
+                ))
+            db.query(AgentConversation).filter(
+                AgentConversation.id == conversation_id,
+                AgentConversation.user_id == shop_id,
+            ).update({"updated_at": _utcnow()})
+            db.commit()
+            break
+        except Exception:
+            db.rollback()
+            if attempt == 1:
+                import logging
+                logging.getLogger(__name__).exception(
+                    "Agent chat history save failed conversation=%s", conversation_id
+                )
 
     return {
         "success": True,
@@ -1035,7 +1149,7 @@ def confirm_invoice_action(
     return _complete_action(db, fresh, verified)
 
 
-def confirm_agent_action(
+def _confirm_agent_action_inner(
     db: Session,
     *,
     shop_id: int,
@@ -1089,3 +1203,63 @@ def confirm_agent_action(
     raise HTTPException(status_code=409, detail="This action type is not available for confirmation.")
 
 
+def record_action_outcome(db: Session, *, shop_id: int, action_id: str, text: str) -> None:
+    """Append one action outcome to chat, idempotently keyed by the action UUID."""
+    try:
+        existing = db.query(AgentMessage.id).filter(
+            AgentMessage.action_id == action_id,
+            AgentMessage.user_id == shop_id,
+        ).first()
+        if existing:
+            db.rollback()
+            return
+        conversation_id = db.query(AgentPendingAction.conversation_id).filter(
+            AgentPendingAction.id == action_id,
+            AgentPendingAction.user_id == shop_id,
+        ).scalar()
+        if not conversation_id:
+            db.rollback()
+            return
+        db.add(AgentMessage(
+            conversation_id=conversation_id,
+            user_id=shop_id,
+            role="assistant",
+            content=text[:1000],
+            action_id=action_id,
+        ))
+        db.query(AgentConversation).filter(
+            AgentConversation.id == conversation_id,
+            AgentConversation.user_id == shop_id,
+        ).update({"updated_at": _utcnow()})
+        db.commit()
+    except Exception:
+        # A concurrent retry may hit the action_id unique constraint. Treat
+        # that as already recorded; the business action itself stays committed.
+        db.rollback()
+
+
+def confirm_agent_action(
+    db: Session,
+    *,
+    shop_id: int,
+    current_user: dict,
+    action_id: str,
+    supplied_preview_hash: str,
+) -> dict:
+    result = _confirm_agent_action_inner(
+        db,
+        shop_id=shop_id,
+        current_user=current_user,
+        action_id=action_id,
+        supplied_preview_hash=supplied_preview_hash,
+    )
+    invoice = ""
+    if isinstance(result, dict):
+        invoice = str(result.get("invoice_number") or "").strip()
+    record_action_outcome(
+        db,
+        shop_id=shop_id,
+        action_id=action_id,
+        text="Confirmed and saved" + (f" (invoice {invoice})." if invoice else "."),
+    )
+    return result
