@@ -141,16 +141,19 @@ def _try_reserve(db, shop_id: int, usage_date, limit: int):
     """), {"shop": shop_id, "day": usage_date, "limit": limit}).first()
 
 
-def _should_consume_quota(path: str, status_code: int) -> bool:
-    """Count accepted/provider-ambiguous attempts; release clear input/auth rejects."""
+def _should_consume_quota(
+    path: str, status_code: int, *, provider_started: bool
+) -> bool:
+    """Consume accepted operations and provider calls known to have started."""
     status = int(status_code)
+    if 200 <= status < 400:
+        return True
+    if status == 422:
+        return path in _PAID_PROVIDER_422_PATHS and provider_started
     if status in _VALIDATION_FAILURE_STATUSES:
         return False
-    if status == 422 and path not in _PAID_PROVIDER_422_PATHS:
-        return False
-    # 429 and 5xx may come from a paid provider after it has processed the
-    # request. Conservatively count those instead of permitting unmetered retries.
-    return True
+    # An application-level 429/5xx before the provider starts is not billable.
+    return provider_started
 
 
 def _reserve_ai_quota_slot(auth: str, path: str):
@@ -320,10 +323,9 @@ class SubscriptionAIQuotaMiddleware(BaseHTTPMiddleware):
                 timeout=_AI_REQUEST_HARD_TIMEOUT_SECONDS,
             )
         except asyncio.TimeoutError:
-            # A timeout does not prove the paid provider did not process the
-            # request. Count it so retries cannot evade the daily allowance.
+            # A timeout is billable only when execution reached a paid provider.
             try:
-                await finalize(consume=True)
+                await finalize(consume=bool(getattr(request.state, "ai_provider_started", False)))
             except BaseException:
                 logger.exception("Timed-out AI quota finalization failed")
             return JSONResponse(
@@ -334,17 +336,20 @@ class SubscriptionAIQuotaMiddleware(BaseHTTPMiddleware):
                 status_code=504,
             )
         except BaseException:
-            # Client disconnects and unexpected failures are ambiguous: a paid
-            # provider call may already have started. Prefer safe accounting.
+            # Count interrupted work only when a paid provider call had started.
             try:
-                await finalize(consume=True)
+                await finalize(consume=bool(getattr(request.state, "ai_provider_started", False)))
             except BaseException:
                 logger.exception("Interrupted AI quota finalization failed")
             raise
 
         try:
             await finalize(
-                consume=_should_consume_quota(request_path, response.status_code)
+                consume=_should_consume_quota(
+                    request_path,
+                    response.status_code,
+                    provider_started=bool(getattr(request.state, "ai_provider_started", False)),
+                )
             )
         except Exception:
             logger.exception("AI quota finalization failed")
