@@ -16,12 +16,14 @@ class _Result:
 class _FakeDB:
     def __init__(self, reservation):
         self.reservation = reservation
+        self.statements = []
         self.commits = 0
         self.rollbacks = 0
         self.closed = 0
 
     def execute(self, statement, _params=None):
         sql = str(statement)
+        self.statements.append(sql)
         if "INSERT INTO rm_ai_daily_usage AS u" in sql:
             return _Result(self.reservation)
         if "reserved_count=0" in sql:
@@ -91,6 +93,7 @@ def test_daily_quota_denial_does_not_consume_burst_capacity(monkeypatch):
     assert response.status_code == 429
     assert json.loads(response.body)["code"] == "AI_QUERY_LIMIT_REACHED"
     assert burst_calls == []
+    assert any("used_count=used_count+reserved_count" in sql for sql in db.statements)
     assert db.commits == 1
     assert db.rollbacks == 0
     assert db.closed == 1
