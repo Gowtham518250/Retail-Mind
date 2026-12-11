@@ -1680,6 +1680,7 @@ def place_order(
                 "payment_method": existing_order.payment_method or "COD",
                 "payment_status": existing_order.payment_status or "COD_DUE",
                 "payment_confirmation_source": existing_order.payment_confirmation_source,
+                "fulfillment_method": existing_order.fulfillment_method or "DELIVERY",
                 "duplicate": True,
             }
 
