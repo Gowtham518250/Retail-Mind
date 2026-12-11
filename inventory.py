@@ -5975,7 +5975,7 @@ def _voice_billing_supported_sarvam_language_code(value: str | None) -> str | No
 
 @router.post("/voice-billing/parse-audio")
 async def parse_voice_billing_audio(
-    http_request: Request,
+    http_request: Request = None,
     audio: UploadFile = File(...),
     language_code: str = Form("auto"),
     audio_duration_ms: Optional[int] = Form(None),
@@ -5999,7 +5999,8 @@ async def parse_voice_billing_audio(
         )
 
     audio_started = time.perf_counter()
-    http_request.state.ai_provider_started = True
+    if http_request is not None:
+        http_request.state.ai_provider_started = True
 
     async def _call_sarvam(mode: str):
         """Run one Saaras v4 output mode without blocking the async route."""
