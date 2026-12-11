@@ -1977,3 +1977,68 @@ class AgentToolExecution(Base):
     __table_args__ = (
         Index("ix_agent_tool_executions_user_created", "user_id", "created_at"),
     )
+
+
+class AgentDraft(Base):
+    """Persistent owner- and shop-scoped draft for any AI agent workflow."""
+    __tablename__ = "agent_drafts"
+
+    id = Column(String(36), primary_key=True, nullable=False)
+    user_id = Column(Integer, ForeignKey("user_details.id", ondelete="CASCADE"), nullable=False, index=True)
+    conversation_id = Column(
+        String(36),
+        ForeignKey("agent_conversations.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    workflow = Column(String(60), nullable=False, index=True)
+    draft_type = Column(String(60), nullable=False)
+    title = Column(String(160), nullable=False)
+    note = Column(Text, nullable=True)
+    status = Column(String(24), nullable=False, default="needs_input", server_default="needs_input")
+    fields = Column(JSON, nullable=False)
+    items = Column(JSON, nullable=True)
+    steps = Column(JSON, nullable=True)
+    missing_fields = Column(JSON, nullable=False)
+    ambiguous_fields = Column(JSON, nullable=False)
+    validation_errors = Column(JSON, nullable=False)
+    requires_confirmation = Column(Boolean, nullable=False, default=True, server_default=text("true"))
+    source_channel = Column(String(20), nullable=False, default="text", server_default="text")
+    pending_action_id = Column(String(36), nullable=True, index=True)
+    execution_idempotency_key = Column(String(128), nullable=True)
+    execution_result = Column(JSON, nullable=True)
+    expires_at = Column(DateTime, nullable=False)
+    approved_at = Column(DateTime, nullable=True)
+    executed_at = Column(DateTime, nullable=True)
+    cancelled_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, nullable=False, server_default=func.now())
+    updated_at = Column(DateTime, nullable=False, server_default=func.now(), onupdate=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "execution_idempotency_key", name="uq_agent_draft_user_exec_key"),
+        Index("ix_agent_drafts_user_status", "user_id", "status"),
+        Index("ix_agent_drafts_expiry", "status", "expires_at"),
+    )
+
+
+class AgentDraftAudit(Base):
+    """Audit trail for draft creation, edits, validation, approval, execution and expiry."""
+    __tablename__ = "agent_draft_audits"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    draft_id = Column(
+        String(36),
+        ForeignKey("agent_drafts.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    user_id = Column(Integer, ForeignKey("user_details.id", ondelete="CASCADE"), nullable=False, index=True)
+    event = Column(String(40), nullable=False)
+    previous_status = Column(String(24), nullable=True)
+    new_status = Column(String(24), nullable=False)
+    details = Column(JSON, nullable=True)
+    created_at = Column(DateTime, nullable=False, server_default=func.now())
+
+    __table_args__ = (
+        Index("ix_agent_draft_audits_draft_created", "draft_id", "created_at", "id"),
+    )

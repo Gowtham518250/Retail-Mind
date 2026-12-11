@@ -121,6 +121,109 @@ class InventoryStockMovementArgs(ToolArgs):
     reason: Optional[str] = Field(default=None, max_length=180)
 
 
+
+
+class InvoiceUpdateArgs(ToolArgs):
+    invoice_id: int = Field(..., gt=0)
+    customer_name: Optional[str] = Field(default=None, max_length=100)
+    customer_phone: Optional[str] = Field(default=None, max_length=20)
+    notes: Optional[str] = Field(default=None, max_length=500)
+    status: Optional[Literal["DRAFT", "ISSUED", "CONFIRMED"]] = None
+
+
+class InvoiceCancelArgs(ToolArgs):
+    invoice_id: int = Field(..., gt=0)
+    reason: Optional[str] = Field(default=None, max_length=200)
+
+
+class CreateProductArgs(ToolArgs):
+    product_name: str = Field(..., min_length=1, max_length=120)
+    unit_price: Decimal = Field(..., gt=0, le=Decimal("10000000"))
+    purchase_price: Optional[Decimal] = Field(default=None, ge=0, le=Decimal("10000000"))
+    current_stock: Optional[Decimal] = Field(default=Decimal("0"), ge=0, le=Decimal("100000000"))
+    min_stock: Optional[Decimal] = Field(default=Decimal("5"), ge=0, le=Decimal("1000000"))
+    unit: Optional[str] = Field(default="pcs", max_length=20)
+    category: Optional[str] = Field(default="General", max_length=60)
+    sku: Optional[str] = Field(default=None, max_length=40)
+
+
+class UpdateProductArgs(ToolArgs):
+    product_id: int = Field(..., gt=0)
+    product_name: Optional[str] = Field(default=None, max_length=120)
+    unit_price: Optional[Decimal] = Field(default=None, gt=0, le=Decimal("10000000"))
+    purchase_price: Optional[Decimal] = Field(default=None, ge=0, le=Decimal("10000000"))
+    min_stock: Optional[Decimal] = Field(default=None, ge=0, le=Decimal("1000000"))
+    unit: Optional[str] = Field(default=None, max_length=20)
+    category: Optional[str] = Field(default=None, max_length=60)
+
+
+class DeleteProductArgs(ToolArgs):
+    product_id: int = Field(..., gt=0)
+
+
+class CreateCustomerArgs(ToolArgs):
+    customer_name: str = Field(..., min_length=1, max_length=100)
+    phone: str = Field(..., min_length=10, max_length=20)
+    email: Optional[str] = Field(default=None, max_length=120)
+    address: Optional[str] = Field(default=None, max_length=250)
+
+
+class UpdateCustomerArgs(ToolArgs):
+    customer_id: int = Field(..., gt=0)
+    customer_name: Optional[str] = Field(default=None, max_length=100)
+    phone: Optional[str] = Field(default=None, max_length=20)
+    email: Optional[str] = Field(default=None, max_length=120)
+    address: Optional[str] = Field(default=None, max_length=250)
+
+
+class PurchaseOrderItemArg(ToolArgs):
+    product_id: Optional[int] = Field(default=None, gt=0)
+    product_name: str = Field(..., min_length=1, max_length=120)
+    quantity: Decimal = Field(..., gt=0, le=Decimal("100000"))
+    unit_cost: Decimal = Field(..., gt=0, le=Decimal("10000000"))
+
+
+class CreatePurchaseOrderArgs(ToolArgs):
+    supplier_name: str = Field(..., min_length=1, max_length=120)
+    items: list[PurchaseOrderItemArg] = Field(..., min_length=1, max_length=30)
+    expected_delivery: Optional[str] = Field(default=None, max_length=10)
+
+
+class ReceivePurchaseOrderArgs(ToolArgs):
+    purchase_order_id: int = Field(..., gt=0)
+
+
+class CancelPurchaseOrderArgs(ToolArgs):
+    purchase_order_id: int = Field(..., gt=0)
+
+
+class CreateExpenseArgs(ToolArgs):
+    category: str = Field(..., min_length=1, max_length=60)
+    amount: Decimal = Field(..., gt=0, le=Decimal("100000000"))
+    description: Optional[str] = Field(default=None, max_length=250)
+    payment_method: Literal["CASH", "UPI", "CARD", "TRANSFER", "BANK"] = "CASH"
+    expense_date: Optional[str] = Field(default=None, max_length=10)
+
+
+class MultiActionStepArg(ToolArgs):
+    workflow: Literal[
+        "create_invoice",
+        "invoice_payment",
+        "khata_ledger",
+        "inventory_stock",
+        "create_expense",
+        "create_product",
+        "update_product",
+        "create_customer",
+    ]
+    values: dict[str, Any] = Field(default_factory=dict)
+    items: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class MultiActionPlanArgs(ToolArgs):
+    steps: list[MultiActionStepArg] = Field(..., min_length=2, max_length=8)
+
+
 TOOL_DEFINITIONS = [
     {
         "type": "function",
@@ -329,6 +432,242 @@ TOOL_DEFINITIONS = [
             }
         }
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "prepare_invoice_update",
+            "description": "Prepare an owner-confirmed invoice update preview (customer name, phone, notes, or status). Never writes until confirmed.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "invoice_id": {"type": "integer", "minimum": 1},
+                    "customer_name": {"type": "string", "maxLength": 100},
+                    "customer_phone": {"type": "string", "maxLength": 20},
+                    "notes": {"type": "string", "maxLength": 500},
+                    "status": {"type": "string", "enum": ["DRAFT", "ISSUED", "CONFIRMED"]}
+                },
+                "required": ["invoice_id"],
+                "additionalProperties": False
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "prepare_invoice_cancellation",
+            "description": "Prepare an owner-confirmed invoice cancellation preview that reverses stock and income on confirmation.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "invoice_id": {"type": "integer", "minimum": 1},
+                    "reason": {"type": "string", "maxLength": 200}
+                },
+                "required": ["invoice_id"],
+                "additionalProperties": False
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "prepare_create_product",
+            "description": "Prepare an owner-confirmed preview to add a new product to the shop catalogue.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "product_name": {"type": "string", "maxLength": 120},
+                    "unit_price": {"type": "number", "exclusiveMinimum": 0},
+                    "purchase_price": {"type": "number", "minimum": 0},
+                    "current_stock": {"type": "number", "minimum": 0},
+                    "min_stock": {"type": "number", "minimum": 0},
+                    "unit": {"type": "string", "maxLength": 20},
+                    "category": {"type": "string", "maxLength": 60},
+                    "sku": {"type": "string", "maxLength": 40}
+                },
+                "required": ["product_name", "unit_price"],
+                "additionalProperties": False
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "prepare_update_product",
+            "description": "Prepare an owner-confirmed preview to update a product selling price, purchase price, name, unit, or category.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "product_id": {"type": "integer", "minimum": 1},
+                    "product_name": {"type": "string", "maxLength": 120},
+                    "unit_price": {"type": "number", "exclusiveMinimum": 0},
+                    "purchase_price": {"type": "number", "minimum": 0},
+                    "min_stock": {"type": "number", "minimum": 0},
+                    "unit": {"type": "string", "maxLength": 20},
+                    "category": {"type": "string", "maxLength": 60}
+                },
+                "required": ["product_id"],
+                "additionalProperties": False
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "prepare_delete_product",
+            "description": "Prepare an owner-confirmed preview to archive an active product from the catalogue.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "product_id": {"type": "integer", "minimum": 1}
+                },
+                "required": ["product_id"],
+                "additionalProperties": False
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "prepare_create_customer",
+            "description": "Prepare an owner-confirmed preview to create a new shop customer.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "customer_name": {"type": "string", "maxLength": 100},
+                    "phone": {"type": "string", "maxLength": 20},
+                    "email": {"type": "string", "maxLength": 120},
+                    "address": {"type": "string", "maxLength": 250}
+                },
+                "required": ["customer_name", "phone"],
+                "additionalProperties": False
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "prepare_update_customer",
+            "description": "Prepare an owner-confirmed preview to update an existing shop customer.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "customer_id": {"type": "integer", "minimum": 1},
+                    "customer_name": {"type": "string", "maxLength": 100},
+                    "phone": {"type": "string", "maxLength": 20},
+                    "email": {"type": "string", "maxLength": 120},
+                    "address": {"type": "string", "maxLength": 250}
+                },
+                "required": ["customer_id"],
+                "additionalProperties": False
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "prepare_create_purchase_order",
+            "description": "Prepare an owner-confirmed purchase order preview for a supplier.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "supplier_name": {"type": "string", "maxLength": 120},
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "product_id": {"type": "integer", "minimum": 1},
+                                "product_name": {"type": "string", "maxLength": 120},
+                                "quantity": {"type": "number", "exclusiveMinimum": 0},
+                                "unit_cost": {"type": "number", "exclusiveMinimum": 0}
+                            },
+                            "required": ["product_name", "quantity", "unit_cost"]
+                        }
+                    },
+                    "expected_delivery": {"type": "string", "maxLength": 10}
+                },
+                "required": ["supplier_name", "items"],
+                "additionalProperties": False
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "prepare_receive_purchase_order",
+            "description": "Prepare an owner-confirmed preview to receive a purchase order and update inventory.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "purchase_order_id": {"type": "integer", "minimum": 1}
+                },
+                "required": ["purchase_order_id"],
+                "additionalProperties": False
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "prepare_cancel_purchase_order",
+            "description": "Prepare an owner-confirmed preview to cancel an open purchase order.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "purchase_order_id": {"type": "integer", "minimum": 1}
+                },
+                "required": ["purchase_order_id"],
+                "additionalProperties": False
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "prepare_create_expense",
+            "description": "Prepare an owner-confirmed preview to record a shop expense.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "category": {"type": "string", "maxLength": 60},
+                    "amount": {"type": "number", "exclusiveMinimum": 0},
+                    "description": {"type": "string", "maxLength": 250},
+                    "payment_method": {"type": "string", "enum": ["CASH", "UPI", "CARD", "TRANSFER", "BANK"]},
+                    "expense_date": {"type": "string", "maxLength": 10}
+                },
+                "required": ["category", "amount"],
+                "additionalProperties": False
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "prepare_multi_action_plan",
+            "description": "Prepare an owner-confirmed combined multi-step action plan (for example: create invoice, record payment, and update Khata) executed atomically in one transaction.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "minItems": 2,
+                        "maxItems": 8,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "workflow": {"type": "string"},
+                                "values": {"type": "object"},
+                                "items": {"type": "array"}
+                            },
+                            "required": ["workflow"]
+                        }
+                    }
+                },
+                "required": ["steps"],
+                "additionalProperties": False
+            }
+        }
+    }
 ]
 
 
@@ -1940,6 +2279,113 @@ async def dispatch_tool(tool_name: str, raw_arguments: str, context: dict) -> di
                 customer_name=parsed.customer_name,
                 description=parsed.description,
             )
+        elif tool_name == "prepare_invoice_update":
+            parsed = InvoiceUpdateArgs.model_validate(args)
+            from .business_actions import prepare_invoice_update
+            result = prepare_invoice_update(
+                db, shop_id=shop_id, conversation_id=conversation_id,
+                request_text=str(context.get("user_text") or ""),
+                invoice_id=parsed.invoice_id, customer_name=parsed.customer_name,
+                customer_phone=parsed.customer_phone, notes=parsed.notes, status=parsed.status,
+            )
+        elif tool_name == "prepare_invoice_cancellation":
+            parsed = InvoiceCancelArgs.model_validate(args)
+            from .business_actions import prepare_invoice_cancellation
+            result = prepare_invoice_cancellation(
+                db, shop_id=shop_id, conversation_id=conversation_id,
+                request_text=str(context.get("user_text") or ""),
+                invoice_id=parsed.invoice_id, reason=parsed.reason,
+            )
+        elif tool_name == "prepare_create_product":
+            parsed = CreateProductArgs.model_validate(args)
+            from .business_actions import prepare_create_product
+            result = prepare_create_product(
+                db, shop_id=shop_id, conversation_id=conversation_id,
+                request_text=str(context.get("user_text") or ""),
+                product_name=parsed.product_name, unit_price=parsed.unit_price,
+                purchase_price=parsed.purchase_price, current_stock=parsed.current_stock,
+                min_stock=parsed.min_stock, unit=parsed.unit, category=parsed.category, sku=parsed.sku,
+            )
+        elif tool_name == "prepare_update_product":
+            parsed = UpdateProductArgs.model_validate(args)
+            from .business_actions import prepare_update_product
+            result = prepare_update_product(
+                db, shop_id=shop_id, conversation_id=conversation_id,
+                request_text=str(context.get("user_text") or ""),
+                product_id=parsed.product_id, product_name=parsed.product_name,
+                unit_price=parsed.unit_price, purchase_price=parsed.purchase_price,
+                min_stock=parsed.min_stock, unit=parsed.unit, category=parsed.category,
+            )
+        elif tool_name == "prepare_delete_product":
+            parsed = DeleteProductArgs.model_validate(args)
+            from .business_actions import prepare_delete_product
+            result = prepare_delete_product(
+                db, shop_id=shop_id, conversation_id=conversation_id,
+                request_text=str(context.get("user_text") or ""),
+                product_id=parsed.product_id,
+            )
+        elif tool_name == "prepare_create_customer":
+            parsed = CreateCustomerArgs.model_validate(args)
+            from .business_actions import prepare_create_customer
+            result = prepare_create_customer(
+                db, shop_id=shop_id, conversation_id=conversation_id,
+                request_text=str(context.get("user_text") or ""),
+                customer_name=parsed.customer_name, phone=parsed.phone,
+                email=parsed.email, address=parsed.address,
+            )
+        elif tool_name == "prepare_update_customer":
+            parsed = UpdateCustomerArgs.model_validate(args)
+            from .business_actions import prepare_update_customer
+            result = prepare_update_customer(
+                db, shop_id=shop_id, conversation_id=conversation_id,
+                request_text=str(context.get("user_text") or ""),
+                customer_id=parsed.customer_id, customer_name=parsed.customer_name,
+                phone=parsed.phone, email=parsed.email, address=parsed.address,
+            )
+        elif tool_name == "prepare_create_purchase_order":
+            parsed = CreatePurchaseOrderArgs.model_validate(args)
+            from .business_actions import prepare_create_purchase_order
+            result = prepare_create_purchase_order(
+                db, shop_id=shop_id, conversation_id=conversation_id,
+                request_text=str(context.get("user_text") or ""),
+                supplier_name=parsed.supplier_name,
+                items=[item.model_dump() for item in parsed.items],
+                expected_delivery=parsed.expected_delivery,
+            )
+        elif tool_name == "prepare_receive_purchase_order":
+            parsed = ReceivePurchaseOrderArgs.model_validate(args)
+            from .business_actions import prepare_receive_purchase_order
+            result = prepare_receive_purchase_order(
+                db, shop_id=shop_id, conversation_id=conversation_id,
+                request_text=str(context.get("user_text") or ""),
+                purchase_order_id=parsed.purchase_order_id,
+            )
+        elif tool_name == "prepare_cancel_purchase_order":
+            parsed = CancelPurchaseOrderArgs.model_validate(args)
+            from .business_actions import prepare_cancel_purchase_order
+            result = prepare_cancel_purchase_order(
+                db, shop_id=shop_id, conversation_id=conversation_id,
+                request_text=str(context.get("user_text") or ""),
+                purchase_order_id=parsed.purchase_order_id,
+            )
+        elif tool_name == "prepare_create_expense":
+            parsed = CreateExpenseArgs.model_validate(args)
+            from .business_actions import prepare_create_expense
+            result = prepare_create_expense(
+                db, shop_id=shop_id, conversation_id=conversation_id,
+                request_text=str(context.get("user_text") or ""),
+                category=parsed.category, amount=parsed.amount,
+                description=parsed.description, payment_method=parsed.payment_method,
+                expense_date=parsed.expense_date,
+            )
+        elif tool_name == "prepare_multi_action_plan":
+            parsed = MultiActionPlanArgs.model_validate(args)
+            from .business_actions import prepare_multi_action_plan
+            result = prepare_multi_action_plan(
+                db, shop_id=shop_id, conversation_id=conversation_id,
+                request_text=str(context.get("user_text") or ""),
+                steps=[step.model_dump() for step in parsed.steps],
+            )
         else:
             raise ValueError("Tool is not in the server allowlist")
     except ValidationError:
@@ -1974,6 +2420,35 @@ async def dispatch_tool(tool_name: str, raw_arguments: str, context: dict) -> di
         draft = build_draft_for_tool(db, shop_id, tool_name, args)
         if draft:
             result["draft"] = draft
+
+    # Persist any generated draft (or bill_draft) so users can resume across restarts.
+    source_channel = str(context.get("source_channel") or "text")[:20]
+    if isinstance(result, dict) and not result.get("success"):
+        try:
+            from .drafts import WORKFLOW_BUILDERS, persist_draft_payload
+            if isinstance(result.get("bill_draft"), dict) and not result["bill_draft"].get("draft_id"):
+                bd = result["bill_draft"]
+                built = WORKFLOW_BUILDERS["create_invoice"](db, shop_id, {
+                    "customer_name": bd.get("customer_name"),
+                    "customer_phone": bd.get("customer_phone"),
+                    "items": bd.get("items") or [],
+                })
+                persisted = persist_draft_payload(
+                    db, shop_id=shop_id, conversation_id=conversation_id,
+                    draft_payload=built, source_channel=source_channel,
+                )
+                bd["draft_id"] = persisted["draft_id"]
+                bd["status"] = persisted["status"]
+                bd["expires_at"] = persisted["expires_at"]
+                result["draft"] = persisted
+            elif isinstance(result.get("draft"), dict) and not result["draft"].get("draft_id"):
+                persisted = persist_draft_payload(
+                    db, shop_id=shop_id, conversation_id=conversation_id,
+                    draft_payload=result["draft"], source_channel=source_channel,
+                )
+                result["draft"] = persisted
+        except Exception:
+            pass
 
     audit_success = bool(result.get("success", error_code is None))
     try:

@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
 from db import get_db
-from models import AgentPendingAction
+from models import AgentConversation, AgentPendingAction
 from security import owner_only, resolve_shop_id
 from subscription_entitlements import get_shop_entitlements, feature_is_allowed
 from sarvam_speech import SarvamSpeechError, app_language_code, transcribe_with_sarvam
@@ -104,6 +104,9 @@ class DraftSubmit(BaseModel):
     conversation_id: str = Field(..., min_length=1, max_length=64)
     draft_type: str = Field(..., min_length=1, max_length=40)
     values: dict = Field(default_factory=dict)
+    items: Optional[list] = None
+    steps: Optional[list] = None
+    draft_id: Optional[str] = None
 
     @field_validator("conversation_id")
     @classmethod
@@ -563,6 +566,7 @@ async def agent_voice(
         language_code=effective_language,
         allow_actions=snapshot["access"]["actions_enabled"],
         platform_enabled=(snapshot.get("platform") or {}).get("master_enabled"),
+        source_channel="voice",
     )
     result["transcription"] = {
         "transcript": transcript,
@@ -739,7 +743,7 @@ def submit_draft_form(
     if not owns_conversation:
         raise HTTPException(status_code=404, detail="Conversation not found.")
     try:
-        result = submit_draft(db, shop_id, data.conversation_id, data.draft_type, data.values)
+        result = submit_draft(db, shop_id, data.conversation_id, data.draft_type, data.values, items=data.items, steps=data.steps)
     except DraftError as exc:
         raise HTTPException(
             status_code=422,
@@ -823,3 +827,161 @@ def cancel_agent_action(
         text="Cancelled. Nothing was saved.",
     )
     return {"success": True, "action_id": action_id, "status": "CANCELLED"}
+
+
+class UniversalDraftCreate(BaseModel):
+    workflow: str = Field(..., min_length=1, max_length=60)
+    conversation_id: Optional[str] = None
+    values: dict = Field(default_factory=dict)
+    items: Optional[list] = None
+    steps: Optional[list] = None
+    source_channel: str = Field(default="api", max_length=20)
+
+    @field_validator("conversation_id")
+    @classmethod
+    def validate_conversation_id(cls, value):
+        return _parse_conversation_id(value)
+
+
+class UniversalDraftPatch(BaseModel):
+    values: dict = Field(default_factory=dict)
+    items: Optional[list] = None
+    steps: Optional[list] = None
+
+
+class UniversalDraftExecute(BaseModel):
+    idempotency_key: Optional[str] = Field(default=None, max_length=128)
+
+
+@router.get("/drafts")
+def list_agent_drafts(
+    include_closed: bool = Query(False),
+    current_user: dict = Depends(owner_only),
+    db: Session = Depends(get_db),
+):
+    from .drafts import list_persistent_drafts
+    shop_id = resolve_shop_id(current_user)
+    return {"drafts": list_persistent_drafts(db, shop_id=shop_id, include_closed=include_closed)}
+
+
+@router.post("/drafts")
+def create_agent_draft(
+    data: UniversalDraftCreate,
+    current_user: dict = Depends(owner_only),
+    db: Session = Depends(get_db),
+):
+    from .drafts import DraftError, create_persistent_draft
+    shop_id = resolve_shop_id(current_user)
+    _require_agent_access(db, shop_id, "actions")
+    try:
+        draft = create_persistent_draft(
+            db,
+            shop_id=shop_id,
+            workflow=data.workflow,
+            values=data.values,
+            items=data.items,
+            steps=data.steps,
+            conversation_id=data.conversation_id,
+            source_channel=data.source_channel,
+        )
+    except DraftError as exc:
+        raise HTTPException(status_code=422, detail={"message": exc.message, "field_errors": exc.field_errors}) from exc
+    return {"success": True, "draft": draft}
+
+
+@router.get("/drafts/{draft_id}")
+def get_agent_draft(
+    draft_id: str,
+    current_user: dict = Depends(owner_only),
+    db: Session = Depends(get_db),
+):
+    draft_id = _parse_conversation_id(draft_id)
+    from .drafts import get_persistent_draft
+    return {"draft": get_persistent_draft(db, shop_id=resolve_shop_id(current_user), draft_id=draft_id)}
+
+
+@router.patch("/drafts/{draft_id}")
+@router.put("/drafts/{draft_id}", include_in_schema=False)
+def patch_agent_draft(
+    draft_id: str,
+    data: UniversalDraftPatch,
+    current_user: dict = Depends(owner_only),
+    db: Session = Depends(get_db),
+):
+    draft_id = _parse_conversation_id(draft_id)
+    from .drafts import DraftError, update_persistent_draft
+    shop_id = resolve_shop_id(current_user)
+    _require_agent_access(db, shop_id, "actions")
+    try:
+        draft = update_persistent_draft(
+            db,
+            shop_id=shop_id,
+            draft_id=draft_id,
+            values=data.values,
+            items=data.items,
+            steps=data.steps,
+        )
+    except DraftError as exc:
+        raise HTTPException(status_code=422, detail={"message": exc.message, "field_errors": exc.field_errors}) from exc
+    return {"success": True, "draft": draft}
+
+
+@router.post("/drafts/{draft_id}/validate")
+def validate_agent_draft(
+    draft_id: str,
+    current_user: dict = Depends(owner_only),
+    db: Session = Depends(get_db),
+):
+    draft_id = _parse_conversation_id(draft_id)
+    from .drafts import validate_persistent_draft
+    shop_id = resolve_shop_id(current_user)
+    _require_agent_access(db, shop_id, "actions")
+    return {"success": True, "draft": validate_persistent_draft(db, shop_id=shop_id, draft_id=draft_id)}
+
+
+@router.post("/drafts/{draft_id}/approve")
+def approve_agent_draft(
+    draft_id: str,
+    current_user: dict = Depends(owner_only),
+    db: Session = Depends(get_db),
+):
+    draft_id = _parse_conversation_id(draft_id)
+    from .drafts import DraftError, approve_persistent_draft
+    shop_id = resolve_shop_id(current_user)
+    _require_agent_access(db, shop_id, "actions")
+    try:
+        draft = approve_persistent_draft(db, shop_id=shop_id, draft_id=draft_id)
+    except DraftError as exc:
+        raise HTTPException(status_code=422, detail={"message": exc.message, "field_errors": exc.field_errors}) from exc
+    return {"success": True, "draft": draft, "pending_action": draft.get("pending_action")}
+
+
+@router.post("/drafts/{draft_id}/execute")
+def execute_agent_draft(
+    draft_id: str,
+    data: Optional[UniversalDraftExecute] = None,
+    current_user: dict = Depends(owner_only),
+    db: Session = Depends(get_db),
+):
+    draft_id = _parse_conversation_id(draft_id)
+    from .drafts import execute_persistent_draft
+    shop_id = resolve_shop_id(current_user)
+    _require_agent_access(db, shop_id, "actions")
+    return execute_persistent_draft(
+        db,
+        shop_id=shop_id,
+        current_user=current_user,
+        draft_id=draft_id,
+        idempotency_key=data.idempotency_key if data else None,
+    )
+
+
+@router.post("/drafts/{draft_id}/cancel")
+def cancel_agent_draft(
+    draft_id: str,
+    current_user: dict = Depends(owner_only),
+    db: Session = Depends(get_db),
+):
+    draft_id = _parse_conversation_id(draft_id)
+    from .drafts import cancel_persistent_draft
+    return {"success": True, "draft": cancel_persistent_draft(db, shop_id=resolve_shop_id(current_user), draft_id=draft_id)}

@@ -162,6 +162,7 @@ async def run_chat_turn(
     allow_actions: bool = True,
     http_request=None,
     platform_enabled: bool | None = None,
+    source_channel: str = "text",
 ) -> dict:
     is_enabled = (
         bool(platform_enabled)
@@ -257,6 +258,7 @@ async def run_chat_turn(
         "recent_user_messages": recent_user_messages[-5:],
         "continuation_intent": continuation_intent,
         "http_request": http_request,
+        "source_channel": source_channel,
     }
 
     # Persist the incoming owner message before the external LLM call. If the
@@ -372,8 +374,7 @@ async def run_chat_turn(
             if bill_draft is not None or form_draft is not None:
                 # The latest unfinished action wins; never show two forms.
                 break
-        if bill_draft is not None:
-            form_draft = None
+        # Keep both bill_draft (legacy) and form_draft (universal persisted draft).
 
     pending_intent = _turn_pending_intent(
         clean_message,
@@ -1231,6 +1232,42 @@ def _confirm_agent_action_inner(
             db, shop_id=shop_id, current_user=current_user,
             action_id=action_id, supplied_preview_hash=supplied_preview_hash,
         )
+    if action_type == "UPDATE_INVOICE":
+        from .business_actions import confirm_invoice_update
+        return confirm_invoice_update(db, shop_id=shop_id, action_id=action_id, supplied_preview_hash=supplied_preview_hash)
+    if action_type == "CANCEL_INVOICE":
+        from .business_actions import confirm_invoice_cancellation
+        return confirm_invoice_cancellation(db, shop_id=shop_id, action_id=action_id, supplied_preview_hash=supplied_preview_hash)
+    if action_type == "CREATE_PRODUCT":
+        from .business_actions import confirm_create_product
+        return confirm_create_product(db, shop_id=shop_id, action_id=action_id, supplied_preview_hash=supplied_preview_hash)
+    if action_type == "UPDATE_PRODUCT":
+        from .business_actions import confirm_update_product
+        return confirm_update_product(db, shop_id=shop_id, action_id=action_id, supplied_preview_hash=supplied_preview_hash)
+    if action_type == "DELETE_PRODUCT":
+        from .business_actions import confirm_delete_product
+        return confirm_delete_product(db, shop_id=shop_id, action_id=action_id, supplied_preview_hash=supplied_preview_hash)
+    if action_type == "CREATE_CUSTOMER":
+        from .business_actions import confirm_create_customer
+        return confirm_create_customer(db, shop_id=shop_id, action_id=action_id, supplied_preview_hash=supplied_preview_hash)
+    if action_type == "UPDATE_CUSTOMER":
+        from .business_actions import confirm_update_customer
+        return confirm_update_customer(db, shop_id=shop_id, action_id=action_id, supplied_preview_hash=supplied_preview_hash)
+    if action_type == "CREATE_PURCHASE_ORDER":
+        from .business_actions import confirm_create_purchase_order
+        return confirm_create_purchase_order(db, shop_id=shop_id, action_id=action_id, supplied_preview_hash=supplied_preview_hash)
+    if action_type == "RECEIVE_PURCHASE_ORDER":
+        from .business_actions import confirm_receive_purchase_order
+        return confirm_receive_purchase_order(db, shop_id=shop_id, action_id=action_id, supplied_preview_hash=supplied_preview_hash)
+    if action_type == "CANCEL_PURCHASE_ORDER":
+        from .business_actions import confirm_cancel_purchase_order
+        return confirm_cancel_purchase_order(db, shop_id=shop_id, action_id=action_id, supplied_preview_hash=supplied_preview_hash)
+    if action_type == "CREATE_EXPENSE":
+        from .business_actions import confirm_create_expense
+        return confirm_create_expense(db, shop_id=shop_id, action_id=action_id, supplied_preview_hash=supplied_preview_hash)
+    if action_type == "MULTI_ACTION":
+        from .business_actions import confirm_multi_action_plan
+        return confirm_multi_action_plan(db, shop_id=shop_id, current_user=current_user, action_id=action_id, supplied_preview_hash=supplied_preview_hash)
     raise HTTPException(status_code=409, detail="This action type is not available for confirmation.")
 
 

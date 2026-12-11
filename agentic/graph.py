@@ -126,6 +126,18 @@ _ACTION_TOOL_NAMES = {
     "prepare_inventory_stock_movement",
     "prepare_attendance_record",
     "prepare_khata_ledger_movement",
+    "prepare_invoice_update",
+    "prepare_invoice_cancellation",
+    "prepare_create_product",
+    "prepare_update_product",
+    "prepare_delete_product",
+    "prepare_create_customer",
+    "prepare_update_customer",
+    "prepare_create_purchase_order",
+    "prepare_receive_purchase_order",
+    "prepare_cancel_purchase_order",
+    "prepare_create_expense",
+    "prepare_multi_action_plan",
 }
 
 
