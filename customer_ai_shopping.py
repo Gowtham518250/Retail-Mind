@@ -154,11 +154,30 @@ def customer_ai_shopping(
     if budget is not None:
         base = base.filter(Product.unit_price <= budget)
 
+    def _escape_like(value: str) -> str:
+        return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
     if shop_hint:
-        base = base.filter(ShopProfile.shop_name.ilike(f"%{shop_hint}%"))
+        base = base.filter(
+            ShopProfile.shop_name.ilike(f"%{_escape_like(shop_hint)}%", escape="\\")
+        )
+
+    searchable = product_terms or raw_query
+    tokens = [
+        token
+        for token in re.split(r"[^a-zA-Z0-9]+", searchable.lower())
+        if len(token) >= 2
+    ]
+    if tokens:
+        from sqlalchemy import or_
+        token_filters = [
+            Product.product_name.ilike(f"%{_escape_like(tok)}%", escape="\\")
+            for tok in tokens[:8]
+        ]
+        base = base.filter(or_(*token_filters))
 
     try:
-        rows = base.all()
+        rows = base.limit(300).all()
     except SQLAlchemyError as exc:
         logger.exception("Customer AI shopping database query failed: %s", exc)
         raise HTTPException(
@@ -167,12 +186,6 @@ def customer_ai_shopping(
         ) from exc
 
     # Prefer the complete product phrase first, then fall back to token matching.
-    searchable = product_terms or raw_query
-    tokens = [
-        token
-        for token in re.split(r"[^a-zA-Z0-9]+", searchable.lower())
-        if len(token) >= 2
-    ]
 
     def text_match(product_name: str) -> bool:
         name = product_name.lower()

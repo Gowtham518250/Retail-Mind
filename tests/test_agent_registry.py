@@ -682,7 +682,7 @@ def test_chat_user_message_is_saved_when_provider_fails(monkeypatch):
 
     db = Db()
 
-    async def fail_provider(messages, context, *, allow_actions):
+    async def fail_provider(messages, context, *, allow_actions, platform_enabled=None):
         assert db.commit_count == 1
         assert any(
             isinstance(row, AgentMessage)

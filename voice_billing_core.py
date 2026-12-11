@@ -162,7 +162,49 @@ _EXTRA_NUMBER_WORDS: dict[str, int] = {
     "a": 1, "an": 1, "oka": 1, "ఒక": 1, "ఒకటి": 1, "single": 1,
     "couple": 2, "జంట": 2,
 }
-_DIGIT_RE = re.compile(r"\d+(?:,\d{2,3})*(?:\.\d+)?|\d+/\d+")
+# Fraction alternative FIRST: with the plain-number branch first, "1/2" matched as "1" and
+# the fraction branch was unreachable, so a spoken/typed "1/2 kg" could never ground 0.5.
+_DIGIT_RE = re.compile(r"\d+/\d+|\d+(?:,\d{2,3})*(?:\.\d+)?")
+_VULGAR_FRACTIONS = {"½": Decimal("0.5"), "¼": Decimal("0.25"), "¾": Decimal("0.75")}
+_VULGAR_RE = re.compile(r"(\d+)?\s*([½¼¾])")
+_MIXED_FRACTION_RE = re.compile(r"(?<![\d./])(\d+)\s+(\d+)/(\d+)(?![\d/])")
+_SIMPLE_FRACTION_RE = re.compile(r"(?<![\d./])(\d+)/(\d+)(?![\d/])")
+_FRACTION_DENOMINATORS = {2, 3, 4, 8}
+
+
+def _fmt_decimal(value: Decimal) -> str:
+    text = format(value.quantize(Decimal("0.001"), rounding=ROUND_HALF_UP).normalize(), "f")
+    return text
+
+
+def normalize_digit_fractions(text: str) -> str:
+    """Rewrite written fractions as decimals: "1/2"->"0.5", "1 1/2"->"1.5", "1½"->"1.5".
+
+    Only proper fractions with a small denominator are rewritten so dates ("12/5/2026")
+    and ratios are left alone.  Without this, `1/2 kg` is flattened to `1 2 kg` by the
+    punctuation normaliser and the cashier's half kilo reads as one or two kilos.
+    """
+    value = text or ""
+
+    def vulgar(match: "re.Match[str]") -> str:
+        whole = Decimal(match.group(1) or 0)
+        return f" {_fmt_decimal(whole + _VULGAR_FRACTIONS[match.group(2)])} "
+
+    def mixed(match: "re.Match[str]") -> str:
+        whole, top, bottom = (int(g) for g in match.groups())
+        if bottom in _FRACTION_DENOMINATORS and 0 < top < bottom:
+            return _fmt_decimal(Decimal(whole) + Decimal(top) / Decimal(bottom))
+        return match.group(0)
+
+    def simple(match: "re.Match[str]") -> str:
+        top, bottom = (int(g) for g in match.groups())
+        if bottom in _FRACTION_DENOMINATORS and 0 < top < bottom:
+            return _fmt_decimal(Decimal(top) / Decimal(bottom))
+        return match.group(0)
+
+    value = _VULGAR_RE.sub(vulgar, value)
+    value = _MIXED_FRACTION_RE.sub(mixed, value)
+    return _SIMPLE_FRACTION_RE.sub(simple, value)
 
 
 def _tokens(text: str) -> list[str]:
@@ -186,7 +228,7 @@ def spoken_numbers(
     only used to reject quantities that appear nowhere in the speech.
     """
     values: set[Decimal] = set()
-    for match in _DIGIT_RE.finditer(unicodedata.normalize("NFKC", text or "")):
+    for match in _DIGIT_RE.finditer(unicodedata.normalize("NFKC", normalize_digit_fractions(text or ""))):
         raw = match.group(0)
         try:
             if "/" in raw:
@@ -229,6 +271,11 @@ def spoken_numbers(
                     rem = word_values[i + 3]
                 if rem is not None:
                     values.add(base + rem)
+                    # "two hundred twenty five": the tens word is followed by a units word.
+                    rem_index = i + 2 if word_values[i + 2] is not None else i + 3
+                    after = word_values[rem_index + 1] if rem_index + 1 < len(toks) else None
+                    if rem >= 20 and rem % 10 == 0 and after is not None and Decimal(1) <= after <= 9:
+                        values.add(base + rem + after)
         # "one and a half", "two and half"
         if cur is not None and Decimal(0) < cur < 100 and i + 2 < len(toks) and toks[i + 1] in {"and", "aur", "మరియు"}:
             j = i + 2

@@ -353,7 +353,8 @@ def _security_ip_key(ip: str) -> str:
 
 def check_rate_limit(request: Request):
     """Block over-limit IPs using a shared Redis counter when configured."""
-    ip = request.client.host if request.client else "unknown"
+    from rate_limiter import get_client_ip
+    ip = get_client_ip(request)
     now = time.time()
     window = max(1, RATE_LIMIT_WINDOW_SECS)
     redis_client = _get_security_redis_client()

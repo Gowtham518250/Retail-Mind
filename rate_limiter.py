@@ -4,7 +4,10 @@ import threading
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta
+import ipaddress
+import json
 from functools import wraps
+from typing import Any, Awaitable, Callable
 
 from fastapi import Request, HTTPException
 from fastapi.responses import JSONResponse
@@ -299,8 +302,7 @@ def rate_limit_endpoint(
         @wraps(func)
         async def async_wrapper(*args, **kwargs):
             request = _extract_request(args, kwargs)
-            # Get client IP
-            ip = request.client.host if request.client else "unknown"
+            ip = get_client_ip(request)
             endpoint = request.url.path.split('/')[-1] or "default"
             
             # Use the configured per-route limit/window; resolve defaults only
@@ -346,8 +348,7 @@ def rate_limit_endpoint(
         @wraps(func)
         def sync_wrapper(*args, **kwargs):
             request = _extract_request(args, kwargs)
-            # Get client IP
-            ip = request.client.host if request.client else "unknown"
+            ip = get_client_ip(request)
             endpoint = request.url.path.split('/')[-1] or "default"
             
             # Use the configured per-route limit/window; resolve defaults only
@@ -398,15 +399,179 @@ def rate_limit_endpoint(
     
     return decorator
 
+def _sanitize_ip_candidate(raw: str | None) -> str | None:
+    """Validate and normalize an IPv4/IPv6 candidate from proxy headers."""
+    if not raw:
+        return None
+    candidate = raw.strip().strip('"').strip("'")
+    if not candidate or len(candidate) > 64:
+        return None
+    # Handle bracketed IPv6 or ip:port forms from some proxies.
+    if candidate.startswith("[") and "]" in candidate:
+        candidate = candidate[1:candidate.index("]")]
+    elif candidate.count(":") == 1 and "." in candidate:
+        candidate = candidate.split(":", 1)[0]
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        return None
+
+
+def extract_client_ip_from_headers(
+    forwarded_for: str | None,
+    real_ip: str | None,
+    direct_host: str | None,
+) -> str:
+    """Prefer validated X-Forwarded-For / X-Real-IP behind reverse proxies."""
+    if forwarded_for:
+        for part in forwarded_for.split(","):
+            parsed = _sanitize_ip_candidate(part)
+            if parsed:
+                return parsed
+    if real_ip:
+        parsed = _sanitize_ip_candidate(real_ip)
+        if parsed:
+            return parsed
+    parsed_direct = _sanitize_ip_candidate(direct_host)
+    return parsed_direct or (direct_host.strip()[:64] if direct_host else "unknown")
+
+
 def get_client_ip(request: Request) -> str:
-    """Extract client IP from request"""
-    if request.client:
-        return request.client.host
-    elif request.headers.get("X-Forwarded-For"):
-        # Handle proxy forwarding
-        return request.headers.get("X-Forwarded-For").split(',')[0].strip()
-    else:
-        return "unknown"
+    """Extract real client IP from proxy headers or direct socket."""
+    headers = getattr(request, "headers", None) or {}
+    direct_host = request.client.host if request.client else None
+    return extract_client_ip_from_headers(
+        headers.get("X-Forwarded-For"),
+        headers.get("X-Real-IP"),
+        direct_host,
+    )
+
+
+class GlobalRateLimitMiddleware:
+    """Pure-ASGI global rate limiter backed by Redis (with local fallback).
+
+    Protects un-decorated endpoints (auth/OTP, AI/voice, general API) without
+    buffering streaming responses or incurring BaseHTTPMiddleware overhead.
+    """
+
+    _SKIP_PREFIXES = (
+        "/health",
+        "/healthz",
+        "/ready",
+        "/docs",
+        "/openapi.json",
+        "/redoc",
+        "/static/",
+    )
+
+    def __init__(
+        self,
+        app: Callable[[dict[str, Any], Any, Any], Awaitable[None]],
+        window_seconds: int = 60,
+    ) -> None:
+        self.app = app
+        self.window_seconds = max(1, int(window_seconds))
+
+    @staticmethod
+    def _classify_route(path: str) -> tuple[str, int] | None:
+        if path == "/" or any(path.startswith(p) for p in GlobalRateLimitMiddleware._SKIP_PREFIXES):
+            return None
+        lowered = path.lower()
+        if (
+            lowered.startswith("/api/auth/")
+            or lowered.startswith("/auth/")
+            or "/otp" in lowered
+            or lowered.endswith("/login")
+            or lowered.endswith("/register")
+        ):
+            return ("global_auth", 30)
+        if (
+            lowered.startswith("/api/agent")
+            or lowered.startswith("/api/ai")
+            or lowered.startswith("/api/voice")
+            or lowered.startswith("/api/customer-ai")
+            or lowered.startswith("/api/query")
+            or lowered.startswith("/api/translate")
+        ):
+            return ("global_ai", 40)
+        if lowered.startswith("/api/") or lowered.startswith("/ws"):
+            return ("global_api", 180)
+        return ("global_general", 180)
+
+    async def __call__(
+        self,
+        scope: dict[str, Any],
+        receive: Callable[[], Awaitable[dict[str, Any]]],
+        send: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        method = scope.get("method", "GET")
+        if method == "OPTIONS":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "/")
+        route_spec = self._classify_route(path)
+        if route_spec is None:
+            await self.app(scope, receive, send)
+            return
+
+        bucket, limit = route_spec
+        raw_headers = dict(scope.get("headers") or [])
+        xff = raw_headers.get(b"x-forwarded-for", b"").decode("latin-1", errors="ignore")
+        xri = raw_headers.get(b"x-real-ip", b"").decode("latin-1", errors="ignore")
+        client = scope.get("client")
+        direct_host = client[0] if client and len(client) >= 1 else None
+        ip = extract_client_ip_from_headers(xff, xri, direct_host)
+
+        allowed, remaining = rate_limiter.is_allowed(
+            ip, bucket, max_requests=limit, window_seconds=self.window_seconds
+        )
+        reset_at = str(int(time.time()) + self.window_seconds)
+        rl_headers = [
+            (b"x-ratelimit-limit", str(limit).encode("ascii")),
+            (b"x-ratelimit-remaining", str(remaining).encode("ascii")),
+            (b"x-ratelimit-reset", reset_at.encode("ascii")),
+        ]
+
+        if not allowed:
+            body = json.dumps(
+                {
+                    "error": "Too many requests",
+                    "message": f"Rate limit exceeded. Try again in {self.window_seconds} seconds.",
+                }
+            ).encode("utf-8")
+            rl_headers.extend([
+                (b"retry-after", str(self.window_seconds).encode("ascii")),
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode("ascii")),
+            ])
+            await send({
+                "type": "http.response.start",
+                "status": 429,
+                "headers": rl_headers,
+            })
+            await send({
+                "type": "http.response.body",
+                "body": body,
+                "more_body": False,
+            })
+            return
+
+        async def send_with_rl_headers(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                headers = list(message.get("headers", []))
+                existing = {k.lower() for k, _ in headers}
+                for hk, hv in rl_headers:
+                    if hk not in existing:
+                        headers.append((hk, hv))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_rl_headers)
 
 class IPRateLimiter:
     """

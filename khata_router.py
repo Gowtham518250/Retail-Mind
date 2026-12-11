@@ -425,7 +425,38 @@ def record_khata_payment(
                 detail="No outstanding invoice balance was available for this payment.",
             )
 
+        sync_events = []
+        for inv in invoices:
+            if inv.invoice_number in settled_invoices:
+                sync_events.append(append_sync_event(db, {
+                    "event_id": str(uuid.uuid4()),
+                    "type": "invoice.updated",
+                    "shop_id": int(user_id),
+                    "invoice_id": int(inv.id),
+                    "invoice_number": inv.invoice_number,
+                    "customer_id": int(inv.customer_id) if inv.customer_id else None,
+                    "customer_phone": inv.customer_phone,
+                    "paid_amount": float(inv.paid_amount or 0.0),
+                    "payment_status": inv.payment_status.value if hasattr(inv.payment_status, "value") else str(inv.payment_status),
+                    "change": "khata_payment_recorded",
+                }))
+        sync_events.append(append_sync_event(db, {
+            "event_id": str(uuid.uuid4()),
+            "type": "khata.changed",
+            "shop_id": int(user_id),
+            "customer_id": customer_id,
+            "customer_phone": customer_phone or None,
+            "applied_amount": applied_total,
+            "settled_invoices": settled_invoices,
+            "change": "khata_payment_recorded",
+        }))
+
         db.commit()
+        for event in sync_events:
+            try:
+                publish_realtime_event(event)
+            except Exception as rt_err:
+                logger.warning("Realtime publish after khata payment failed: %s", rt_err)
 
         return {
             "success": True,

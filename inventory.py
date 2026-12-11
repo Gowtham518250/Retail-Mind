@@ -40,6 +40,7 @@ from models import (
 from growth_marketing_automation import enqueue_product_created_trigger
 from stock_service import StockService
 from voice_billing_core import (
+    normalize_digit_fractions,
     _FRACTION_WORDS as _VB_FRACTION_WORDS,
     canonical_unit as _vb_canonical_unit,
     convert_quantity as _vb_convert_quantity,
@@ -2340,7 +2341,7 @@ _VOICE_BILLING_LOCALIZED_NAME_WARNINGS = {
 @lru_cache(maxsize=16384)
 def _voice_billing_normalize(value: str) -> str:
     """Normalize punctuation/spacing without stripping combining marks in Indian scripts."""
-    value = (value or "").casefold()
+    value = normalize_digit_fractions((value or "").casefold())
     # Thousands separators are part of the number: "1,200" / "1,00,000" -> 1200 / 100000.
     value = re.sub(r"\d{1,3}(?:,\d{2,3})+(?!\d)", lambda m: m.group().replace(",", ""), value)
     # Python's Unicode regex \\w excludes several combining marks used by Telugu,

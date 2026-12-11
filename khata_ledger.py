@@ -21,6 +21,9 @@ from sqlalchemy import func
 from db import get_db
 from models import KhataBalance, KhataHistory, UniversalTransaction, User
 from security import owner_only, sanitize_input, resolve_shop_id
+from durable_sync import append_sync_event
+from realtime import publish_realtime_event
+import uuid
 import urllib.parse
 
 router = APIRouter(prefix="/khata", tags=["Khata Ledger"])
@@ -33,11 +36,13 @@ class KhataEntryCreate(BaseModel):
     customer_name: Optional[str] = None
     amount: float = Field(..., gt=0)
     description: Optional[str] = None
+    idempotency_key: Optional[str] = Field(default=None, max_length=128)
 
 class KhataRepayment(BaseModel):
     customer_phone: str = Field(..., min_length=10, max_length=10, pattern=r"^\d{10}$")
     amount: float = Field(..., gt=0)
     description: Optional[str] = "Payment received"
+    idempotency_key: Optional[str] = Field(default=None, max_length=128)
 
 class KhataHistoryOut(BaseModel):
     id: int
@@ -111,6 +116,22 @@ def add_khata_credit(
     desc = sanitize_input(data.description or "Purchased on Khata", "description")
 
     khata = _get_or_create_khata(db, shop_id, data.customer_phone, data.customer_name)
+    idem_key = (data.idempotency_key or "").strip()
+    ref_id = f"idem:{idem_key}" if idem_key else f"KHATA-{khata.id}-{int(datetime.now(timezone.utc).timestamp())}"
+    if idem_key:
+        existing = db.query(KhataHistory).filter(
+            KhataHistory.khata_id == khata.id,
+            KhataHistory.reference_id == ref_id,
+        ).first()
+        if existing:
+            return {
+                "message": "Khata credit already recorded (idempotent retry)",
+                "duplicate": True,
+                "customer_phone": data.customer_phone,
+                "amount_added": float(existing.amount or 0),
+                "total_outstanding": float(khata.khata_balance or 0),
+            }
+
     khata.khata_balance = float(khata.khata_balance or 0) + float(data.amount)
     khata.last_transaction = datetime.now(timezone.utc)
 
@@ -119,15 +140,27 @@ def add_khata_credit(
         transaction_type="INVOICE",
         amount=data.amount,
         description=desc,
-        reference_id=f"KHATA-{khata.id}-{int(datetime.now().timestamp())}",
+        reference_id=ref_id,
     )
     db.add(history)
 
     _write_universal_tx(db, shop_id, "INCOME", "KHATA_CREDIT",
         data.amount, f"KHATA-{khata.id}", f"Khata credit for {data.customer_phone}")
 
+    sync_event = append_sync_event(db, {
+        "event_id": str(uuid.uuid4()),
+        "type": "khata.changed",
+        "shop_id": shop_id,
+        "customer_phone": data.customer_phone,
+        "change": "khata_credit_added",
+    })
+
     try:
         db.commit()
+        try:
+            publish_realtime_event(sync_event)
+        except Exception:
+            pass
     except Exception as e:
         db.rollback()
         logging.getLogger(__name__).exception('Failed to record khata credit')
@@ -158,6 +191,22 @@ def record_repayment(
     if not khata:
         raise HTTPException(status_code=404, detail="No Khata account found for this customer.")
 
+    idem_key = (data.idempotency_key or "").strip()
+    ref_id = f"idem:{idem_key}" if idem_key else f"PAY-{khata.id}-{int(datetime.now(timezone.utc).timestamp())}"
+    if idem_key:
+        existing = db.query(KhataHistory).filter(
+            KhataHistory.khata_id == khata.id,
+            KhataHistory.reference_id == ref_id,
+        ).first()
+        if existing:
+            return {
+                "message": "Repayment already recorded (idempotent retry)",
+                "duplicate": True,
+                "customer_phone": data.customer_phone,
+                "amount_paid": float(existing.amount or 0),
+                "remaining_balance": float(khata.khata_balance or 0),
+            }
+
     current_balance = float(khata.khata_balance or 0)
     if data.amount > current_balance:
         raise HTTPException(
@@ -173,15 +222,27 @@ def record_repayment(
         transaction_type="PAYMENT",
         amount=data.amount,
         description=data.description,
-        reference_id=f"PAY-{khata.id}-{int(datetime.now().timestamp())}",
+        reference_id=ref_id,
     )
     db.add(history)
 
     _write_universal_tx(db, shop_id, "INCOME", "KHATA_REPAY",
         data.amount, f"KHATA-PAY-{khata.id}", f"Khata repayment from {data.customer_phone}")
 
+    sync_event = append_sync_event(db, {
+        "event_id": str(uuid.uuid4()),
+        "type": "khata.changed",
+        "shop_id": shop_id,
+        "customer_phone": data.customer_phone,
+        "change": "khata_repayment_recorded",
+    })
+
     try:
         db.commit()
+        try:
+            publish_realtime_event(sync_event)
+        except Exception:
+            pass
     except Exception as e:
         db.rollback()
         logging.getLogger(__name__).exception('Failed to record repayment')

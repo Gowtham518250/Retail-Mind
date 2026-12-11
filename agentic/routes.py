@@ -459,6 +459,7 @@ async def agent_chat(
         language_code=data.language_code,
         allow_actions=snapshot["access"]["actions_enabled"],
         http_request=request,
+        platform_enabled=(snapshot.get("platform") or {}).get("master_enabled"),
     )
 
 
@@ -523,6 +524,7 @@ async def agent_voice(
         conversation_id=conversation_id,
         language_code=effective_language,
         allow_actions=snapshot["access"]["actions_enabled"],
+        platform_enabled=(snapshot.get("platform") or {}).get("master_enabled"),
     )
     result["transcription"] = {
         "transcript": transcript,

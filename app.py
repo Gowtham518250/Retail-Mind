@@ -2,7 +2,6 @@ from fastapi import FastAPI, Request, Depends, HTTPException
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse, Response
 import os
@@ -479,20 +478,24 @@ ALLOWED_ORIGINS = build_allowed_origins(
 )
 
 # 1. CORS — Restrict to known origins only (no wildcard *)
+_IS_PRODUCTION = (
+    os.getenv("ENVIRONMENT", os.getenv("ENV", "")).strip().lower() in {"prod", "production"}
+)
+_ALLOW_LOCALHOST_CORS = (
+    not _IS_PRODUCTION
+    or os.getenv("ALLOW_LOCALHOST_CORS", "false").strip().lower() in {"1", "true", "yes", "on"}
+)
+
 api.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
-    # 🔧 FIX: 'flutter run' on Chrome (debug/dev mode) serves the app from
-    # http://localhost:<random-port> — a different port every single
-    # launch. The static allow_origins list above only ever matched
-    # localhost:3000/localhost:8000 exactly, so every other debug session
-    # got silently CORS-blocked by the browser (shows up client-side as a
-    # generic "Failed to fetch" / "All backends unreachable" with zero
-    # indication it was actually a CORS rejection, not a real outage).
-    # This regex covers any localhost/127.0.0.1 port for local development
-    # without loosening anything for production origins, which still go
-    # through the exact allow_origins list above.
-    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+    # Allow arbitrary localhost ports in local development (e.g. `flutter run -d chrome`),
+    # but disable the localhost regex in production unless explicitly opted in.
+    allow_origin_regex=(
+        r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
+        if _ALLOW_LOCALHOST_CORS
+        else None
+    ),
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "DELETE"],
     allow_headers=[
@@ -520,7 +523,13 @@ async def security_headers_middleware(request: Request, call_next):
     response.headers["X-XSS-Protection"] = "1; mode=block"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
-    if request.url.scheme == "https":
+    forwarded_proto = (
+        (request.headers.get("x-forwarded-proto") or "")
+        .split(",")[0]
+        .strip()
+        .lower()
+    )
+    if request.url.scheme == "https" or forwarded_proto == "https":
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return response
 
@@ -648,8 +657,10 @@ if (
     from agentic.mcp_server import mount_mcp_server
     mount_mcp_server(api)
 
-# 🚀 PERFORMANCE: Setup performance monitoring middleware
+# 🚀 PERFORMANCE & SECURITY: Setup performance + global rate-limit ASGI middleware
 setup_performance_middleware(api)
+from rate_limiter import GlobalRateLimitMiddleware
+api.add_middleware(GlobalRateLimitMiddleware, window_seconds=60)
 
 # ========================
 # ROOT & HEALTH ENDPOINTS

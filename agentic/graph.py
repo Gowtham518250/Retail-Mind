@@ -164,6 +164,8 @@ _LANGUAGE_NAMES = {
 
 def _response_language_code(value: Any) -> str:
     code = str(value or "en").strip().lower().split("-", 1)[0]
+    if code == "or":
+        code = "od"
     return code if code in _LANGUAGE_NAMES else "en"
 
 
@@ -339,6 +341,29 @@ def _continuation_interrupted(user_text: str) -> bool:
     return False
 
 
+# Verbs that make "bill/invoice <number>" a request about an EXISTING or foreign document
+# (print, delete, refund, supplier bill...) rather than a request to create a sale bill.
+_BILL_NON_CREATE_RE = re.compile(
+    r"\b(?:print|reprint|delete|remove|cancel|void|refund|return|send|resend|share|download|"
+    r"email|whatsapp|export|duplicate|edit|update|modify|supplier|vendor|purchase|electricity|rent)\b"
+)
+_ACK_ONLY_RE = re.compile(
+    r"^(?:ok(?:ay)?|yes|yep|yeah|sure|fine|done|great|good|cool|thanks?|thank you|please|hmm)"
+    r"(?:[\s.,!]+(?:ok(?:ay)?|yes|thanks?|thank you|please))*[\s.,!]*$"
+)
+_ACK_PREFIX_RE = re.compile(r"^(?:ok(?:ay)?|yes|yep|yeah|sure|please)[\s.,!]+")
+# Follow-up replies that settle, inspect or mutate an existing document must
+# never be read as missing bill lines ("ok he paid 500", "ok what is the status").
+_NON_CREATION_BILL_INTENT_RE = re.compile(
+    r"\b(?:pay|paid|payment|settle|collect|cancel|delete|void|remove|"
+    r"print|share|download|email|whatsapp|edit|update|mark|clear|status|details)\b"
+)
+_NON_BILL_DOMAIN_QUERY_RE = re.compile(
+    r"\b(?:what|how|why|when|where|show|list|check|profit|sales|stock|"
+    r"inventory|khata|attendance|order|worker|staff|reorder|restock)\b"
+)
+
+
 def _forced_action_tool(state: AgentState) -> str | None:
     """Force high-confidence bill/Khata writes through their safe preview tools."""
     if int(state.get("tool_rounds", 0)) > 0:
@@ -380,19 +405,35 @@ def _forced_action_tool(state: AgentState) -> str | None:
             "ಮಾಡಿ", "ಮಾಡು", "ഉണ്ടാക്കു", "ചെയ്യ",
         )
     )
-    read_query_lead = re.match(
-        r"^(?:show|list|get|find|check|view|search|count|total|how many|summarize|summary|compare|report|tell)\b",
-        message,
+    read_lead_pattern = (
+        r"^(?:show|list|get|find|check|view|search|count|total|how many|summarize|summary|compare|report|tell)\b"
     )
-    bill_follow_up = any(term in prior_text for term in bill_terms) and bool(
-        re.search(r"\b(?:ok|okay|yes|use|make it|set it|with|at|price|rupees?|rs)\b", message)
+    # "yes show me stock" is still a read request even though it starts with an acknowledgement.
+    read_query_lead = re.match(read_lead_pattern, message) or re.match(
+        read_lead_pattern, _ACK_PREFIX_RE.sub("", message, count=1)
+    )
+    is_question = message.endswith("?")
+    non_create_bill_request = bool(_BILL_NON_CREATE_RE.search(message)) and not bill_action
+    non_creation_bill_intent = bool(_NON_CREATION_BILL_INTENT_RE.search(message)) and not bill_action
+    non_bill_domain_query = bool(_NON_BILL_DOMAIN_QUERY_RE.search(message))
+    bill_follow_up = (
+        any(term in prior_text for term in bill_terms)
+        and not non_creation_bill_intent
+        and not non_bill_domain_query
+        and bool(re.search(r"\b(?:ok|okay|yes|use|make it|set it|with|at|price|rupees?|rs)\b", message))
+        and not _ACK_ONLY_RE.match(message)
+        and not read_query_lead
+        and not is_question
+        and not non_create_bill_request
     )
     has_bill = any(term in message for term in bill_terms)
     has_bill_amount = bool(re.search(r"(?:₹\s*)?\d+(?:\.\d+)?", message))
     has_period_lookup = bool(re.search(r"\b(?:last|past|previous|this)\s+(?:\d+\s+)?(?:day|days|week|weeks|month|months|year|years)\b", message))
     if (
         "prepare_bill_from_current_message" in available
-        and ((has_bill and (bill_action or (has_bill_amount and not read_query_lead and not has_period_lookup))) or bill_follow_up)
+        and not non_create_bill_request
+        and not non_creation_bill_intent
+        and ((has_bill and (bill_action or (has_bill_amount and not read_query_lead and not has_period_lookup and not is_question))) or bill_follow_up)
     ):
         return "prepare_bill_from_current_message"
 
@@ -1001,8 +1042,14 @@ async def invoke_agent(
     context: dict[str, Any],
     *,
     allow_actions: bool = True,
+    platform_enabled: bool | None = None,
 ) -> dict[str, Any]:
-    if os.getenv("RETAIL_MIND_AGENT_ENABLED", "false").strip().lower() not in {"1", "true", "yes", "on"}:
+    is_enabled = (
+        bool(platform_enabled)
+        if platform_enabled is not None
+        else os.getenv("RETAIL_MIND_AGENT_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+    )
+    if not is_enabled:
         raise HTTPException(status_code=503, detail="The Retail Mind AI assistant is not enabled on this deployment.")
     result = await get_agent_graph().ainvoke(
         {

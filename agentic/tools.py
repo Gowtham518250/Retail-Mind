@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import inspect
 import json
 import os
 import re
@@ -462,12 +463,14 @@ async def _query_business_data(db: Session, context: dict, args: QueryBusinessDa
     raw_lang = str(context.get("language_code") or "en").strip().lower().split("-", 1)[0]
     language_code = raw_lang if raw_lang in VOICE_LANGUAGE_CODES else "en"
     try:
-        res = await ask_query(
+        res = ask_query(
             query=args.question,
             language_code=language_code,
             db=db,
             user_id=int(context["shop_id"]),
         )
+        if inspect.isawaitable(res):
+            res = await res
     except HTTPException as exc:
         return {
             "success": False,

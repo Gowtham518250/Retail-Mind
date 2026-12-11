@@ -45,7 +45,7 @@ def test_agent_voice_uses_catalog_blind_asr_and_preserves_detected_language(monk
         captured["assessment_catalog_names"] = catalog_names
         return SimpleNamespace(accepted=True, text=payload["text"])
 
-    async def fake_chat_turn(db, *, shop_id, message, conversation_id, language_code, allow_actions):
+    async def fake_chat_turn(db, *, shop_id, message, conversation_id, language_code, allow_actions, platform_enabled=None, **_kwargs):
         captured["chat"] = {
             "shop_id": shop_id,
             "message": message,

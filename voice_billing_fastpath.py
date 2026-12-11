@@ -74,16 +74,26 @@ def _tokenize(text: str) -> Optional[list[str]]:
         return None
     if re.search(r"\d,\d", text):  # "1,000" would be torn apart by the comma separator
         return None
+    # The token regex silently DROPS characters it does not know.  "-2 kg rice" became +2,
+    # "50%" became a price of 50 and "1/2" became two bare numbers, so bail to the LLM instead.
+    if re.search(r"[-%/½¼¾]", text):
+        return None
     return _TOKEN_RE.findall(text)
 
 
-def _merge_number_words(tokens: list[str]) -> list[str]:
-    """Turn English number words into digit tokens ("twenty five" -> "25")."""
+def _merge_number_words(tokens: list[str], protected: frozenset = frozenset()) -> list[str]:
+    """Turn English number words into digit tokens ("twenty five" -> "25").
+
+    Words that are part of a catalogue product name ("Five Star", "Seven Up") are left alone,
+    otherwise "give me five star" became quantity 5 of "star".
+    """
     out: list[str] = []
     i = 0
     while i < len(tokens):
         tok = tokens[i]
-        if tok in _TENS:
+        if tok in protected:
+            out.append(tok)
+        elif tok in _TENS:
             value = _TENS[tok]
             if i + 1 < len(tokens) and tokens[i + 1] in _ONES and 1 <= _ONES[tokens[i + 1]] <= 9:
                 value += _ONES[tokens[i + 1]]
@@ -220,7 +230,13 @@ def try_fast_parse(
     tokens = _tokenize(transcript)
     if not tokens:
         return None
-    segments = _split_segments(_merge_number_words(tokens))
+    protected = frozenset(
+        word
+        for product in candidates
+        for word in re.findall(r"[a-z]+", unicodedata.normalize("NFKC", name_of(product)).casefold())
+        if word in _ONES or word in _TENS
+    )
+    segments = _split_segments(_merge_number_words(tokens, protected))
     if not segments or len(segments) > MAX_SEGMENTS:
         return None
 

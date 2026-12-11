@@ -28,6 +28,12 @@ AI_PATHS = {
     "/api/agent/chat", "/api/agent/voice", "/api/agent/speech",
     "/api/inventory/voice-billing/parse",
     "/api/inventory/voice-billing/parse-audio",
+    "/api/inventory/upload/preview",
+    "/growth/marketing/generate",
+}
+AI_GET_PATHS = {
+    "/api/inventory/product-image-suggestions",
+    "/purchase-orders/reorder-recommendations",
 }
 
 # These handlers use the self-hosted IndicTrans2 service or cached templates,
@@ -68,6 +74,10 @@ _AI_BURST_LIMITS = {
     "/askquery/translate-batch": 15,
     "/askquery/translate-answer": 15,
     "/askquery/product-discovery": 6,
+    "/api/inventory/upload/preview": 6,
+    "/growth/marketing/generate": 6,
+    "/api/inventory/product-image-suggestions": 10,
+    "/purchase-orders/reorder-recommendations": 6,
     "/mcp": 10,
 }
 
@@ -142,7 +152,7 @@ def _try_reserve(db, shop_id: int, usage_date, limit: int):
 
 
 def _should_consume_quota(
-    path: str, status_code: int, *, provider_started: bool
+    path: str, status_code: int, *, provider_started: bool = False
 ) -> bool:
     """Consume accepted operations and provider calls known to have started."""
     status = int(status_code)
@@ -289,8 +299,10 @@ def _finalize_ai_quota_slot(shop_id: int, usage_date, *, consume: bool) -> None:
 class SubscriptionAIQuotaMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
         request_path = _normalize_ai_path(request.url.path)
-        is_mcp_post = request_path == "/mcp"
-        if request.method != "POST" or (request_path not in AI_PATHS and not is_mcp_post):
+        is_mcp_post = request.method == "POST" and request_path == "/mcp"
+        is_metered_post = request.method == "POST" and request_path in AI_PATHS
+        is_metered_get = request.method == "GET" and request_path in AI_GET_PATHS
+        if not (is_metered_post or is_metered_get or is_mcp_post):
             return await call_next(request)
 
         try:

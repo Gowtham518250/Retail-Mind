@@ -161,8 +161,14 @@ async def run_chat_turn(
     language_code: str = "auto",
     allow_actions: bool = True,
     http_request=None,
+    platform_enabled: bool | None = None,
 ) -> dict:
-    if os.getenv("RETAIL_MIND_AGENT_ENABLED", "false").strip().lower() not in {"1", "true", "yes", "on"}:
+    is_enabled = (
+        bool(platform_enabled)
+        if platform_enabled is not None
+        else os.getenv("RETAIL_MIND_AGENT_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+    )
+    if not is_enabled:
         raise HTTPException(status_code=503, detail="The Retail Mind AI assistant is not enabled on this deployment.")
     if not (os.getenv("GROQ_API_KEY") or "").strip():
         raise HTTPException(status_code=503, detail="The AI provider is not configured.")
@@ -215,6 +221,8 @@ async def run_chat_turn(
     # own short transactions and commit their audit/action records individually.
     db.rollback()
     language_code_normalized = str(language_code or "en").strip().lower().split("-", 1)[0]
+    if language_code_normalized == "or":
+        language_code_normalized = "od"
     language_names = {
         "en": "English", "te": "Telugu", "hi": "Hindi", "ta": "Tamil",
         "kn": "Kannada", "ml": "Malayalam", "bn": "Bengali",
@@ -267,7 +275,12 @@ async def run_chat_turn(
     db.commit()
 
     try:
-        result = await invoke_agent(messages, context, allow_actions=allow_actions)
+        result = await invoke_agent(
+            messages,
+            context,
+            allow_actions=allow_actions,
+            platform_enabled=is_enabled,
+        )
     except Exception as exc:
         # Record a visible failure turn without exposing provider diagnostics.
         # Tool code may have rolled the session back, so start a fresh transaction.

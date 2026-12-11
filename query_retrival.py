@@ -1,3 +1,4 @@
+import inspect
 import json
 import logging
 import re
@@ -4374,13 +4375,15 @@ async def ask_query_voice(
 
     # Reuse the ordinary query path: it translates this transcript with the
     # existing Groq text model and then executes the same guarded RAG/SQL query.
-    result = await ask_query(
+    result = ask_query(
         query=transcript,
         language_code=language_code,
         db=db,
         user_id=user_id,
         request=request,
     )
+    if inspect.isawaitable(result):
+        result = await result
     english_query = str(
         result.get("translated_query") or result.get("query") or transcript
     ).strip()

@@ -23,7 +23,9 @@ TEST_DATABASE_URL = "sqlite:///./test_inventory.db"
 engine = create_engine(TEST_DATABASE_URL, connect_args={"check_same_thread": False})
 TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
-# Create tables
+# Create tables. Start from a clean slate: the sqlite file persists between runs, and
+# leftover rows made every later run fail with "UNIQUE constraint failed: user_details.email".
+Base.metadata.drop_all(bind=engine)
 Base.metadata.create_all(bind=engine)
 
 # Override database dependency
@@ -41,7 +43,9 @@ client = TestClient(api)
 
 @pytest.fixture
 def db_session():
-    """Create a fresh database session for each test"""
+    """Create a fresh database session for each test (tables are rebuilt so fixtures never collide)."""
+    Base.metadata.drop_all(bind=engine)
+    Base.metadata.create_all(bind=engine)
     db = TestingSessionLocal()
     try:
         yield db
