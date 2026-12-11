@@ -1682,7 +1682,10 @@ def create_invoice(
         status="SENT",
         payment_status=PaymentStatus.UNPAID,
         payment_method=_normalize_invoice_payment_method(data.payment_method),
-        source="MANUAL_ENTRY",
+        # Preserve the origin of AI-confirmed invoices. The invoice list and
+        # downstream analytics can distinguish assistant-created bills from
+        # manually entered bills without excluding either from receivables.
+        source="AI_ASSISTANT" if ai_assistant_invoice else "MANUAL_ENTRY",
         notes=sanitize_input(
             (
                 (data.notes or "").strip()
@@ -1824,7 +1827,10 @@ def create_invoice(
         category="SALE",
         amount=data.paid_amount,
         reference_id=invoice_number,
-        description=f"Manual Invoice: {invoice_number}",
+        description=(
+            f"AI Assistant Invoice: {invoice_number}"
+            if ai_assistant_invoice else f"Manual Invoice: {invoice_number}"
+        ),
         tx_date=_invoice_event_timestamp(invoice),
     )
     db.add(tx)
@@ -1846,7 +1852,7 @@ def create_invoice(
                     else str(invoice.payment_status)
                 ),
                 "payment_method": invoice.payment_method,
-                "source": "MANUAL_ENTRY",
+                "source": invoice.source,
             })
         ]
         if prepared_line_items:
