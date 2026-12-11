@@ -39,7 +39,8 @@ class EmailNotification(Base):
     __tablename__ = "email_notifications"
     
     id = Column(Integer, primary_key=True)
-    user_id = Column(Integer, ForeignKey("user_details.id"), nullable=False)
+    user_id = Column(Integer, ForeignKey("user_details.id"), nullable=True)
+    customer_id = Column(Integer, ForeignKey("online_customers.id", ondelete="CASCADE"), nullable=True, index=True)
     recipient_email = Column(String(100), nullable=False)
     notification_type = Column(String(50), nullable=False)
     subject = Column(String(255), nullable=False)
@@ -273,18 +274,20 @@ class EmailNotificationService:
     def create_notification(
         cls,
         db: Session,
-        user_id: int,
+        user_id: Optional[int],
         recipient_email: str,
         notification_type: EmailNotificationType,
         subject: str,
         body: str,
         html_body: str = None,
-        send_immediately: bool = True
+        send_immediately: bool = True,
+        customer_id: Optional[int] = None
     ) -> EmailNotification:
         """Create and optionally send a notification"""
         
         notification = EmailNotification(
             user_id=user_id,
+            customer_id=customer_id,
             recipient_email=recipient_email,
             notification_type=notification_type,
             subject=subject,

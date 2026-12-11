@@ -10,6 +10,7 @@ Covers:
 """
 
 import math
+import base64
 import json
 import logging
 import secrets
@@ -18,7 +19,7 @@ import hmac
 import os
 import re
 from urllib.parse import quote
-from typing import Optional, List, Literal
+from typing import Any, Optional, List, Literal
 from datetime import datetime, timezone, timedelta, date
 from zoneinfo import ZoneInfo
 from decimal import Decimal
@@ -57,12 +58,45 @@ from security import (
     ROLE_CUSTOMER, ROLE_OWNER,
     check_login_lockout, record_login_failure, record_login_success,
     owner_only, customer_only, get_current_user, get_current_user_dict, sanitize_input,
-    check_rate_limit,
+    check_rate_limit, SECRET_KEY,
 )
 try:
     from email_notifications import EmailNotificationService
 except ImportError:
     EmailNotificationService = None
+
+
+def _delivery_otp_fernet():
+    """Build a stable Fernet key from the server secret, never from client data."""
+    from cryptography.fernet import Fernet
+    key_material = hashlib.sha256(
+        ("retail-mind:delivery-otp:v1:" + SECRET_KEY).encode("utf-8")
+    ).digest()
+    return Fernet(base64.urlsafe_b64encode(key_material))
+
+
+def _delivery_otp_hash(otp: str) -> str:
+    return hmac.new(
+        SECRET_KEY.encode("utf-8"),
+        ("delivery-otp:" + otp.strip()).encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _encrypt_delivery_otp(otp: str) -> str:
+    return _delivery_otp_fernet().encrypt(otp.encode("utf-8")).decode("ascii")
+
+
+def _decrypt_delivery_otp(ciphertext: Optional[str]) -> Optional[str]:
+    if not ciphertext:
+        return None
+    try:
+        return _delivery_otp_fernet().decrypt(ciphertext.encode("ascii")).decode("utf-8")
+    except Exception:
+        # Old challenges created before encrypted storage have no recoverable
+        # plaintext after migration and must be re-issued by the shop owner.
+        return None
+
 
 def get_active_discount(db: Session, shop_id: int, category: str) -> float:
     try:
@@ -501,7 +535,8 @@ class OrderItem(BaseModel):
 class PlaceOrder(BaseModel):
     shop_id: int
     items: List[OrderItem] = Field(..., min_length=1)
-    delivery_address: str = Field(..., min_length=5)
+    delivery_address: Optional[str] = Field(None, min_length=5, max_length=500)
+    fulfillment_method: Literal["DELIVERY", "PICKUP"] = "DELIVERY"
     idempotency_key: Optional[str] = Field(None, min_length=8, max_length=128)
     coupon_code: Optional[str] = Field(None, min_length=3, max_length=50)
     payment_method: Literal["COD", "UPI"] = "COD"
@@ -510,12 +545,13 @@ class GuestOrder(BaseModel):
     shop_id: int
     customer_name: str = Field(..., min_length=1, max_length=100)
     phone: str = Field(..., min_length=10, max_length=10, pattern=r"^\d{10}$")
-    delivery_address: str = Field(..., min_length=5, max_length=500)
+    delivery_address: Optional[str] = Field(None, min_length=5, max_length=500)
+    fulfillment_method: Literal["DELIVERY", "PICKUP"] = "DELIVERY"
     items: List[OrderItem] = Field(..., min_length=1, max_length=50)
     idempotency_key: Optional[str] = Field(None, min_length=8, max_length=128)
     coupon_code: Optional[str] = Field(None, min_length=3, max_length=50)
     payment_method: Literal["COD", "UPI"] = "COD"
-    firebase_id_token: Optional[str] = Field(None, description="Firebase Auth ID token for phone verification (optional)")
+    firebase_id_token: str = Field(..., min_length=1, description="Required Firebase Auth ID token proving ownership of the checkout phone number")
 class OwnerOrderAction(BaseModel):
     """Optional verification payload for owner order state changes."""
     customer_otp: Optional[str] = Field(
@@ -684,10 +720,16 @@ def register_customer(
     try:
         if EmailNotificationService and data.email:
             subject, body = EmailNotificationService.welcome_credentials_template(data.name, "[HIDDEN FOR SECURITY]", "Customer")
-            EmailNotificationService.send_email(
+            from email_notifications import EmailNotificationType
+            EmailNotificationService.create_notification(
+                db=db,
+                user_id=None,
+                customer_id=customer.id,
                 recipient_email=data.email,
+                notification_type=EmailNotificationType.CUSTOMER_REGISTRATION,
                 subject=subject,
                 body=body,
+                send_immediately=True,
             )
     except Exception as e:
         logger.warning("Failed to send welcome email (%s)", type(e).__name__)
@@ -1523,8 +1565,10 @@ def _compute_online_order_pricing(
     items_subtotal: float,
     payment_method: str,
     raw_coupon_code: Optional[str],
+    fulfillment_method: str = "DELIVERY",
 ) -> dict[str, Any]:
     """Shared order pricing & validation for logged-in and guest checkout."""
+
     online_setup_fee = round(float(getattr(profile, "online_setup_fee", 0) or 0), 2)
     min_order = round(float(getattr(profile, "online_min_order", 0) or 0), 2)
     delivery_fee = round(float(getattr(profile, "online_delivery_fee", 0) or 0), 2)
@@ -1538,8 +1582,13 @@ def _compute_online_order_pricing(
             status_code=400,
             detail=f"Minimum online order is ₹{min_order:.2f}. Add ₹{max(0.0, min_order - items_subtotal):.2f} more.",
         )
-    if not offer_delivery and not offer_pickup:
-        raise HTTPException(status_code=400, detail="This shop is not accepting online delivery or pickup orders.")
+    selected_fulfillment = str(fulfillment_method or "DELIVERY").strip().upper()
+    if selected_fulfillment not in {"DELIVERY", "PICKUP"}:
+        raise HTTPException(status_code=422, detail="Fulfillment must be DELIVERY or PICKUP.")
+    if selected_fulfillment == "DELIVERY" and not offer_delivery:
+        raise HTTPException(status_code=400, detail="This shop is not accepting delivery orders.")
+    if selected_fulfillment == "PICKUP" and not offer_pickup:
+        raise HTTPException(status_code=400, detail="This shop is not accepting pickup orders.")
     if not accept_cod and not accept_online:
         raise HTTPException(status_code=400, detail="This shop has no online payment method enabled.")
     selected_payment_method = (payment_method or "COD").upper()
@@ -1572,7 +1621,7 @@ def _compute_online_order_pricing(
             raise HTTPException(status_code=400, detail="Order does not meet the coupon requirements.")
         coupon.used_count = int(coupon.used_count or 0) + 1
 
-    delivery_charge = delivery_fee if offer_delivery else 0.0
+    delivery_charge = delivery_fee if selected_fulfillment == "DELIVERY" else 0.0
     total_amount = round(
         max(0.0, items_subtotal - discount_amount) + online_setup_fee + delivery_charge,
         2,
@@ -1584,6 +1633,9 @@ def _compute_online_order_pricing(
         "discount_amount": discount_amount,
         "coupon_code": coupon_code,
         "selected_payment_method": selected_payment_method,
+        "fulfillment_method": selected_fulfillment,
+        "accept_cod": accept_cod,
+        "accept_online": accept_online,
         "total_amount": total_amount,
     }
 
@@ -1630,6 +1682,7 @@ def place_order(
                 "payment_method": existing_order.payment_method or "COD",
                 "payment_status": existing_order.payment_status or "COD_DUE",
                 "payment_confirmation_source": existing_order.payment_confirmation_source,
+                "fulfillment_method": existing_order.fulfillment_method or "DELIVERY",
                 "duplicate": True,
             }
 
@@ -1682,7 +1735,12 @@ def place_order(
             "discount_pct": discount,
         })
 
-    delivery_address = sanitize_input(data.delivery_address, "delivery_address")
+    if data.fulfillment_method == "DELIVERY" and not (data.delivery_address and data.delivery_address.strip()):
+        raise HTTPException(status_code=422, detail="Delivery address is required for delivery orders.")
+    delivery_address = sanitize_input(
+        data.delivery_address or "Store pickup",
+        "delivery_address",
+    )
     pricing = _compute_online_order_pricing(
         db=db,
         shop_id=data.shop_id,
@@ -1690,6 +1748,7 @@ def place_order(
         items_subtotal=items_subtotal,
         payment_method=data.payment_method,
         raw_coupon_code=data.coupon_code,
+        fulfillment_method=data.fulfillment_method,
     )
     online_setup_fee = pricing["online_setup_fee"]
     min_order = pricing["min_order"]
@@ -1697,6 +1756,8 @@ def place_order(
     discount_amount = pricing["discount_amount"]
     coupon_code = pricing["coupon_code"]
     selected_payment_method = pricing["selected_payment_method"]
+    accept_cod = pricing["accept_cod"]
+    accept_online = pricing["accept_online"]
     total_amount = pricing["total_amount"]
 
     order = OnlineOrder(
@@ -1704,6 +1765,7 @@ def place_order(
         customer_id=customer_id,
         total_amount=total_amount,
         payment_method=selected_payment_method,
+        fulfillment_method=pricing["fulfillment_method"],
         payment_status="PENDING" if selected_payment_method == "UPI" else "COD_DUE",
         online_setup_fee=online_setup_fee,
         coupon_code=coupon_code,
@@ -1727,6 +1789,7 @@ def place_order(
                 "order_id": order.id,
                 "customer_id": customer_id,
                 "status": "PENDING",
+                "fulfillment_method": order.fulfillment_method or "DELIVERY",
                 "total_amount": float(total_amount),
             }),
             append_sync_event(db, {
@@ -1851,9 +1914,8 @@ def place_guest_order(
     """Place an online order as a guest (no auth required)"""
     logger.info("Received guest order: shop_id=%s items_count=%s", data.shop_id, len(data.items))
     
-    # If the client supplies a Firebase credential, it must be valid and
-    # belong to the submitted phone. Never fall back to an unverified identity
-    # after a token verification error.
+    # Guest checkout must prove ownership of the supplied phone before the
+    # API issues a bearer tracking credential or creates a guest account.
     if data.firebase_id_token:
         try:
             import firebase_admin
@@ -1910,6 +1972,7 @@ def place_guest_order(
                 profile = db.query(ShopProfile).filter(
                     ShopProfile.shop_id == data.shop_id
                 ).first()
+                from production_hardening_middleware import _tracking_token
                 return {
                     "message": "Guest order already placed.",
                     "order_id": existing_order.id,
@@ -1920,6 +1983,8 @@ def place_guest_order(
                     "payment_method": existing_order.payment_method or "COD",
                     "payment_status": existing_order.payment_status or "COD_DUE",
                     "payment_confirmation_source": existing_order.payment_confirmation_source,
+                    "fulfillment_method": existing_order.fulfillment_method or "DELIVERY",
+                    "tracking_token": _tracking_token(existing_order.id, data.phone.strip()),
                     "duplicate": True,
                 }
 
@@ -2006,6 +2071,13 @@ def place_guest_order(
             "discount_pct": discount,
         })
 
+    if data.fulfillment_method == "DELIVERY" and not (data.delivery_address and data.delivery_address.strip()):
+        raise HTTPException(status_code=422, detail="Delivery address is required for delivery orders.")
+    delivery_address = sanitize_input(
+        data.delivery_address or "Store pickup",
+        "address",
+    )
+
     # 4. Create Order (using shared pricing + minimum order + delivery fee logic)
     pricing = _compute_online_order_pricing(
         db=db,
@@ -2014,6 +2086,7 @@ def place_guest_order(
         items_subtotal=items_subtotal,
         payment_method=selected_payment_method,
         raw_coupon_code=data.coupon_code,
+        fulfillment_method=data.fulfillment_method,
     )
     online_setup_fee = pricing["online_setup_fee"]
     min_order = pricing["min_order"]
@@ -2026,11 +2099,12 @@ def place_guest_order(
         customer_id=customer_id,
         total_amount=total_amount,
         payment_method=selected_payment_method,
+        fulfillment_method=pricing["fulfillment_method"],
         payment_status="PENDING" if selected_payment_method == "UPI" else "COD_DUE",
         online_setup_fee=online_setup_fee,
         coupon_code=coupon_code,
         discount_amount=discount_amount,
-        delivery_address=sanitize_input(data.delivery_address, "address"),
+        delivery_address=delivery_address,
         items_json=json.dumps(order_items),
         order_status="PENDING",
         idempotency_key=idempotency_key,
@@ -2082,6 +2156,7 @@ def place_guest_order(
                     "payment_method": duplicate_order.payment_method or "COD",
                     "payment_status": duplicate_order.payment_status or "COD_DUE",
                     "payment_confirmation_source": duplicate_order.payment_confirmation_source,
+                    "fulfillment_method": duplicate_order.fulfillment_method or "DELIVERY",
                     "tracking_token": _tracking_token(duplicate_order.id, data.phone.strip()),
                     "duplicate": True,
                 }
@@ -2137,6 +2212,7 @@ def place_guest_order(
         "payment_method": order.payment_method,
         "payment_status": order.payment_status,
         "payment_confirmation_source": order.payment_confirmation_source,
+        "fulfillment_method": order.fulfillment_method or "DELIVERY",
         "tracking_token": _tracking_token(order.id, data.phone.strip()),
     }
 
@@ -2189,6 +2265,7 @@ def get_my_orders(
                 "online_setup_fee": float(getattr(o, "online_setup_fee", 0) or 0),
                 "total_amount": float(o.total_amount),
                 "delivery_address": o.delivery_address,
+                "fulfillment_method": o.fulfillment_method or "DELIVERY",
                 "items": json.loads(o.items_json),
                 "created_at": o.created_at,
                 "review": (
@@ -2344,6 +2421,19 @@ def track_order(
         .scalar()
         or f"Shop #{order.shop_id}"
     )
+    active_otp = None
+    if role == ROLE_CUSTOMER:
+        active_otp = (
+            db.query(OnlineOrderDeliveryOtp)
+            .filter(
+                OnlineOrderDeliveryOtp.order_id == order.id,
+                OnlineOrderDeliveryOtp.customer_id == uid,
+                OnlineOrderDeliveryOtp.used == False,
+                OnlineOrderDeliveryOtp.otp_expires_at > datetime.utcnow(),
+            )
+            .order_by(OnlineOrderDeliveryOtp.id.desc())
+            .first()
+        )
 
     return {
         "order_id": order.id,
@@ -2358,10 +2448,12 @@ def track_order(
         "total_steps": len(STATUS_STEPS),
         "total_amount": float(order.total_amount),
         "delivery_address": order.delivery_address,
+        "fulfillment_method": order.fulfillment_method or "DELIVERY",
         "items": json.loads(order.items_json),
         "customer_name": customer.user_name if customer else "Customer",
         "customer_phone": customer.phone if customer else "",
         "created_at": order.created_at,
+        "delivery_otp": _decrypt_delivery_otp(active_otp.otp_ciphertext) if active_otp else None,
     }
 
 
@@ -2418,9 +2510,10 @@ def guest_track_order(
         "total_steps": len(STATUS_STEPS),
         "total_amount": float(order.total_amount),
         "delivery_address": order.delivery_address,
+        "fulfillment_method": order.fulfillment_method or "DELIVERY",
         "items": json.loads(order.items_json),
         "created_at": order.created_at,
-        "delivery_otp": active_otp.otp_display if active_otp and active_otp.otp_display else None,
+        "delivery_otp": _decrypt_delivery_otp(active_otp.otp_ciphertext) if active_otp else None,
     }
 
 
@@ -2920,6 +3013,7 @@ def get_incoming_orders(
             "payment_status": order.payment_status or "COD_DUE",
             "payment_confirmation_source": order.payment_confirmation_source,
             "payment_reference": order.payment_reference,
+            "fulfillment_method": order.fulfillment_method or "DELIVERY",
             "total_amount": float(order.total_amount or 0),
             "delivery_address": order.delivery_address,
             "items": json.loads(order.items_json or "[]"),
@@ -3000,8 +3094,8 @@ def request_order_delivery_otp(
     challenge = OnlineOrderDeliveryOtp(
         order_id=order.id,
         customer_id=customer.id,
-        otp_hash=hashlib.sha256(otp.encode("utf-8")).hexdigest(),
-        otp_display=otp,
+        otp_hash=_delivery_otp_hash(otp),
+        otp_ciphertext=_encrypt_delivery_otp(otp),
         otp_expires_at=now + timedelta(minutes=10),
         otp_attempts=0,
         used=False,
@@ -3255,8 +3349,11 @@ def update_order_status(
                 detail="Too many incorrect OTP attempts. Send a new delivery OTP.",
             )
 
-        expected_hash = hashlib.sha256(customer_otp.strip().encode("utf-8")).hexdigest()
-        if challenge.otp_hash != expected_hash:
+        expected_hash = _delivery_otp_hash(customer_otp)
+        # Accept old SHA-256 challenges only until they expire; all newly
+        # issued challenges use a keyed HMAC to prevent offline brute forcing.
+        legacy_hash = hashlib.sha256(customer_otp.strip().encode("utf-8")).hexdigest()
+        if challenge.otp_hash not in {expected_hash, legacy_hash}:
             challenge.otp_attempts += 1
             attempts_left = max(0, 5 - challenge.otp_attempts)
             if challenge.otp_attempts >= 5:

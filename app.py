@@ -97,6 +97,7 @@ from inventory_reconciliation_service import router as inventory_reconcile_route
 from sales_restore_service import router as sales_restore_router
 from attendance import router as attendance_router
 from invoices_billing import router as invoices_router
+from legacy_bill_routes import router as legacy_bill_router
 from customers import router as customers_router, get_customers as customers_get_customers, CustomerResponse
 from shop_management import router as shop_management_router
 
@@ -602,6 +603,8 @@ api.include_router(inventory_reconcile_router, tags=["Inventory Reconciliation"]
 api.include_router(sales_restore_router, tags=["Sales Restoration"])
 api.include_router(attendance_router, tags=["Attendance Management"])
 api.include_router(invoices_router, tags=["Invoices & Billing"])
+# Legacy temporary QR-bill URLs return 410 instead of reviving in-memory storage.
+api.include_router(legacy_bill_router, prefix="/bill", tags=["Retired Bill API"])
 api.include_router(customers_router, tags=["Customer Management"])
 
 # Compatibility aliases for older Flutter clients. Keep the canonical routes

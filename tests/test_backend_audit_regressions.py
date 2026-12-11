@@ -45,13 +45,21 @@ def test_coupon_usage_is_locked_and_released_for_cancelled_orders():
     source = read_source("online_store.py")
     authenticated = function_block(source, '@router.post("/order")', '@router.post("/guest-order")')
     guest = function_block(source, '@router.post("/guest-order")', '@router.get("/my-orders")')
+    pricing = function_block(
+        source,
+        "def _compute_online_order_pricing(",
+        '@router.post("/order")',
+    )
     reverse = function_block(
         source,
         "def _release_online_order_coupon(",
         "# =====================\n# CUSTOMER AUTH SCHEMAS",
     )
-    assert ".with_for_update().first()" in authenticated
-    assert ".with_for_update().first()" in guest
+    # Coupon redemption is centralized in the shared pricing helper, so both
+    # checkout routes rely on the same row lock rather than duplicating queries.
+    assert ".with_for_update().first()" in pricing
+    assert "_compute_online_order_pricing(" in authenticated
+    assert "_compute_online_order_pricing(" in guest
     assert "coupon.used_count = current_count - 1" in reverse
     assert "_release_online_order_coupon(db, order, shop_id)" in reverse
 
