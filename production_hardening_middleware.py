@@ -23,7 +23,7 @@ _OWNER_ACTION_RE = re.compile(r"^/store/owner/orders/(\d+)/action$")
 
 
 def _tracking_token(order_id: int, phone: str) -> str:
-    message = f"guest-order:{order_id}:{phone.strip()}".encode("utf-8")
+    message = f"guest-order:v2:{order_id}:{phone.strip()}".encode("utf-8")
     return hmac.new(SECRET_KEY.encode("utf-8"), message, hashlib.sha256).hexdigest()
 
 
