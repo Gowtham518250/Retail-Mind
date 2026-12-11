@@ -131,6 +131,8 @@ def test_stale_reservation_window_exceeds_enforced_request_timeout():
 
 def test_ambiguous_provider_failures_consume_only_after_provider_started():
     assert quota._should_consume_quota("/askquery", 200, provider_started=False) is True
+    assert quota._should_consume_quota("/askquery", 400, provider_started=False) is False
+    assert quota._should_consume_quota("/askquery", 400, provider_started=True) is True
     assert quota._should_consume_quota("/askquery", 500, provider_started=False) is False
     assert quota._should_consume_quota("/askquery", 429, provider_started=False) is False
     assert quota._should_consume_quota("/askquery", 500, provider_started=True) is True
