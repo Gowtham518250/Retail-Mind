@@ -75,6 +75,14 @@ def _delivery_otp_fernet():
     return Fernet(base64.urlsafe_b64encode(key_material))
 
 
+def _delivery_otp_hash(otp: str) -> str:
+    return hmac.new(
+        SECRET_KEY.encode("utf-8"),
+        ("delivery-otp:" + otp.strip()).encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
 def _encrypt_delivery_otp(otp: str) -> str:
     return _delivery_otp_fernet().encrypt(otp.encode("utf-8")).decode("ascii")
 
@@ -712,12 +720,15 @@ def register_customer(
     try:
         if EmailNotificationService and data.email:
             subject, body = EmailNotificationService.welcome_credentials_template(data.name, "[HIDDEN FOR SECURITY]", "Customer")
+            from email_notifications import EmailNotificationType
             EmailNotificationService.create_notification(
                 db=db,
+                user_id=customer.id,
                 recipient_email=data.email,
+                notification_type=EmailNotificationType.CUSTOMER_REGISTRATION,
                 subject=subject,
                 body=body,
-                event_type="WELCOME",
+                send_immediately=True,
             )
     except Exception as e:
         logger.warning("Failed to send welcome email (%s)", type(e).__name__)
@@ -3074,7 +3085,7 @@ def request_order_delivery_otp(
     challenge = OnlineOrderDeliveryOtp(
         order_id=order.id,
         customer_id=customer.id,
-        otp_hash=hashlib.sha256(otp.encode("utf-8")).hexdigest(),
+        otp_hash=_delivery_otp_hash(otp),
         otp_ciphertext=_encrypt_delivery_otp(otp),
         otp_expires_at=now + timedelta(minutes=10),
         otp_attempts=0,
@@ -3329,8 +3340,11 @@ def update_order_status(
                 detail="Too many incorrect OTP attempts. Send a new delivery OTP.",
             )
 
-        expected_hash = hashlib.sha256(customer_otp.strip().encode("utf-8")).hexdigest()
-        if challenge.otp_hash != expected_hash:
+        expected_hash = _delivery_otp_hash(customer_otp)
+        # Accept old SHA-256 challenges only until they expire; all newly
+        # issued challenges use a keyed HMAC to prevent offline brute forcing.
+        legacy_hash = hashlib.sha256(customer_otp.strip().encode("utf-8")).hexdigest()
+        if challenge.otp_hash not in {expected_hash, legacy_hash}:
             challenge.otp_attempts += 1
             attempts_left = max(0, 5 - challenge.otp_attempts)
             if challenge.otp_attempts >= 5:
