@@ -1904,10 +1904,15 @@ class AgentMessage(Base):
     user_id = Column(Integer, ForeignKey("user_details.id", ondelete="CASCADE"), nullable=False, index=True)
     role = Column(String(20), nullable=False)
     content = Column(Text, nullable=False)
+    # A marker on assistant clarifications only; values are "bill" or "khata".
+    pending_intent = Column(String(20), nullable=True)
+    # Unique action key prevents confirmation/cancellation retries duplicating chat outcomes.
+    action_id = Column(String(36), nullable=True)
     created_at = Column(DateTime, nullable=False, server_default=func.now())
 
     __table_args__ = (
         Index("ix_agent_messages_conversation_created", "conversation_id", "created_at", "id"),
+        UniqueConstraint("action_id", name="uq_agent_messages_action_id"),
     )
 
 
