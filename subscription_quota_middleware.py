@@ -47,7 +47,7 @@ _PAID_PROVIDER_422_PATHS = {
     "/api/inventory/voice-billing/parse-audio",
 }
 
-_VALIDATION_FAILURE_STATUSES = {400, 401, 403, 404, 405, 409, 413, 415}
+_VALIDATION_FAILURE_STATUSES = {401, 403, 404, 405, 409, 413, 415}
 
 
 # Per-process burst guard complements the database-backed daily per-shop quota.
@@ -148,6 +148,10 @@ def _should_consume_quota(
     status = int(status_code)
     if 200 <= status < 400:
         return True
+    if status == 400:
+        # /askquery may return 400 after paid SQL generation/validation. Count
+        # it only when the route has already marked a Groq provider call.
+        return provider_started
     if status == 422:
         return path in _PAID_PROVIDER_422_PATHS and provider_started
     if status in _VALIDATION_FAILURE_STATUSES:
