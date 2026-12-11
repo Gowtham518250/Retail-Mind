@@ -310,6 +310,11 @@ class SubscriptionAIQuotaMiddleware(BaseHTTPMiddleware):
             return denied_response
         if usage_date is None:  # authenticated, burst-limited translation helper
             return await call_next(request)
+        if is_mcp_post:
+            # MCP tools can invoke paid query/translation providers from inside
+            # the ASGI mount. Treat the request as provider-backed for ambiguous
+            # failures; successful responses are charged regardless.
+            request.state.ai_provider_started = True
 
         async def finalize(consume: bool) -> None:
             await asyncio.shield(
