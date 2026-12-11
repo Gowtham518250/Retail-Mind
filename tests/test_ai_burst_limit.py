@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 from subscription_quota_middleware import _allow_ai_burst
 
 
