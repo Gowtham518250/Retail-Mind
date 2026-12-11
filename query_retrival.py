@@ -4236,8 +4236,8 @@ async def _read_voice_upload(audio: UploadFile) -> tuple[bytes, str, str]:
 
 @app.post("/askquery/transcribe")
 async def transcribe_ask_query_audio(
-    request: Request,
     audio: UploadFile = File(...),
+    request: Request = None,
     language_code: str = Form(...),
     user_id: int = Depends(check_current_user),
 ):
@@ -4248,6 +4248,7 @@ async def transcribe_ask_query_audio(
 
     content, filename, media_type = await _read_voice_upload(audio)
     if os.getenv("SARVAM_API_KEY"):
+        if request is not None and os.getenv("SARVAM_API_KEY"):
         request.state.ai_provider_started = True
     transcription = await run_in_threadpool(
         _transcribe_audio_with_sarvam,
@@ -4350,8 +4351,8 @@ async def translate_ask_query_answer(
 
 @app.post("/askquery/voice")
 async def ask_query_voice(
-    request: Request,
     audio: UploadFile = File(...),
+    request: Request = None,
     language_code: str = Form(...),
     db: Session = Depends(get_db),
     user_id: int = Depends(check_current_user),
@@ -4363,6 +4364,7 @@ async def ask_query_voice(
 
     content, filename, media_type = await _read_voice_upload(audio)
     if os.getenv("SARVAM_API_KEY"):
+        if request is not None and os.getenv("SARVAM_API_KEY"):
         request.state.ai_provider_started = True
     transcript = await run_in_threadpool(
         _transcribe_audio_with_sarvam,
@@ -4449,8 +4451,8 @@ def _product_discovery_distance_km(lat1: float, lon1: float, lat2: float, lon2: 
 
 @app.post("/askquery/product-discovery")
 async def ask_query_product_discovery(
-    request: Request,
     query: str = Form(...),
+    request: Request = None,
     language_code: str = Form("en"),
     latitude: float | None = Form(None),
     longitude: float | None = Form(None),
@@ -4540,7 +4542,8 @@ async def ask_query_product_discovery(
             return {"error": "The search provider is temporarily unavailable."}
 
     try:
-        request.state.ai_provider_started = True
+        if request is not None:
+            request.state.ai_provider_started = True
         async with httpx.AsyncClient(timeout=httpx.Timeout(12.0, connect=5.0)) as client:
             tasks = [provider_search(client, shopping_params)]
             if map_params is not None:
