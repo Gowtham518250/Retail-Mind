@@ -57,6 +57,16 @@ def _parse_conversation_id(value: Optional[str]) -> Optional[str]:
         raise ValueError("conversation_id must be a UUID") from exc
 
 
+def _parse_draft_id(value: str) -> str:
+    try:
+        parsed = _parse_conversation_id(value)
+        if not parsed:
+            raise ValueError("draft_id is required")
+        return parsed
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="draft_id must be a valid UUID.") from exc
+
+
 class AgentChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=3000)
     conversation_id: Optional[str] = None
@@ -895,9 +905,12 @@ def get_agent_draft(
     current_user: dict = Depends(owner_only),
     db: Session = Depends(get_db),
 ):
-    draft_id = _parse_conversation_id(draft_id)
-    from .drafts import get_persistent_draft
-    return {"draft": get_persistent_draft(db, shop_id=resolve_shop_id(current_user), draft_id=draft_id)}
+    draft_id = _parse_draft_id(draft_id)
+    from .drafts import DraftError, get_persistent_draft
+    try:
+        return {"draft": get_persistent_draft(db, shop_id=resolve_shop_id(current_user), draft_id=draft_id)}
+    except DraftError as exc:
+        raise HTTPException(status_code=422, detail={"message": exc.message, "field_errors": exc.field_errors}) from exc
 
 
 @router.patch("/drafts/{draft_id}")
@@ -908,7 +921,7 @@ def patch_agent_draft(
     current_user: dict = Depends(owner_only),
     db: Session = Depends(get_db),
 ):
-    draft_id = _parse_conversation_id(draft_id)
+    draft_id = _parse_draft_id(draft_id)
     from .drafts import DraftError, update_persistent_draft
     shop_id = resolve_shop_id(current_user)
     _require_agent_access(db, shop_id, "actions")
@@ -932,11 +945,14 @@ def validate_agent_draft(
     current_user: dict = Depends(owner_only),
     db: Session = Depends(get_db),
 ):
-    draft_id = _parse_conversation_id(draft_id)
-    from .drafts import validate_persistent_draft
+    draft_id = _parse_draft_id(draft_id)
+    from .drafts import DraftError, validate_persistent_draft
     shop_id = resolve_shop_id(current_user)
     _require_agent_access(db, shop_id, "actions")
-    return {"success": True, "draft": validate_persistent_draft(db, shop_id=shop_id, draft_id=draft_id)}
+    try:
+        return {"success": True, "draft": validate_persistent_draft(db, shop_id=shop_id, draft_id=draft_id)}
+    except DraftError as exc:
+        raise HTTPException(status_code=422, detail={"message": exc.message, "field_errors": exc.field_errors}) from exc
 
 
 @router.post("/drafts/{draft_id}/approve")
@@ -945,7 +961,7 @@ def approve_agent_draft(
     current_user: dict = Depends(owner_only),
     db: Session = Depends(get_db),
 ):
-    draft_id = _parse_conversation_id(draft_id)
+    draft_id = _parse_draft_id(draft_id)
     from .drafts import DraftError, approve_persistent_draft
     shop_id = resolve_shop_id(current_user)
     _require_agent_access(db, shop_id, "actions")
@@ -963,17 +979,20 @@ def execute_agent_draft(
     current_user: dict = Depends(owner_only),
     db: Session = Depends(get_db),
 ):
-    draft_id = _parse_conversation_id(draft_id)
-    from .drafts import execute_persistent_draft
+    draft_id = _parse_draft_id(draft_id)
+    from .drafts import DraftError, execute_persistent_draft
     shop_id = resolve_shop_id(current_user)
     _require_agent_access(db, shop_id, "actions")
-    return execute_persistent_draft(
-        db,
-        shop_id=shop_id,
-        current_user=current_user,
-        draft_id=draft_id,
-        idempotency_key=data.idempotency_key if data else None,
-    )
+    try:
+        return execute_persistent_draft(
+            db,
+            shop_id=shop_id,
+            current_user=current_user,
+            draft_id=draft_id,
+            idempotency_key=data.idempotency_key if data else None,
+        )
+    except DraftError as exc:
+        raise HTTPException(status_code=422, detail={"message": exc.message, "field_errors": exc.field_errors}) from exc
 
 
 @router.post("/drafts/{draft_id}/cancel")
@@ -982,6 +1001,9 @@ def cancel_agent_draft(
     current_user: dict = Depends(owner_only),
     db: Session = Depends(get_db),
 ):
-    draft_id = _parse_conversation_id(draft_id)
-    from .drafts import cancel_persistent_draft
-    return {"success": True, "draft": cancel_persistent_draft(db, shop_id=resolve_shop_id(current_user), draft_id=draft_id)}
+    draft_id = _parse_draft_id(draft_id)
+    from .drafts import DraftError, cancel_persistent_draft
+    try:
+        return {"success": True, "draft": cancel_persistent_draft(db, shop_id=resolve_shop_id(current_user), draft_id=draft_id)}
+    except DraftError as exc:
+        raise HTTPException(status_code=422, detail={"message": exc.message, "field_errors": exc.field_errors}) from exc

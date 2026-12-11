@@ -1510,18 +1510,35 @@ def validate_persistent_draft(db: Session, *, shop_id: int, draft_id: str) -> di
             merged_args["steps"] = row.steps
         rebuilt = builder(db, shop_id, merged_args)
         row.fields = rebuilt.get("fields") or []
+        row.items = rebuilt.get("items")
+        row.steps = rebuilt.get("steps")
         row.missing_fields = rebuilt.get("missing_fields") or []
         row.ambiguous_fields = rebuilt.get("ambiguous_fields") or []
         row.validation_errors = rebuilt.get("validation_errors") or []
 
     # Also run full server-side business rule validation via submit_draft (inside savepoint so nothing is committed yet)
-    if not row.missing_fields and not row.ambiguous_fields and not row.validation_errors and row.conversation_id:
+    if not row.missing_fields and not row.ambiguous_fields and not row.validation_errors:
         try:
             with db.begin_nested():
+                validation_conversation_id = row.conversation_id
+                if not validation_conversation_id:
+                    # Pending-action previews require a real conversation FK.
+                    # Create a temporary conversation inside the savepoint; the
+                    # deliberate rollback below removes it and the preview action.
+                    from models import AgentConversation
+
+                    validation_conversation_id = str(uuid.uuid4())
+                    db.add(AgentConversation(
+                        id=validation_conversation_id,
+                        user_id=int(shop_id),
+                        title=str(row.title or "Draft validation")[:160],
+                    ))
+                    db.flush()
+
                 submit_draft(
                     db,
                     shop_id,
-                    row.conversation_id,
+                    validation_conversation_id,
                     row.draft_type,
                     merged,
                     items=row.items,
