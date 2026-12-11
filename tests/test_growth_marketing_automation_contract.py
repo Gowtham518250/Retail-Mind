@@ -20,6 +20,7 @@ from growth_suite import (
     update_marketing_automation_settings,
 )
 from growth_marketing_automation import (
+    _build_auto_copy,
     enqueue_product_created_trigger,
     process_pending_marketing_triggers,
 )
@@ -193,3 +194,129 @@ def test_owner_approval_is_not_social_publishing():
     approve_source = inspect.getsource(approve_marketing_campaign)
     assert 'campaign.status = "APPROVED"' in approve_source
     assert "publish" not in approve_source.lower()
+
+
+def _marketing_worker_test_profile():
+    return SimpleNamespace(
+        shop_name="Local Shop",
+        address_line1="",
+        address_line2="",
+        address="",
+        location="",
+        city="",
+        state="",
+        postal_code="",
+        phone="",
+        website="",
+        logo_url="",
+    )
+
+
+def test_background_marketing_uses_template_without_daily_quota(monkeypatch):
+    import growth_suite
+    import subscription_quota_middleware as quota
+
+    monkeypatch.setenv("GROQ_API_KEY", "configured-for-test")
+    calls = []
+    monkeypatch.setattr(
+        quota,
+        "_reserve_background_ai_quota_slot",
+        lambda shop_id, path: (
+            calls.append((shop_id, path))
+            or (None, None, {"code": "AI_QUERY_LIMIT_REACHED"})
+        ),
+    )
+
+    def unexpected_provider_call(*_args, **_kwargs):
+        raise AssertionError("Groq must not be called when quota is unavailable")
+
+    monkeypatch.setattr(growth_suite, "_generate_growth_copy_with_groq", unexpected_provider_call)
+
+    headline, caption = _build_auto_copy(
+        _marketing_worker_test_profile(),
+        None,
+        "en",
+        "new_product",
+        shop_id=42,
+    )
+
+    assert calls == [(42, "/growth/marketing/automation")]
+    assert headline == "Discover our new product"
+    assert "Review this draft" in caption
+
+
+def test_background_marketing_consumes_reserved_quota_even_if_provider_fails(monkeypatch):
+    import growth_suite
+    import subscription_quota_middleware as quota
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    monkeypatch.setenv("GROQ_API_KEY", "configured-for-test")
+    usage_date = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    reservation_calls = []
+    finalization_calls = []
+
+    monkeypatch.setattr(
+        quota,
+        "_reserve_background_ai_quota_slot",
+        lambda shop_id, path: (
+            reservation_calls.append((shop_id, path))
+            or (shop_id, usage_date, None)
+        ),
+    )
+    monkeypatch.setattr(
+        quota,
+        "_finalize_ai_quota_slot",
+        lambda shop_id, day, *, consume: finalization_calls.append(
+            (shop_id, day, consume)
+        ),
+    )
+    monkeypatch.setattr(
+        growth_suite,
+        "_generate_growth_copy_with_groq",
+        lambda _context, _language: None,
+    )
+
+    headline, caption = _build_auto_copy(
+        _marketing_worker_test_profile(),
+        None,
+        "en",
+        "weekly",
+        shop_id=42,
+    )
+
+    assert reservation_calls == [(42, "/growth/marketing/automation")]
+    assert finalization_calls == [(42, usage_date, True)]
+    assert headline == "This week's shop highlights"
+    assert "Review this draft" in caption
+
+
+def test_background_marketing_does_not_attempt_paid_generation_without_shop_scope(monkeypatch):
+    import growth_suite
+    import subscription_quota_middleware as quota
+
+    monkeypatch.setenv("GROQ_API_KEY", "configured-for-test")
+    calls = []
+    monkeypatch.setattr(
+        quota,
+        "_reserve_background_ai_quota_slot",
+        lambda *args, **kwargs: calls.append((args, kwargs)),
+    )
+    monkeypatch.setattr(
+        growth_suite,
+        "_generate_growth_copy_with_groq",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("Provider call must have a tenant quota reservation")
+        ),
+    )
+
+    headline, caption = _build_auto_copy(
+        _marketing_worker_test_profile(),
+        None,
+        "en",
+        "new_product",
+    )
+
+    assert calls == []
+    assert headline == "Discover our new product"
+    assert "Review this draft" in caption
