@@ -165,6 +165,7 @@ async def run_chat_turn(
     conversation_id: str | None = None,
     language_code: str = "auto",
     allow_actions: bool = True,
+    http_request=None,
 ) -> dict:
     if os.getenv("RETAIL_MIND_AGENT_ENABLED", "false").strip().lower() not in {"1", "true", "yes", "on"}:
         raise HTTPException(status_code=503, detail="The Retail Mind AI assistant is not enabled on this deployment.")
@@ -252,6 +253,7 @@ async def run_chat_turn(
         "allow_actions": bool(allow_actions),
         "recent_user_messages": recent_user_messages[-5:],
         "continuation_intent": continuation_intent,
+        "http_request": http_request,
     }
 
     # Persist the incoming owner message before the external LLM call. If the
