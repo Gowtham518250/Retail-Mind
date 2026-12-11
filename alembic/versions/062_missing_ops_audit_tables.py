@@ -102,13 +102,10 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    bind = op.get_bind()
-    inspector = sa.inspect(bind)
-    tables = set(inspector.get_table_names())
-    if "online_order_delivery_otps" in tables:
-        cols = {c["name"] for c in inspector.get_columns("online_order_delivery_otps")}
-        if "otp_display" in cols:
-            op.drop_column("online_order_delivery_otps", "otp_display")
-    for tbl in ("backup_records", "email_notifications", "processed_operations", "client_log_batches", "audit_logs"):
-        if tbl in tables:
-            op.drop_table(tbl)
+    # This migration creates operational/audit tables conditionally because
+    # some deployments already had them before Alembic tracked them. A safe
+    # downgrade cannot distinguish pre-existing tables from tables created
+    # here, so preserve all data-bearing objects rather than dropping them.
+    # The next migration owns any new columns it adds and is also deliberately
+    # non-destructive on downgrade.
+    return
