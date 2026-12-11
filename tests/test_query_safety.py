@@ -100,3 +100,50 @@ def test_product_catalog_queries_must_exclude_archived_products():
     )
     assert not valid
     assert reason == "inactive_products_not_excluded"
+
+def test_rejects_postgres_server_file_and_large_object_functions():
+    blocked_functions = (
+        "pg_ls_dir('/tmp')",
+        "pg_read_binary_file('/etc/passwd')",
+        "pg_stat_file('/etc/passwd')",
+        "pg_catalog.lo_get(1)",
+        "dblink_exec('remote_conn', 'SELECT 1')",
+        "pg_stat_reset_shared('bgwriter')",
+        "pg_switch_wal()",
+    )
+    for expression in blocked_functions:
+        sql = (
+            f"SELECT {expression} FROM invoices i "
+            "WHERE i.user_id = :user_id"
+        )
+        assert validate_read_only_tenant_sql(sql, CATALOG) == (
+            False,
+            "unsafe_function",
+        )
+
+
+def test_rejects_postgres_session_and_cross_session_side_effect_functions():
+    blocked_expressions = (
+        "set_config('search_path', 'public', true)",
+        "pg_notify('retail_mind', 'unexpected')",
+        "pg_advisory_xact_lock(42)",
+        "pg_logical_emit_message(true, 'retail_mind', 'unexpected')",
+    )
+    for expression in blocked_expressions:
+        sql = (
+            f"SELECT {expression} FROM invoices i "
+            "WHERE i.user_id = :user_id"
+        )
+        assert validate_read_only_tenant_sql(sql, CATALOG) == (
+            False,
+            "unsafe_function",
+        )
+
+
+def test_safe_aggregate_and_date_functions_remain_allowed():
+    sql = (
+        "SELECT COALESCE(SUM(i.total_amount), 0) AS total, "
+        "DATE_TRUNC('day', MAX(i.created_at)) AS latest_day "
+        "FROM invoices i WHERE i.user_id = :user_id"
+    )
+    assert validate_read_only_tenant_sql(sql, CATALOG) == (True, "ok")

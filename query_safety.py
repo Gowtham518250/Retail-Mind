@@ -67,6 +67,33 @@ _INDIRECT_TENANT_RELATIONS: dict[str, tuple[tuple[str, str, str], ...]] = {
 _GLOBAL_TABLES = {"festival_events"}
 _EXTRA_CATALOG_TABLES = {"products", "product_batches", "stock_movements"}
 
+# AI-generated SQL is read-only at the statement level, but SELECT can still
+# invoke PostgreSQL functions that read server files, access large objects,
+# alter session settings, notify other sessions, or mutate server state.
+# Keep these functions outside the query surface even when the query is
+# otherwise tenant-scoped. Match schema-qualified calls as well.
+_UNSAFE_FUNCTION_PATTERN = re.compile(
+    r"\b(?:"
+    r"pg_sleep|pg_terminate_backend|pg_cancel_backend|"
+    r"pg_read_file|pg_read_binary_file|pg_write_file|pg_stat_file|"
+    r"pg_ls_dir|pg_ls_logdir|pg_ls_waldir|pg_ls_archive_statusdir|pg_ls_tmpdir|"
+    r"lo_import|lo_export|lo_create|lo_get|lo_put|lo_unlink|"
+    r"nextval|setval|"
+    r"pg_advisory_(?:xact_)?(?:lock|unlock)(?:_shared|_all)?|"
+    r"pg_try_advisory_(?:xact_)?lock(?:_shared)?|"
+    r"pg_reload_conf|pg_rotate_logfile|pg_log_backend_memory_contexts|"
+    r"pg_notify|pg_logical_emit_message|"
+    r"pg_logical_slot_(?:get|peek)_(?:binary_)?changes|"
+    r"pg_create_(?:logical|physical)_replication_slot|"
+    r"pg_drop_replication_slot|pg_replication_slot_advance|"
+    r"pg_replication_origin_(?:create|drop|advance|session_setup|session_reset)|"
+    r"pg_stat_reset(?:_shared|_single_table_counters|_single_function_counters)?|"
+    r"pg_create_restore_point|pg_switch_wal|pg_promote|"
+    r"set_config|dblink(?:_[a-z_]+)?"
+    r")\s*\(",
+    re.IGNORECASE,
+)
+
 
 def _column_is_tenant_parameter(
     node: Any,
@@ -280,10 +307,7 @@ def validate_read_only_tenant_sql(
         candidate, re.IGNORECASE,
     ):
         return False, "write_or_admin_keyword"
-    if re.search(
-        r"\b(pg_sleep|pg_terminate_backend|pg_cancel_backend|dblink|lo_import|lo_export|pg_read_file|pg_write_file|nextval|setval|pg_advisory_lock)\s*\(",
-        candidate, re.IGNORECASE,
-    ):
+    if _UNSAFE_FUNCTION_PATTERN.search(candidate):
         return False, "unsafe_function"
     if re.search(r"\bFOR\s+(?:UPDATE|SHARE)\b", candidate, re.IGNORECASE):
         return False, "locking_select"
