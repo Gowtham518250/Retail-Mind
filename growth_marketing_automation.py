@@ -4,9 +4,13 @@ This worker creates private drafts only. It never publishes to social networks.
 """
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import logging
+import os
 import re
 
 from sqlalchemy import func
+
+logger = logging.getLogger(__name__)
 
 from models import (
     GrowthMarketingAutomationSettings,
@@ -138,7 +142,14 @@ def _queue_due_weekly_triggers(db, now: datetime) -> int:
     return created
 
 
-def _build_auto_copy(profile: ShopProfile, product: Product | None, language: str, trigger_type: str) -> tuple[str, str]:
+def _build_auto_copy(
+    profile: ShopProfile,
+    product: Product | None,
+    language: str,
+    trigger_type: str,
+    *,
+    shop_id: int | None = None,
+) -> tuple[str, str]:
     shop_name = str(profile.shop_name or 'Our shop').strip()
     if trigger_type == 'weekly':
         headline = {
@@ -163,15 +174,52 @@ def _build_auto_copy(profile: ShopProfile, product: Product | None, language: st
         'goal': 'new_product' if trigger_type == 'new_product' else 'nearby',
         'offer_provided_by_owner': '',
     }
-    # Use Groq when it is configured; deterministic templates remain the fallback.
-    try:
-        from growth_suite import _generate_growth_copy_with_groq
+    # Background jobs have no HTTP request context, so they must reserve
+    # the same tenant daily AI quota explicitly before calling the paid provider.
+    # When quota is exhausted or cannot be verified, keep the free local draft
+    # path rather than generating an unmetered Groq request.
+    if shop_id is not None and (os.getenv("GROQ_API_KEY") or "").strip():
+        reserved_shop_id = None
+        usage_date = None
+        try:
+            from subscription_quota_middleware import (
+                _finalize_ai_quota_slot,
+                _reserve_background_ai_quota_slot,
+            )
+            reserved_shop_id, usage_date, denied = _reserve_background_ai_quota_slot(
+                shop_id,
+                "/growth/marketing/automation",
+            )
+            if denied is None and reserved_shop_id is not None and usage_date is not None:
+                try:
+                    from growth_suite import _generate_growth_copy_with_groq
 
-        generated = _generate_growth_copy_with_groq(context, language)
-        if generated and generated.get('headline') and generated.get('caption'):
-            return str(generated['headline'])[:120], str(generated['caption'])[:1200]
-    except Exception:
-        pass
+                    generated = _generate_growth_copy_with_groq(context, language)
+                finally:
+                    # The call may have reached Groq even when the generator
+                    # returns None after a provider error, so charge the reserved
+                    # attempt rather than incorrectly releasing a potentially
+                    # billable request.
+                    _finalize_ai_quota_slot(
+                        reserved_shop_id,
+                        usage_date,
+                        consume=True,
+                    )
+                if generated and generated.get('headline') and generated.get('caption'):
+                    return str(generated['headline'])[:120], str(generated['caption'])[:1200]
+            else:
+                logger.info(
+                    "Automated marketing used local template shop_id=%s reason=%s",
+                    shop_id,
+                    (denied or {}).get("code", "quota_not_reserved"),
+                )
+        except Exception:
+            # Fail closed: provider generation is skipped whenever quota could
+            # not be safely reserved or finalized.
+            logger.exception(
+                "Automated marketing AI generation failed closed shop_id=%s",
+                shop_id,
+            )
 
     lines = [shop_name, headline]
     if product is not None:
@@ -276,7 +324,11 @@ def process_pending_marketing_triggers(db, limit: int = 50) -> dict:
         ).first()
         if existing is None:
             headline, caption = _build_auto_copy(
-                profile, product, settings.language or "en", trigger.trigger_type
+                profile,
+                product,
+                settings.language or "en",
+                trigger.trigger_type,
+                shop_id=int(trigger.shop_id),
             )
             snapshot = _shop_snapshot(profile)
             product_price = Decimal(str(product.unit_price)) if product is not None and product.unit_price is not None else None

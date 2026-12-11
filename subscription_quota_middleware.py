@@ -76,6 +76,7 @@ _AI_BURST_LIMITS = {
     "/askquery/product-discovery": 6,
     "/api/inventory/upload/preview": 6,
     "/growth/marketing/generate": 6,
+    "/growth/marketing/automation": 3,
     "/api/inventory/product-image-suggestions": 10,
     "/purchase-orders/reorder-recommendations": 6,
     "/mcp": 10,
@@ -265,6 +266,93 @@ def _reserve_ai_quota_slot(auth: str, path: str):
     except Exception:
         db.rollback()
         raise
+    finally:
+        db.close()
+
+
+def _reserve_background_ai_quota_slot(shop_id: int, path: str):
+    """Reserve daily AI capacity for a trusted, server-side background job.
+
+    Background workers do not have a caller bearer token, but must use the same
+    per-shop subscription entitlement, burst guard, and atomic daily reservation
+    as HTTP AI requests. Unknown paths and database errors fail closed.
+    """
+    try:
+        resolved_shop_id = int(shop_id)
+    except (TypeError, ValueError):
+        return None, None, {"code": "AI_QUOTA_INVALID_SHOP"}
+
+    if resolved_shop_id <= 0 or path != "/growth/marketing/automation":
+        return None, None, {"code": "AI_QUOTA_INVALID_SCOPE"}
+
+    db = sessionLocal()
+    try:
+        # Burst rejection must happen before entitlement lookups or quota SQL.
+        if not _allow_ai_burst(resolved_shop_id, path):
+            return None, None, {"code": "AI_BURST_LIMIT"}
+
+        usage_date = datetime.now(BUSINESS_TZ).date()
+        business_default = get_business_default_entitlement(db, resolved_shop_id)
+        if business_default:
+            limit = int(business_default["daily_ai_query_limit"])
+        else:
+            plan = db.execute(text("""
+                SELECT p.daily_ai_query_limit
+                FROM rm_shop_subscriptions s
+                JOIN rm_subscription_plans p ON p.plan_code=s.plan_code
+                WHERE s.shop_id=:shop
+                  AND ((s.status='ACTIVE' AND (s.current_period_end IS NULL OR s.current_period_end >= NOW()))
+                    OR (s.status='GRACE_PERIOD' AND s.current_period_end IS NOT NULL AND s.grace_period_end >= NOW()))
+                ORDER BY s.created_at DESC LIMIT 1
+            """), {"shop": resolved_shop_id}).first()
+            limit = int(plan[0]) if plan else 0
+
+        reservation = None
+        if limit > 0:
+            reservation = _try_reserve(db, resolved_shop_id, usage_date, limit)
+            if not reservation:
+                released = db.execute(text("""
+                    UPDATE rm_ai_daily_usage
+                    SET used_count=used_count+reserved_count,
+                        reserved_count=0, updated_at=NOW()
+                    WHERE shop_id=:shop AND usage_date=:day AND reserved_count>0
+                      AND updated_at < NOW() - make_interval(secs => :stale)
+                    RETURNING shop_id
+                """), {
+                    "shop": resolved_shop_id,
+                    "day": usage_date,
+                    "stale": _STALE_RESERVATION_SECONDS,
+                }).first()
+                if released:
+                    logger.warning(
+                        "Recovered stale background AI quota reservations as consumed shop=%s",
+                        resolved_shop_id,
+                    )
+                    reservation = _try_reserve(db, resolved_shop_id, usage_date, limit)
+
+        if not reservation:
+            db.commit()
+            logger.info(
+                "BACKGROUND_AI_QUOTA_DENIED shop_id=%s path=%s daily_limit=%s",
+                resolved_shop_id,
+                path,
+                limit,
+            )
+            return None, None, {
+                "code": "AI_QUERY_LIMIT_REACHED",
+                "daily_limit": limit,
+            }
+
+        db.commit()
+        return resolved_shop_id, usage_date, None
+    except Exception:
+        db.rollback()
+        logger.exception(
+            "Background AI quota reservation failed closed shop_id=%s path=%s",
+            resolved_shop_id,
+            path,
+        )
+        return None, None, {"code": "AI_QUOTA_UNAVAILABLE"}
     finally:
         db.close()
 
