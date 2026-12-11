@@ -66,6 +66,17 @@ def test_new_stock_or_attendance_operation_breaks_bill_continuation():
     assert _continuation_interrupted("రవి హాజరు పెట్టు")
     assert _forced_action_tool(_state("రవి హాజరు పెట్టు", "bill")) is None
 
+def test_product_price_edit_interrupts_pending_bill_or_khata():
+    for message in (
+        "update rice price to 100",
+        "set the product rate to 80",
+        "update rice ధర 100",
+    ):
+        assert _continuation_interrupted(message)
+        assert _forced_action_tool(_state(message, "bill")) is None
+        assert _forced_action_tool(_state(message, "khata")) is None
+
+
 def test_new_bill_or_khata_request_replaces_opposite_pending_intent():
     assert _forced_action_tool(_state("create a bill for rice", "khata")) == "prepare_bill_from_current_message"
     assert _forced_action_tool(_state("add ₹500 to Khata for Ravi", "bill")) == "prepare_khata_ledger_movement"
