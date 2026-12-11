@@ -238,7 +238,10 @@ async def _translate_tool_clarification(message: str, language_code: Any) -> str
 
 
 _CONTINUATION_READ_QUERY = re.compile(
-    r"^(?:how\b|what\b|where\b|when\b|why\b|explain\b|steps\b|show\b|list\b|"
+    r"^(?:(?:(?:can|could|would) you|please|kindly)\s+"
+    r"(?:please\s+)?(?:show|list|get|find|check|view|search|count|total|"
+    r"summari[sz]e|compare|report|tell|explain)\b|"
+    r"how\b|what\b|where\b|when\b|why\b|explain\b|steps\b|show\b|list\b|"
     r"get\b|find\b|check\b|view\b|search\b|count\b|total\b|summari[sz]e\b|"
     r"summary\b|compare\b|report\b|tell\b|how to\b|how do i\b|how can i\b|what is\b|"
     r"दिखाओ|दिखाइए|बताओ|बताइए|कितना|क्या|कैसे|आज की बिक्री|"
@@ -249,7 +252,7 @@ _CONTINUATION_READ_QUERY = re.compile(
     r"দেখাও|দেখান|কত|কী|কিভাবে|আজকের বিক্রি|"
     r"બતાવો|કેટલું|શું|કેવી રીતે|આજનું વેચાણ|"
     r"ਦਿਖਾਓ|ਕਿੰਨਾ|ਕੀ|ਕਿਵੇਂ|ਅੱਜ ਦੀ ਵਿਕਰੀ|"
-    r"ଦେଖାଅ|କେତେ|କଣ|କିପରି|ଆଜିର ବିକ୍ରି)(?:\s|$)",
+    r"ଦେଖାଅ|କେତେ|କଣ|କିପରି|ଆଜିର ବିକ୍ରி)(?:\s|$)",
     re.IGNORECASE,
 )
 
@@ -296,7 +299,7 @@ def _continuation_interrupted(user_text: str) -> bool:
     if not message:
         return True
     if re.match(
-        r"^(?:cancel\b|stop\b|never mind\b|forget it\b|leave it\b|"
+        r"^(?:(?:please|kindly)\s+)?(?:cancel\b|stop\b|never mind\b|forget it\b|leave it\b|"
         r"don't\b|do not\b|no need\b|skip\b)",
         message,
         re.IGNORECASE,
