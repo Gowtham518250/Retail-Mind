@@ -1188,6 +1188,7 @@ def _confirm_agent_action_inner(
     current_user: dict,
     action_id: str,
     supplied_preview_hash: str,
+    worker_pin: str | None = None,
 ) -> dict:
     action_type = db.query(AgentPendingAction.action_type).filter(
         AgentPendingAction.id == action_id,
@@ -1218,6 +1219,7 @@ def _confirm_agent_action_inner(
             shop_id=shop_id,
             action_id=action_id,
             supplied_preview_hash=supplied_preview_hash,
+            worker_pin=worker_pin,
         )
     if action_type == "INVENTORY_STOCK_MOVEMENT":
         from .inventory_actions import confirm_inventory_stock_movement
@@ -1238,6 +1240,12 @@ def _confirm_agent_action_inner(
     if action_type == "CANCEL_INVOICE":
         from .business_actions import confirm_invoice_cancellation
         return confirm_invoice_cancellation(db, shop_id=shop_id, action_id=action_id, supplied_preview_hash=supplied_preview_hash)
+    if action_type == "CREATE_WORKER":
+        from .business_actions import confirm_create_worker
+        return confirm_create_worker(
+            db, shop_id=shop_id, action_id=action_id,
+            supplied_preview_hash=supplied_preview_hash,
+        )
     if action_type == "CREATE_PRODUCT":
         from .business_actions import confirm_create_product
         return confirm_create_product(db, shop_id=shop_id, action_id=action_id, supplied_preview_hash=supplied_preview_hash)
@@ -1313,6 +1321,7 @@ def confirm_agent_action(
     current_user: dict,
     action_id: str,
     supplied_preview_hash: str,
+    worker_pin: str | None = None,
 ) -> dict:
     result = _confirm_agent_action_inner(
         db,
@@ -1320,6 +1329,7 @@ def confirm_agent_action(
         current_user=current_user,
         action_id=action_id,
         supplied_preview_hash=supplied_preview_hash,
+        worker_pin=worker_pin,
     )
     invoice = ""
     if isinstance(result, dict):

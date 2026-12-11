@@ -30,6 +30,7 @@ from models import (
     ShopExpense,
     StockMovementType,
     UniversalTransaction,
+    Worker,
 )
 from stock_service import StockService
 
@@ -863,6 +864,131 @@ def confirm_create_customer(
         "customer_name": customer.customer_name,
         "phone": customer.phone,
         "message": f"Added customer '{customer.customer_name}' ({customer.phone}).",
+    }
+    return _finish_action(db, action, result)
+
+
+def prepare_create_worker(
+    db: Session,
+    *,
+    shop_id: int,
+    conversation_id: str,
+    request_text: str,
+    name: str,
+    salary: Any,
+    phone: str | None = None,
+    address: str | None = None,
+    assigned_work: str | None = None,
+    position: str | None = "Staff",
+) -> dict:
+    """Prepare a shop-scoped, owner-confirmed staff creation preview."""
+    clean_name = _clean_text(name, 100)
+    if not clean_name or len(clean_name) < 2 or re.search(r"\d", clean_name):
+        raise ValueError("Enter a valid worker name without numbers")
+    raw_phone = _clean_text(phone, 20)
+    normalized_phone = _normalize_phone(raw_phone) if raw_phone else None
+    if raw_phone and not normalized_phone:
+        raise ValueError("Enter a valid 10-digit worker mobile number starting with 6-9")
+    if salary is None or str(salary).strip() == "":
+        raise ValueError("Enter the worker's monthly salary")
+    monthly_salary = _money(salary, allow_zero=True)
+    if monthly_salary > Decimal("99999999.99"):
+        raise ValueError("Monthly salary exceeds the supported worker salary range")
+    clean_position = _clean_text(position, 100) or "Staff"
+    clean_work = _clean_text(assigned_work, 200)
+    clean_address = _clean_text(address, 250)
+
+    if normalized_phone:
+        duplicate = db.query(Worker).filter(
+            Worker.shopkeeper_id == int(shop_id), Worker.phone == normalized_phone,
+            func.lower(Worker.status) == "active",
+        ).first()
+    else:
+        duplicate = db.query(Worker).filter(
+            Worker.shopkeeper_id == int(shop_id),
+            func.lower(func.trim(Worker.name)) == clean_name.casefold(),
+            func.lower(Worker.status) == "active",
+        ).first()
+    if duplicate is not None:
+        raise ValueError(
+            f"An active worker named '{duplicate.name}' or with this phone already exists. "
+            "Open Worker Management to update the existing record, or provide a distinct phone number for a different person."
+        )
+
+    payload = {
+        "name": clean_name, "salary": str(monthly_salary),
+        "phone": normalized_phone, "address": clean_address,
+        "assigned_work": clean_work, "position": clean_position,
+    }
+    preview = {
+        "operation": "CREATE_WORKER",
+        "worker_name": clean_name,
+        "salary_monthly": float(monthly_salary),
+        "position": clean_position,
+        "assigned_work": clean_work,
+        "phone_last4": normalized_phone[-4:] if normalized_phone else None,
+        "confirmation_required": True,
+        "warning": (
+            "This creates an active worker record after confirmation. "
+            "No attendance PIN is generated; set the worker PIN in Worker Management."
+        ),
+    }
+    return _persist_pending_action(
+        db, shop_id=shop_id, conversation_id=conversation_id,
+        action_type="CREATE_WORKER", request_text=request_text,
+        preview=preview, payload=payload,
+    )
+
+
+def confirm_create_worker(
+    db: Session,
+    *,
+    shop_id: int,
+    action_id: str,
+    supplied_preview_hash: str,
+) -> dict:
+    action, prior = _lock_and_verify_action(
+        db, shop_id=shop_id, action_id=action_id,
+        action_type="CREATE_WORKER", supplied_preview_hash=supplied_preview_hash,
+        subject="Worker creation",
+    )
+    if prior is not None:
+        return prior
+    assert action is not None
+    payload = action.payload or {}
+    if payload.get("phone"):
+        duplicate = db.query(Worker).filter(
+            Worker.shopkeeper_id == int(shop_id), Worker.phone == payload["phone"],
+            func.lower(Worker.status) == "active",
+        ).first()
+    else:
+        duplicate = db.query(Worker).filter(
+            Worker.shopkeeper_id == int(shop_id),
+            func.lower(func.trim(Worker.name)) == str(payload["name"]).casefold(),
+            func.lower(Worker.status) == "active",
+        ).first()
+    if duplicate is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="A matching active worker was added after this preview. Refresh Worker Management before retrying.",
+        )
+    worker = Worker(
+        shopkeeper_id=int(shop_id), name=str(payload["name"]),
+        phone=payload.get("phone") or "", address=payload.get("address") or "",
+        salary=Decimal(str(payload["salary"])),
+        assigned_work=payload.get("assigned_work") or "",
+        position=payload.get("position") or "Staff", status="active",
+    )
+    db.add(worker)
+    db.flush()
+    result = {
+        "success": True, "action_id": action.id, "worker_id": int(worker.id),
+        "worker_name": str(worker.name), "salary_monthly": float(worker.salary or 0),
+        "position": str(worker.position or "Staff"),
+        "message": (
+            f"Created active worker '{worker.name}' with monthly salary "
+            f"₹{Decimal(str(worker.salary or 0)):.2f}. Set an attendance PIN in Worker Management."
+        ),
     }
     return _finish_action(db, action, result)
 

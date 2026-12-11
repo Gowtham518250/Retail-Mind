@@ -49,6 +49,19 @@ confirm it.
 Never say a bill was created, a payment was received, stock changed, an order was
 updated or Khata was changed unless a backend result explicitly verifies it.
 
+When the owner asks to create an invoice, invoice creation takes precedence over
+incidental words about a customer owing money, a balance or "బాకీ". Never turn
+an invoice-creation request into a Khata credit or repayment. Use the bill parser;
+if no product, quantity and selling price are supplied, return an editable bill
+draft and ask for those item details together. Do not treat a receivable amount
+as an invoice line price.
+
+For worker creation, use prepare_create_worker. Resolve only the authenticated
+shop's existing staff records, do not create a duplicate, and prepare a preview
+that includes the name, monthly salary and position. Never create a worker or
+set a PIN until the owner confirms the preview. Do not invent a phone number or
+PIN. The owner can set the attendance PIN later in Worker Management.
+
 Do not treat a customer as identified from a name alone when the tool does not
 return a unique match. Never write directly to financial, inventory, attendance
 or order tables. Prepare an action preview only when the required identifiers
@@ -67,9 +80,11 @@ attendance corrections, first call list_shop_workers and match the requested
 employee name to exactly one active or historical worker in this authenticated
 shop. If no worker or multiple workers match, ask the owner to clarify. Never
 guess a worker ID. Then call prepare_attendance_record only when the exact
-worker ID, date and intended status are known. Explain the attendance preview
-and wait for owner confirmation. The action preserves existing check-in/out
-timestamps and working hours.
+worker ID, date and intended status are known. Explain the attendance preview and require the selected worker's four-digit
+attendance PIN through the secure confirmation field. Never ask the worker to
+type their PIN in chat or include it in tool arguments, conversation history,
+or a saved preview. Wait for both the PIN and owner confirmation. The action
+preserves existing check-in/out timestamps and working hours.
 
 For stock operations, use search_inventory first to resolve an exact active
 product ID and confirm it belongs to this shop. Use prepare_inventory_stock_movement
@@ -129,6 +144,7 @@ _ACTION_TOOL_NAMES = {
     "prepare_invoice_update",
     "prepare_invoice_cancellation",
     "prepare_create_product",
+    "prepare_create_worker",
     "prepare_update_product",
     "prepare_delete_product",
     "prepare_create_customer",
@@ -395,6 +411,50 @@ def _forced_action_tool(state: AgentState) -> str | None:
 
     continuation = context.get("continuation_intent")
 
+    worker_term = bool(re.search(
+        r"\b(?:worker|staff|employee)\b|ఉద్యోగి|కార్మికుడు|సిబ్బంది",
+        message, re.IGNORECASE,
+    ))
+    worker_create_verb = bool(re.search(
+        r"\b(?:create|add|hire|register|onboard|employ)\b|"
+        r"క్రియేట్|సృష్టించు|చేర్చు|నియమించు|పనిలోకి",
+        message, re.IGNORECASE,
+    ))
+    worker_tutorial = bool(re.match(
+        r"^(?:how\s+(?:do\s+i|can\s+i|to)|steps\s+to|explain|"
+        r"ఎలా\s+(?:చేయాలి|సృష్టించాలి))\b",
+        message, re.IGNORECASE,
+    ))
+    worker_negative = bool(re.search(
+        r"\b(?:don't|do not|never|cancel|stop|avoid)\b|చేయొద్దు|చేయకండి",
+        message, re.IGNORECASE,
+    ))
+    if ("prepare_create_worker" in available and worker_term and worker_create_verb
+            and not worker_tutorial and not worker_negative):
+        return "prepare_create_worker"
+
+    invoice_term = bool(re.search(
+        r"\b(?:invoice|bill)\b|ఇన్వాయిస్|బిల్లు|బిల్",
+        message, re.IGNORECASE,
+    ))
+    invoice_create_verb = bool(re.search(
+        r"\b(?:create|make|prepare|generate|raise|new|add)\b|"
+        r"క్రియేట్|తయారు|సృష్టించు|చేయి|చేయండి|వేయి",
+        message, re.IGNORECASE,
+    ))
+    invoice_tutorial = bool(re.match(
+        r"^(?:how\s+(?:do\s+i|can\s+i|to)|steps\s+to|explain|"
+        r"ఎలా\s+(?:చేయాలి|సృష్టించాలి))\b",
+        message, re.IGNORECASE,
+    ))
+    invoice_negative = bool(_BILL_NON_CREATE_RE.search(message)) or bool(re.search(
+        r"\b(?:don't|do not|never|cancel|stop|avoid)\b|చేయొద్దు|చేయకండి",
+        message, re.IGNORECASE,
+    ))
+    if ("prepare_bill_from_current_message" in available and invoice_term
+            and invoice_create_verb and not invoice_tutorial and not invoice_negative):
+        return "prepare_bill_from_current_message"
+
     # Do not convert information/tutorial/read queries or cancellation into writes.
     if _continuation_interrupted(message):
         return None
@@ -405,18 +465,17 @@ def _forced_action_tool(state: AgentState) -> str | None:
         "bill", "invoice", "బిల్", "బిల్లు", "बिल", "ரசீது", "பில்",
         "ಬಿಲ್", "ಬിൽ", "বিল", "બિલ", "ਬਿੱਲ", "ବିଲ୍",
     )
-    bill_action = re.search(
-        r"\b(?:create|make|prepare|generate|raise|new|add|just create|please create)\b",
-        message,
-    ) or any(
-        term in message
-        for term in (
-            "చేయి", "చెయ్యి", "చేయండి", "తయారు", "వేయి", "కొట్టు", "రాయి",
+    bill_action = (
+        bool(re.search(
+            r"\b(?:create|make|prepare|generate|raise|new|add|just create|please create)\b",
+            message,
+        ))
+        or any(term in message for term in (
+            "చేయి", "చెయ్యి", "చేయండి", "తయారు", "వేయి", "కొట్టు", "రాయి", "క్రియేట్",
             "बना", "बनाओ", "बनाइए", "काट", "तैयार",
-            "போடு", "உருவாக்கு", "செய்",
-            "ಮಾಡಿ", "ಮಾಡು", "ഉണ്ടാക്കു", "ചെയ്യ",
-        )
-    )
+            "போடு", "உருவாக்கு", "செய்", "ಮಾಡಿ", "ಮಾಡು", "ഉണ്ടാക്കു", "ചെയ്യ",
+        ))
+    ) and not invoice_tutorial and not invoice_negative
     read_lead_pattern = (
         r"^(?:show|list|get|find|check|view|search|count|total|how many|summarize|summary|compare|report|tell)\b"
     )

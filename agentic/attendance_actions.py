@@ -146,7 +146,10 @@ def prepare_attendance_record(
         "notes": clean_notes or _existing_attendance_note(before["notes"]) or None,
         "requires_owner_confirmation": True,
         "expires_in_seconds": preview_ttl_seconds(),
-        "warning": "This changes the daily attendance status only. Existing check-in/out timestamps and calculated working hours are preserved.",
+        "warning": (
+            "This changes the daily attendance status only. Existing check-in/out timestamps and calculated working hours are preserved. "
+            "The selected worker must enter their 4-digit attendance PIN in the secure confirmation field before this change can be saved."
+        ),
     }
     payload = {
         "worker_id": int(worker.id),
@@ -207,6 +210,7 @@ def confirm_attendance_record(
     shop_id: int,
     action_id: str,
     supplied_preview_hash: str,
+    worker_pin: str | None = None,
 ) -> dict:
     action = db.query(AgentPendingAction).filter(
         AgentPendingAction.id == action_id,
@@ -249,6 +253,38 @@ def confirm_attendance_record(
         action.updated_at = now
         db.commit()
         raise HTTPException(status_code=404, detail="The employee no longer belongs to this shop.")
+
+    configured_pin = str(worker.pin or "").strip()
+    if not configured_pin:
+        raise HTTPException(
+            status_code=409,
+            detail=f"{worker.name or 'This worker'} does not have an attendance PIN configured. Set a 4-digit PIN in Worker Management before using AI attendance.",
+        )
+    supplied_pin = str(worker_pin or "").strip()
+    if len(supplied_pin) != 4 or not supplied_pin.isdigit():
+        raise HTTPException(
+            status_code=422,
+            detail="Enter the worker's 4-digit attendance PIN in the secure confirmation field.",
+        )
+    if not hmac.compare_digest(configured_pin, supplied_pin):
+        prior_result = action.result if isinstance(action.result, dict) else {}
+        attempts = int(prior_result.get("pin_attempts") or 0) + 1
+        action.result = {"pin_attempts": attempts}
+        action.updated_at = now
+        if attempts >= 5:
+            action.status = "FAILED"
+            action.error_code = "WORKER_PIN_ATTEMPTS_EXCEEDED"
+            db.commit()
+            raise HTTPException(
+                status_code=403,
+                detail="Incorrect worker PIN. This preview is locked after 5 failed attempts. Prepare a new attendance request.",
+            )
+        db.commit()
+        remaining = 5 - attempts
+        raise HTTPException(
+            status_code=403,
+            detail=f"Incorrect worker PIN. {remaining} attempt(s) remain for this preview.",
+        )
 
     attendance_date = date.fromisoformat(payload["attendance_date"])
     record = db.query(Attendance).filter(
