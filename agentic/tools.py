@@ -1086,8 +1086,6 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
 
     from inventory import VoiceBillingParseRequest, parse_voice_billing
     http_request = context.get("http_request")
-    if http_request is not None:
-        http_request.state.ai_provider_started = True
 
     parsed = await parse_voice_billing(
         VoiceBillingParseRequest(
@@ -1097,6 +1095,7 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
         ),
         user_id=int(context["shop_id"]),
         db=db,
+        http_request=http_request,
     )
     if not isinstance(parsed, dict) or not parsed.get("success") or not parsed.get("items"):
         return {
