@@ -66,6 +66,11 @@ def test_new_stock_or_attendance_operation_breaks_bill_continuation():
     assert _continuation_interrupted("రవి హాజరు పెట్టు")
     assert _forced_action_tool(_state("రవి హాజరు పెట్టు", "bill")) is None
 
+def test_new_bill_or_khata_request_replaces_opposite_pending_intent():
+    assert _forced_action_tool(_state("create a bill for rice", "khata")) == "prepare_bill_from_current_message"
+    assert _forced_action_tool(_state("add ₹500 to Khata for Ravi", "bill")) == "prepare_khata_ledger_movement"
+
+
 
 def test_continuation_requires_latest_recent_assistant_marker():
     assert _detect_continuation_intent(
@@ -116,3 +121,11 @@ def test_preview_creation_clears_pending_marker():
         "preview": {}, "status": "PENDING",
     }}]
     assert _turn_pending_intent("500", "bill", True, [{"action_id": "a"}], outputs) is None
+
+
+
+def test_new_financial_clarification_replaces_previous_pending_intent():
+    assert _turn_pending_intent(
+        "create a bill for rice", "khata", True, [],
+        _clarification("prepare_bill_from_current_message"),
+    ) == "bill"
