@@ -267,7 +267,13 @@ _CONTINUATION_CANCEL = (
 
 _CONTINUATION_OTHER_DOMAINS = re.compile(
     r"\b(?:stock|inventory|attendance|worker|workers|employee|employees|"
-    r"order|orders|purchase order|supplier|payroll|salary|expense|expenses)\b",
+    r"order|orders|purchase order|supplier|payroll|salary|expense|expenses|"
+    r"absent|present|late|leave|half day|check in|check out)\b|"
+    r"(?:హాజరు|గైర్హాజరు|రాలేదు|"
+    r"अनुपस्थित|उपस्थित|छुट्टी|"
+    r"வரவில்லை|வருகை|விடுப்பு|"
+    r"ಗೈರು|ಹಾಜರಾತಿ|ರಜೆ|"
+    r"ഹാജർ|വരാത്ത|അവധി)",
     re.IGNORECASE,
 )
 _CONTINUATION_OTHER_ACTIONS = re.compile(
