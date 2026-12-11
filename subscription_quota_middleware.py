@@ -1,5 +1,7 @@
-"""Atomic per-shop daily AI quota gate for /askquery and /askquery/voice."""
+"""Atomic per-shop daily AI quota gate for metered AI routes."""
+import asyncio
 import logging
+import os
 import time
 from collections import defaultdict, deque
 from threading import Lock
@@ -27,6 +29,26 @@ AI_PATHS = {
     "/api/inventory/voice-billing/parse",
     "/api/inventory/voice-billing/parse-audio",
 }
+
+# These handlers use the self-hosted IndicTrans2 service or cached templates,
+# never Groq/Sarvam. Authentication and burst protection still apply.
+QUOTA_EXEMPT_PATHS = {
+    "/askquery/translate-batch",
+    "/askquery/translate-answer",
+}
+
+# Some paid speech providers can successfully process audio before the handler
+# returns 422 for a rejected/empty transcript. Such requests must still count.
+_PAID_PROVIDER_422_PATHS = {
+    "/askquery/transcribe",
+    "/askquery/voice",
+    "/api/agent/voice",
+    "/api/agent/speech",
+    "/api/inventory/voice-billing/parse-audio",
+}
+
+_VALIDATION_FAILURE_STATUSES = {400, 401, 403, 404, 405, 409, 413, 415}
+
 
 # Per-process burst guard complements the database-backed daily per-shop quota.
 # The daily quota remains the cross-worker hard cap; this short-window guard
@@ -77,6 +99,60 @@ def _allow_ai_burst(shop_id: int, path: str) -> bool:
         return True
 
 
+def _positive_int_env(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.getenv(name, str(default))))
+    except (TypeError, ValueError):
+        return default
+
+
+def _positive_float_env(name: str, default: float) -> float:
+    try:
+        value = float(os.getenv(name, str(default)))
+        return value if value > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+_GUNICORN_TIMEOUT_SECONDS = max(30, _positive_int_env("GUNICORN_TIMEOUT_SECONDS", 120))
+_REQUESTED_AI_TIMEOUT_SECONDS = _positive_float_env("AI_REQUEST_HARD_TIMEOUT_SECONDS", 110.0)
+# Keep the app-level cap below Gunicorn's worker kill timeout, including when
+# deployment overrides GUNICORN_TIMEOUT_SECONDS.
+_AI_REQUEST_HARD_TIMEOUT_SECONDS = min(
+    _REQUESTED_AI_TIMEOUT_SECONDS,
+    float(max(5, _GUNICORN_TIMEOUT_SECONDS - 5)),
+)
+_STALE_RESERVATION_SECONDS = max(
+    600,
+    _positive_int_env("AI_STALE_RESERVATION_SECONDS", 600),
+    int(_AI_REQUEST_HARD_TIMEOUT_SECONDS * 2) + 5,
+)
+
+
+def _try_reserve(db, shop_id: int, usage_date, limit: int):
+    """Atomically insert/increment only while daily capacity remains."""
+    return db.execute(text("""
+        INSERT INTO rm_ai_daily_usage AS u (shop_id,usage_date,used_count,reserved_count)
+        VALUES (:shop,:day,0,1)
+        ON CONFLICT (shop_id,usage_date) DO UPDATE
+        SET reserved_count=u.reserved_count+1, updated_at=NOW()
+        WHERE u.used_count+u.reserved_count < :limit
+        RETURNING used_count,reserved_count
+    """), {"shop": shop_id, "day": usage_date, "limit": limit}).first()
+
+
+def _should_consume_quota(path: str, status_code: int) -> bool:
+    """Count accepted/provider-ambiguous attempts; release clear input/auth rejects."""
+    status = int(status_code)
+    if status in _VALIDATION_FAILURE_STATUSES:
+        return False
+    if status == 422 and path not in _PAID_PROVIDER_422_PATHS:
+        return False
+    # 429 and 5xx may come from a paid provider after it has processed the
+    # request. Conservatively count those instead of permitting unmetered retries.
+    return True
+
+
 def _reserve_ai_quota_slot(auth: str, path: str):
     """Validate a tracked access session and reserve one AI quota slot."""
     if not auth.lower().startswith("bearer "):
@@ -99,6 +175,14 @@ def _reserve_ai_quota_slot(auth: str, path: str):
 
         shop_id = int(user["user_id"])
         usage_date = datetime.now(BUSINESS_TZ).date()
+        if path in QUOTA_EXEMPT_PATHS:
+            if not _allow_ai_burst(shop_id, path):
+                return None, None, JSONResponse(
+                    {"detail": "Too many AI requests in a short period. Please wait and try again.", "code": "AI_BURST_LIMIT"},
+                    status_code=429,
+                    headers={"Retry-After": "60"},
+                )
+            return shop_id, None, None
         business_default = get_business_default_entitlement(db, shop_id)
         if business_default:
             limit = int(business_default["daily_ai_query_limit"])
@@ -114,20 +198,28 @@ def _reserve_ai_quota_slot(auth: str, path: str):
             """), {"shop": shop_id}).first()
             limit = int(plan[0]) if plan else 0
 
-        # Reserve daily capacity first. A request that has already exhausted its
-        # daily allowance must receive AI_QUERY_LIMIT_REACHED without burning a
-        # short-window burst event.
-        db.execute(text("""
-            INSERT INTO rm_ai_daily_usage(shop_id,usage_date,used_count,reserved_count)
-            VALUES(:shop,:day,0,0) ON CONFLICT(shop_id,usage_date) DO NOTHING
-        """), {"shop": shop_id, "day": usage_date})
-        reservation = db.execute(text("""
-            UPDATE rm_ai_daily_usage
-            SET reserved_count=reserved_count+1, updated_at=NOW()
-            WHERE shop_id=:shop AND usage_date=:day
-              AND used_count+reserved_count < :limit
-            RETURNING used_count,reserved_count
-        """), {"shop": shop_id, "day": usage_date, "limit": limit}).first()
+        # Reserve capacity with one atomic UPSERT. If capacity is blocked by a
+        # crashed worker's stale reservations, recover the row only after the
+        # enforced request timeout plus safety margin has elapsed.
+        reservation = None
+        if limit > 0:
+            reservation = _try_reserve(db, shop_id, usage_date, limit)
+            if not reservation:
+                released = db.execute(text("""
+                    UPDATE rm_ai_daily_usage
+                    SET reserved_count=0, updated_at=NOW()
+                    WHERE shop_id=:shop AND usage_date=:day AND reserved_count>0
+                      AND updated_at < NOW() - make_interval(secs => :stale)
+                    RETURNING shop_id
+                """), {
+                    "shop": shop_id,
+                    "day": usage_date,
+                    "stale": _STALE_RESERVATION_SECONDS,
+                }).first()
+                if released:
+                    logger.warning("Released stale AI quota reservations shop=%s", shop_id)
+                    reservation = _try_reserve(db, shop_id, usage_date, limit)
+
         if not reservation:
             usage = db.execute(text("""
                 SELECT used_count FROM rm_ai_daily_usage
@@ -201,26 +293,57 @@ class SubscriptionAIQuotaMiddleware(BaseHTTPMiddleware):
             )
         except Exception:
             logger.exception("AI quota middleware failed")
-            return JSONResponse({"detail": "Unable to validate AI usage right now. Please retry."}, status_code=503)
+            return JSONResponse(
+                {"detail": "Unable to validate AI usage right now. Please retry."},
+                status_code=503,
+            )
 
         if denied_response is not None:
             return denied_response
+        if usage_date is None:  # authenticated, burst-limited translation helper
+            return await call_next(request)
+
+        async def finalize(consume: bool) -> None:
+            await asyncio.shield(
+                run_in_threadpool(
+                    _finalize_ai_quota_slot,
+                    shop_id,
+                    usage_date,
+                    consume=consume,
+                )
+            )
 
         try:
-            response = await call_next(request)
-        except Exception:
+            response = await asyncio.wait_for(
+                call_next(request),
+                timeout=_AI_REQUEST_HARD_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            # A timeout does not prove the paid provider did not process the
+            # request. Count it so retries cannot evade the daily allowance.
             try:
-                await run_in_threadpool(_finalize_ai_quota_slot, shop_id, usage_date, consume=False)
-            except Exception:
-                logger.exception("AI quota reservation release failed")
+                await finalize(consume=True)
+            except BaseException:
+                logger.exception("Timed-out AI quota finalization failed")
+            return JSONResponse(
+                {
+                    "detail": "The AI request took too long. Please try again.",
+                    "code": "AI_REQUEST_TIMEOUT",
+                },
+                status_code=504,
+            )
+        except BaseException:
+            # Client disconnects and unexpected failures are ambiguous: a paid
+            # provider call may already have started. Prefer safe accounting.
+            try:
+                await finalize(consume=True)
+            except BaseException:
+                logger.exception("Interrupted AI quota finalization failed")
             raise
 
         try:
-            await run_in_threadpool(
-                _finalize_ai_quota_slot,
-                shop_id,
-                usage_date,
-                consume=(200 <= response.status_code < 300),
+            await finalize(
+                consume=_should_consume_quota(request_path, response.status_code)
             )
         except Exception:
             logger.exception("AI quota finalization failed")
