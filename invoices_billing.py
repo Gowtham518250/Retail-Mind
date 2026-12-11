@@ -2486,6 +2486,24 @@ class InvoiceUpdate(BaseModel):
     class Config:
         extra = "forbid"
 
+
+def _validate_invoice_update_status(value: str) -> str:
+    normalized_status = str(value or "").strip().upper()
+    try:
+        InvoiceStatus(normalized_status)
+    except ValueError:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid invoice status '{value}'. Allowed: {[s.value for s in InvoiceStatus]}",
+        )
+    if normalized_status in {"PAID", "PARTIAL"}:
+        raise HTTPException(
+            status_code=422,
+            detail="Payment-derived invoice statuses cannot be edited directly. Record a payment through the payment endpoint.",
+        )
+    return normalized_status
+
+
 @router.put("/{invoice_id}")
 def update_invoice(
     invoice_id: int,
@@ -2502,20 +2520,7 @@ def update_invoice(
         raise HTTPException(status_code=404, detail="Invoice not found")
 
     if data.status is not None:
-        normalized_status = data.status.strip().upper()
-        try:
-            InvoiceStatus(normalized_status)
-        except ValueError:
-            raise HTTPException(
-                status_code=422,
-                detail=f"Invalid invoice status '{data.status}'. Allowed: {[s.value for s in InvoiceStatus]}",
-            )
-        if normalized_status in {"PAID", "PARTIAL"}:
-            raise HTTPException(
-                status_code=422,
-                detail="Payment-derived invoice statuses cannot be edited directly. Record a payment through the payment endpoint.",
-            )
-        invoice.status = normalized_status
+        invoice.status = _validate_invoice_update_status(data.status)
     
     if data.notes is not None:
         invoice.notes = data.notes
