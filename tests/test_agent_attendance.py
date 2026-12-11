@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -6,13 +6,14 @@ import pytest
 from pydantic import ValidationError
 
 from agentic.attendance_actions import (
+    _attendance_snapshot,
     _existing_attendance_note,
     _merge_attendance_note,
     prepare_attendance_record,
 )
 from agentic.registry import list_capabilities
 from agentic.tools import AttendanceRecordPreviewArgs, TOOL_DEFINITIONS
-from models import AgentPendingAction, Attendance, Worker
+from models import AgentPendingAction, Attendance, User, Worker
 
 
 class _Query:
@@ -268,7 +269,7 @@ def test_attendance_confirmation_rejects_missing_or_wrong_worker_pin():
         preview={},
         payload={"worker_id": 8, "attendance_date": datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat(),
                  "status": "PRESENT"},
-        expires_at=datetime.now(ZoneInfo("UTC")) + timedelta(minutes=15),
+        expires_at=datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=15),
         result=None,
         updated_at=None,
     )
