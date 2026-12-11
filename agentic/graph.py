@@ -281,8 +281,10 @@ _CONTINUATION_OTHER_DOMAINS = re.compile(
 )
 _CONTINUATION_PRODUCT_EDIT = re.compile(
     r"\b(?:update|change|set|adjust|edit|modify|rename|delete|remove)\b"
-    r".{0,100}\b(?:product|products|item|items|catalog|catalogue|sku|"
-    r"price|prices|rate|rates)\b|"
+    r".{0,100}(?:\b(?:product|products|item|items|catalog|catalogue|sku|"
+    r"price|prices|rate|rates)\b|ధర|రేటు|ఉత్పత్తి|వస్తువు|"
+    r"कीमत|मूल्य|दर|उत्पाद|वிலை|விகிதம்|பொருள்|ಬೆಲೆ|ದರ|ಉತ್ಪನ್ನ|"
+    r"വില|നിരക്ക്|ഉൽപ്പന്നം)|"
     r"\b(?:price|prices|rate|rates)\b.{0,60}\b(?:update|change|set|adjust|edit|modify)\b",
     re.IGNORECASE,
 )
