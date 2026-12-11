@@ -663,11 +663,16 @@ def test_chat_user_message_is_saved_when_provider_fails(monkeypatch):
             self.commit_count = 0
             self.rollback_count = 0
 
-        def query(self, model):
+        def query(self, model, *_columns):
             return Query(model)
 
         def add(self, value):
             self.added.append(value)
+
+        def flush(self):
+            for index, value in enumerate(self.added, start=1):
+                if getattr(value, "id", None) is None:
+                    value.id = index
 
         def commit(self):
             self.commit_count += 1
