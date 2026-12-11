@@ -337,15 +337,6 @@ def _forced_action_tool(state: AgentState) -> str | None:
         return None
 
     continuation = context.get("continuation_intent")
-    if continuation:
-        if _continuation_interrupted(message):
-            return None
-        tool = {
-            "bill": "prepare_bill_from_current_message",
-            "khata": "prepare_khata_ledger_movement",
-        }.get(str(continuation))
-        if tool and tool in available:
-            return tool
 
     # Do not convert information/tutorial/read queries or cancellation into writes.
     if _continuation_interrupted(message):
@@ -412,6 +403,16 @@ def _forced_action_tool(state: AgentState) -> str | None:
         and has_bill_amount
     ):
         return "prepare_khata_ledger_movement"
+
+    # An explicit new bill/Khata request above wins. Otherwise, a short
+    # slot-filling reply continues the latest unresolved intent.
+    if continuation:
+        tool = {
+            "bill": "prepare_bill_from_current_message",
+            "khata": "prepare_khata_ledger_movement",
+        }.get(str(continuation))
+        if tool and tool in available:
+            return tool
     return None
 
 
