@@ -271,12 +271,19 @@ _CONTINUATION_CANCEL = (
 _CONTINUATION_OTHER_DOMAINS = re.compile(
     r"\b(?:stock|inventory|attendance|worker|workers|employee|employees|"
     r"order|orders|purchase order|supplier|payroll|salary|expense|expenses|"
+    r"product|products|item|items|price|prices|rate|rates|catalog|catalogue|"
+    r"sku|product master|"
     r"absent|present|late|leave|half day|check in|check out)\b|"
     r"(?:హాజరు|గైర్హాజరు|రాలేదు|"
+    r"ధర|రేటు|ఉత్పత్తి|వస్తువు|"
     r"अनुपस्थित|उपस्थित|छुट्टी|"
+    r"कीमत|मूल्य|दर|उत्पाद|"
     r"வரவில்லை|வருகை|விடுப்பு|"
+    r"விலை|விகிதம்|பொருள்|"
     r"ಗೈರು|ಹಾಜರಾತಿ|ರಜೆ|"
-    r"ഹാജർ|വരാത്ത|അവധി)",
+    r"ಬೆಲೆ|ದರ|ಉತ್ಪನ್ನ|"
+    r"ഹാജർ|വരാത്ത|അവധി|"
+    r"വില|നിരക്ക്|ഉൽപ്പന്നം)",
     re.IGNORECASE,
 )
 _CONTINUATION_OTHER_ACTIONS = re.compile(
