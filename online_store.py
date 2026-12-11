@@ -684,10 +684,12 @@ def register_customer(
     try:
         if EmailNotificationService and data.email:
             subject, body = EmailNotificationService.welcome_credentials_template(data.name, "[HIDDEN FOR SECURITY]", "Customer")
-            EmailNotificationService.send_email(
+            EmailNotificationService.create_notification(
+                db=db,
                 recipient_email=data.email,
                 subject=subject,
                 body=body,
+                event_type="WELCOME",
             )
     except Exception as e:
         logger.warning("Failed to send welcome email (%s)", type(e).__name__)
