@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import Response
 from sqlalchemy import text
 from zoneinfo import ZoneInfo
@@ -445,6 +445,7 @@ def _safe_provider_status(status_code) -> int:
 @router.post("/chat")
 async def agent_chat(
     data: AgentChatRequest,
+    request: Request,
     current_user: dict = Depends(owner_only),
     db: Session = Depends(get_db),
 ):
@@ -457,11 +458,13 @@ async def agent_chat(
         conversation_id=data.conversation_id,
         language_code=data.language_code,
         allow_actions=snapshot["access"]["actions_enabled"],
+        http_request=request,
     )
 
 
 @router.post("/voice")
 async def agent_voice(
+    request: Request,
     audio: UploadFile = File(...),
     conversation_id: Optional[str] = Form(None),
     language_code: str = Form("auto", max_length=16),
@@ -480,6 +483,7 @@ async def agent_voice(
     )
 
     try:
+        request.state.ai_provider_started = True
         # Do not bias the speech recognizer with this shop's product catalog.
         # The follow-on chat/voice-billing AI must first understand what the
         # owner actually said; inventory lookup belongs after extraction.
@@ -516,6 +520,7 @@ async def agent_voice(
         conversation_id=conversation_id,
         language_code=effective_language,
         allow_actions=snapshot["access"]["actions_enabled"],
+        http_request=request,
     )
     result["transcription"] = {
         "transcript": transcript,
@@ -528,11 +533,13 @@ async def agent_voice(
 @router.post("/speech")
 async def agent_speech(
     data: AgentSpeechRequest,
+    request: Request,
     current_user: dict = Depends(owner_only),
     db: Session = Depends(get_db),
 ):
     """Synthesize a bounded assistant response as a WAV stream."""
     _require_agent_access(db, resolve_shop_id(current_user), "voice")
+    request.state.ai_provider_started = True
     try:
         result = await run_in_threadpool(
             synthesize_with_sarvam,
