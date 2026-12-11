@@ -237,8 +237,110 @@ async def _translate_tool_clarification(message: str, language_code: Any) -> str
         await client.close()
 
 
+_CONTINUATION_READ_QUERY = re.compile(
+    r"^(?:(?:(?:can|could|would) you|please|kindly)\s+"
+    r"(?:please\s+)?(?:show|list|get|find|check|view|search|count|total|"
+    r"summari[sz]e|compare|report|tell|explain)\b|"
+    r"how\b|what\b|where\b|when\b|why\b|explain\b|steps\b|show\b|list\b|"
+    r"get\b|find\b|check\b|view\b|search\b|count\b|total\b|summari[sz]e\b|"
+    r"summary\b|compare\b|report\b|tell\b|how to\b|how do i\b|how can i\b|what is\b|"
+    r"दिखाओ|दिखाइए|बताओ|बताइए|कितना|क्या|कैसे|आज की बिक्री|"
+    r"చూపించు|చూపించండి|ఎంత|ఏమిటి|ఎలా|ఈరోజు అమ్మకాలు|నేటి అమ్మకాలు|"
+    r"காட்டு|காண்பி|எவ்வளவு|என்ன|எப்படி|இன்றைய விற்பனை|"
+    r"ತೋರಿಸು|ತೋರಿಸಿ|ಎಷ್ಟು|ಏನು|ಹೇಗೆ|ಇಂದಿನ ಮಾರಾಟ|"
+    r"കാണിക്കു|കാണിക്കുക|എത്ര|എന്ത്|എങ്ങനെ|ഇന്നത്തെ വിൽപ്പന|"
+    r"দেখাও|দেখান|কত|কী|কিভাবে|আজকের বিক্রি|"
+    r"બતાવો|કેટલું|શું|કેવી રીતે|આજનું વેચાણ|"
+    r"ਦਿਖਾਓ|ਕਿੰਨਾ|ਕੀ|ਕਿਵੇਂ|ਅੱਜ ਦੀ ਵਿਕਰੀ|"
+    r"ଦେଖାଅ|କେତେ|କଣ|କିପରି|ଆଜିର ବିକ୍ରி)(?:\s|$)",
+    re.IGNORECASE,
+)
+
+_CONTINUATION_CANCEL = (
+    "రద్దు", "ఆపండి", "ఆపు", "వద్దు", "ఇది వద్దు",
+    "रद्द", "रोकें", "रोको", "छोड़ो", "मत करो", "नहीं चाहिए",
+    "வேண்டாம்", "நிறுத்து", "நிறுத்துங்கள்", "ரத்து", "விடு",
+    "ಬೇಡ", "ನಿಲ್ಲಿಸು", "ನಿಲ್ಲಿಸಿ", "ರದ್ದು",
+    "വേണ്ട", "നിർത്തു", "നിർത്തുക", "റദ്ദാക്കു",
+    "বাতিল", "থামান", "দরকার নেই",
+    "રદ કરો", "બંધ કરો", "નહીં જોઈએ",
+    "ਰੱਦ ਕਰੋ", "ਬੰਦ ਕਰੋ", "ਨਹੀਂ ਚਾਹੀਦਾ",
+    "ବାତିଲ", "ବନ୍ଦ କର", "ଦରକାର ନାହିଁ",
+)
+
+_CONTINUATION_OTHER_DOMAINS = re.compile(
+    r"\b(?:stock|inventory|attendance|worker|workers|employee|employees|"
+    r"order|orders|purchase order|supplier|payroll|salary|expense|expenses|"
+    r"absent|present|late|leave|half day|check in|check out)\b|"
+    r"(?:హాజరు|గైర్హాజరు|రాలేదు|"
+    r"अनुपस्थित|उपस्थित|छुट्टी|"
+    r"வரவில்லை|வருகை|விடுப்பு|"
+    r"ಗೈರು|ಹಾಜರಾತಿ|ರಜೆ|"
+    r"ഹാജർ|വരാത്ത|അവധി)",
+    re.IGNORECASE,
+)
+_CONTINUATION_PRODUCT_EDIT = re.compile(
+    r"\b(?:update|change|set|adjust|edit|modify|rename|delete|remove)\b"
+    r".{0,100}(?:\b(?:product|products|item|items|catalog|catalogue|sku|"
+    r"price|prices|rate|rates)\b|ధర|రేటు|ఉత్పత్తి|వస్తువు|"
+    r"कीमत|मूल्य|दर|उत्पाद|वிலை|விகிதம்|பொருள்|ಬೆಲೆ|ದರ|ಉತ್ಪನ್ನ|"
+    r"വില|നിരക്ക്|ഉൽപ്പന്നം)|"
+    r"\b(?:price|prices|rate|rates)\b.{0,60}\b(?:update|change|set|adjust|edit|modify)\b",
+    re.IGNORECASE,
+)
+_CONTINUATION_PRODUCT_EDIT_ACTIONS_INDIC = (
+    "ధర మార్చు", "ధర మార్చండి", "ధర సెట్", "ఉత్పత్తి మార్చు", "ధర సవరించు",
+    "कीमत बदलो", "मूल्य बदलें", "दर बदलो", "कीमत अपडेट",
+    "விலையை மாற்று", "விலையை மாற்றுங்கள்", "விலை திருத்து",
+    "ಬೆಲೆ ಬದಲಿಸು", "ಬೆಲೆ ಬದಲಿಸಿ", "ಬೆಲೆ ನವೀಕರಿಸು",
+    "വില മാറ്റു", "വില മാറ്റുക", "വില പുതുക്കു",
+)
+_CONTINUATION_OTHER_ACTIONS = re.compile(
+    r"\b(?:add|remove|adjust|update|change|mark|record|move|dispatch|accept|"
+    r"reject|increase|decrease|reduce|set|create|prepare)\b",
+    re.IGNORECASE,
+)
+_CONTINUATION_OTHER_ACTIONS_INDIC = (
+    "పెట్టు", "పెట్టండి", "చేయి", "చేయండి", "నమోదు", "మార్చు", "తొలగించు",
+    "बनाओ", "करो", "लिखो", "लगाओ", "दर्ज", "बदलो",
+    "செய்", "பதிவு", "மாற்று", "சேர்க்க",
+    "ಮಾಡು", "ಮಾಡಿ", "ನಮೂದಿಸು", "ಬದಲಿಸು", "ಸೇರಿಸು",
+    "ചെയ്യു", "ചെയ്യുക", "രേഖപ്പെടുത്തു", "മാറ്റു", "ചേർക്കു",
+)
+
+
+def _continuation_interrupted(user_text: str) -> bool:
+    """True when a message cancels or changes topic instead of filling a slot."""
+    message = " ".join(str(user_text or "").casefold().split())
+    if not message:
+        return True
+    if re.match(
+        r"^(?:(?:please|kindly)\s+)?(?:cancel\b|stop\b|never mind\b|forget it\b|leave it\b|"
+        r"don't\b|do not\b|no need\b|skip\b)",
+        message,
+        re.IGNORECASE,
+    ):
+        return True
+    if any(phrase in message for phrase in _CONTINUATION_CANCEL):
+        return True
+    if _CONTINUATION_READ_QUERY.match(message):
+        return True
+    if _CONTINUATION_PRODUCT_EDIT.search(message) or any(
+        phrase in message for phrase in _CONTINUATION_PRODUCT_EDIT_ACTIONS_INDIC
+    ):
+        return True
+    # A new explicit operation in another business domain supersedes the old
+    # bill/Khata clarification instead of being interpreted as a missing value.
+    has_other_action = bool(_CONTINUATION_OTHER_ACTIONS.search(message)) or any(
+        term in message for term in _CONTINUATION_OTHER_ACTIONS_INDIC
+    )
+    if _CONTINUATION_OTHER_DOMAINS.search(message) and has_other_action:
+        return True
+    return False
+
+
 def _forced_action_tool(state: AgentState) -> str | None:
-    """Force high-confidence bill/Khata write intents through their safe preview tools."""
+    """Force high-confidence bill/Khata writes through their safe preview tools."""
     if int(state.get("tool_rounds", 0)) > 0:
         return None
     context = state.get("context") or {}
@@ -253,23 +355,30 @@ def _forced_action_tool(state: AgentState) -> str | None:
     message = " ".join(str(context.get("user_text") or "").casefold().split())
     if not message:
         return None
-    # Do not convert information/tutorial/read queries into write operations.
-    if re.match(
-        r"^(?:how\b|what\b|where\b|when\b|why\b|explain\b|steps\b|"
-        r"how to\b|how do i\b|how can i\b|what is\b)",
-        message,
-    ):
+
+    continuation = context.get("continuation_intent")
+
+    # Do not convert information/tutorial/read queries or cancellation into writes.
+    if _continuation_interrupted(message):
         return None
 
     recent = context.get("recent_user_messages")
     prior_text = " ".join(str(item or "").casefold() for item in (recent or [])[-5:])
     bill_terms = (
         "bill", "invoice", "బిల్", "బిల్లు", "बिल", "ரசீது", "பில்",
-        "ಬಿಲ್", "ബിൽ", "বিল", "બિલ", "ਬਿੱਲ", "ବିଲ୍",
+        "ಬಿಲ್", "ಬിൽ", "বিল", "બિલ", "ਬਿੱਲ", "ବିଲ୍",
     )
     bill_action = re.search(
         r"\b(?:create|make|prepare|generate|raise|new|add|just create|please create)\b",
         message,
+    ) or any(
+        term in message
+        for term in (
+            "చేయి", "చెయ్యి", "చేయండి", "తయారు", "వేయి", "కొట్టు", "రాయి",
+            "बना", "बनाओ", "बनाइए", "काट", "तैयार",
+            "போடு", "உருவாக்கு", "செய்",
+            "ಮಾಡಿ", "ಮಾಡು", "ഉണ്ടാക്കു", "ചെയ്യ",
+        )
     )
     read_query_lead = re.match(
         r"^(?:show|list|get|find|check|view|search|count|total|how many|summarize|summary|compare|report|tell)\b",
@@ -314,6 +423,16 @@ def _forced_action_tool(state: AgentState) -> str | None:
         and has_bill_amount
     ):
         return "prepare_khata_ledger_movement"
+
+    # An explicit new bill/Khata request above wins. Otherwise, a short
+    # slot-filling reply continues the latest unresolved intent.
+    if continuation:
+        tool = {
+            "bill": "prepare_bill_from_current_message",
+            "khata": "prepare_khata_ledger_movement",
+        }.get(str(continuation))
+        if tool and tool in available:
+            return tool
     return None
 
 
@@ -597,6 +716,9 @@ async def _call_model(state: AgentState) -> dict[str, Any]:
     )
 
     async def request_model(model_id: str):
+        http_request = (state.get("context") or {}).get("http_request")
+        if http_request is not None:
+            http_request.state.ai_provider_started = True
         client = AsyncGroq(api_key=api_key, timeout=35.0, max_retries=1)
         try:
             return await client.chat.completions.create(
@@ -895,6 +1017,19 @@ async def invoke_agent(
         config={"recursion_limit": 14},
     )
     tool_outputs = result.get("tool_outputs", [])
+    import logging
+    logging.getLogger(__name__).info(
+        "AGENT_TURN shop=%s continuation=%s rounds=%s tools=%s",
+        (context or {}).get("shop_id"),
+        (context or {}).get("continuation_intent"),
+        result.get("tool_rounds", 0),
+        [
+            (o.get("name"), (o.get("result") or {}).get("error_code")
+             or ("preview" if (o.get("result") or {}).get("action_id")
+                 else "clarify" if (o.get("result") or {}).get("needs_clarification") else "ok"))
+            for o in tool_outputs if isinstance(o, dict)
+        ],
+    )
     saved_action = _successful_pending_action(tool_outputs)
     answer = (
         _format_pending_action_answer(

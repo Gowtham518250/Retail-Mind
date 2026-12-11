@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import Response
 from sqlalchemy import text
 from zoneinfo import ZoneInfo
@@ -445,6 +445,7 @@ def _safe_provider_status(status_code) -> int:
 @router.post("/chat")
 async def agent_chat(
     data: AgentChatRequest,
+    request: Request = None,
     current_user: dict = Depends(owner_only),
     db: Session = Depends(get_db),
 ):
@@ -457,12 +458,14 @@ async def agent_chat(
         conversation_id=data.conversation_id,
         language_code=data.language_code,
         allow_actions=snapshot["access"]["actions_enabled"],
+        http_request=request,
     )
 
 
 @router.post("/voice")
 async def agent_voice(
     audio: UploadFile = File(...),
+    request: Request = None,
     conversation_id: Optional[str] = Form(None),
     language_code: str = Form("auto", max_length=16),
     current_user: dict = Depends(owner_only),
@@ -480,6 +483,8 @@ async def agent_voice(
     )
 
     try:
+        if request is not None and os.getenv("SARVAM_API_KEY"):
+            request.state.ai_provider_started = True
         # Do not bias the speech recognizer with this shop's product catalog.
         # The follow-on chat/voice-billing AI must first understand what the
         # owner actually said; inventory lookup belongs after extraction.
@@ -509,6 +514,8 @@ async def agent_voice(
     effective_language = language_code
     if language_code.strip().lower() in {"", "auto", "und"} and detected_language:
         effective_language = detected_language
+    # Sarvam was already marked as started above; if this call succeeds,
+    # any subsequent Groq call is within the same billable request.
     result = await run_chat_turn(
         db,
         shop_id=shop_id,
@@ -528,11 +535,14 @@ async def agent_voice(
 @router.post("/speech")
 async def agent_speech(
     data: AgentSpeechRequest,
+    request: Request = None,
     current_user: dict = Depends(owner_only),
     db: Session = Depends(get_db),
 ):
     """Synthesize a bounded assistant response as a WAV stream."""
     _require_agent_access(db, resolve_shop_id(current_user), "voice")
+    if request is not None and os.getenv("SARVAM_API_KEY"):
+        request.state.ai_provider_started = True
     try:
         result = await run_in_threadpool(
             synthesize_with_sarvam,
@@ -670,6 +680,15 @@ def cancel_agent_action(
     if not action:
         raise HTTPException(status_code=404, detail="Pending action not found.")
     if action.status == "CANCELLED":
+        # Retry the best-effort chat outcome write if a previous cancellation
+        # committed but the conversation-history append failed.
+        from .service import record_action_outcome
+        record_action_outcome(
+            db,
+            shop_id=shop_id,
+            action_id=action_id,
+            text="Cancelled. Nothing was saved.",
+        )
         return {"success": True, "action_id": action_id, "status": "CANCELLED"}
     if action.status == "EXPIRED":
         return {"success": True, "action_id": action_id, "status": "EXPIRED"}
@@ -678,4 +697,12 @@ def cancel_agent_action(
     action.status = "CANCELLED"
     action.updated_at = datetime.utcnow()
     db.flush()
+    db.commit()
+    from .service import record_action_outcome
+    record_action_outcome(
+        db,
+        shop_id=shop_id,
+        action_id=action_id,
+        text="Cancelled. Nothing was saved.",
+    )
     return {"success": True, "action_id": action_id, "status": "CANCELLED"}

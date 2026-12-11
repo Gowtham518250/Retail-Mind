@@ -4,7 +4,7 @@ CRUD operations for Products, Stock Movements, Batches
 Low stock alerts, inventory analytics
 """
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Form, File, UploadFile
+from fastapi import APIRouter, Depends, HTTPException, Query, Form, File, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 import asyncio
 import base64
@@ -4467,6 +4467,7 @@ def _voice_billing_item_price_evidence_transcripts(
 @router.post("/voice-billing/parse")
 async def parse_voice_billing(
     request: VoiceBillingParseRequest,
+    http_request: Request = None,
     user_id: int = Depends(check_current_user),
     db: Session = Depends(get_db),
 ):
@@ -4521,6 +4522,8 @@ async def parse_voice_billing(
             translated_search_text = sarvam_english_translation
             translation_source = "sarvam"
         else:
+            if http_request is not None:
+                http_request.state.ai_provider_started = True
             translation_started = time.perf_counter()
             translated_search_text = await _voice_billing_translate_search_query(
                 parser_transcript, request.language_code or "auto", api_key, model,
@@ -4612,6 +4615,8 @@ async def parse_voice_billing(
         )
 
         try:
+            if http_request is not None:
+                http_request.state.ai_provider_started = True
             extraction_started = time.perf_counter()
             async with httpx.AsyncClient(timeout=httpx.Timeout(25.0, connect=8.0)) as client:
                 response = await client.post(
@@ -5971,6 +5976,7 @@ def _voice_billing_supported_sarvam_language_code(value: str | None) -> str | No
 @router.post("/voice-billing/parse-audio")
 async def parse_voice_billing_audio(
     audio: UploadFile = File(...),
+    http_request: Request = None,
     language_code: str = Form("auto"),
     audio_duration_ms: Optional[int] = Form(None),
     user_id: int = Depends(check_current_user),
@@ -5993,6 +5999,8 @@ async def parse_voice_billing_audio(
         )
 
     audio_started = time.perf_counter()
+    if http_request is not None:
+        http_request.state.ai_provider_started = True
 
     async def _call_sarvam(mode: str):
         """Run one Saaras v4 output mode without blocking the async route."""
