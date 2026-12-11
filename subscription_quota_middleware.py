@@ -207,7 +207,8 @@ def _reserve_ai_quota_slot(auth: str, path: str):
             if not reservation:
                 released = db.execute(text("""
                     UPDATE rm_ai_daily_usage
-                    SET reserved_count=0, updated_at=NOW()
+                    SET used_count=used_count+reserved_count,
+                        reserved_count=0, updated_at=NOW()
                     WHERE shop_id=:shop AND usage_date=:day AND reserved_count>0
                       AND updated_at < NOW() - make_interval(secs => :stale)
                     RETURNING shop_id
@@ -217,7 +218,7 @@ def _reserve_ai_quota_slot(auth: str, path: str):
                     "stale": _STALE_RESERVATION_SECONDS,
                 }).first()
                 if released:
-                    logger.warning("Released stale AI quota reservations shop=%s", shop_id)
+                    logger.warning("Recovered stale AI quota reservations as consumed shop=%s", shop_id)
                     reservation = _try_reserve(db, shop_id, usage_date, limit)
 
         if not reservation:
