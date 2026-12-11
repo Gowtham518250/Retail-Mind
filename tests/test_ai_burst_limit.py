@@ -39,11 +39,13 @@ def test_burst_rejection_occurs_before_daily_quota_reservation(monkeypatch):
 
     monkeypatch.setattr(quota, "sessionLocal", lambda: db)
     monkeypatch.setattr(quota, "get_current_user_dict", fake_current_user)
-    monkeypatch.setattr(
-        quota,
-        "get_business_default_entitlement",
-        lambda _db, _shop_id: {"daily_ai_query_limit": 5},
-    )
+    entitlement_calls = []
+
+    def fake_entitlement(_db, _shop_id):
+        entitlement_calls.append((_db, _shop_id))
+        return {"daily_ai_query_limit": 5}
+
+    monkeypatch.setattr(quota, "get_business_default_entitlement", fake_entitlement)
     monkeypatch.setattr(quota, "_allow_ai_burst", lambda shop_id, path: False)
 
     shop_id, usage_date, response = quota._reserve_ai_quota_slot(
@@ -52,6 +54,7 @@ def test_burst_rejection_occurs_before_daily_quota_reservation(monkeypatch):
     )
 
     assert authenticated == ["test-token"]
+    assert entitlement_calls == []
     assert shop_id is None
     assert usage_date is None
     assert response.status_code == 429
