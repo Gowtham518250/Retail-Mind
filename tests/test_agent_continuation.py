@@ -60,6 +60,8 @@ def test_new_stock_or_attendance_operation_breaks_bill_continuation():
     assert _forced_action_tool(_state("add 10 kg to stock", "bill")) is None
     assert _continuation_interrupted("mark Ravi absent")
     assert _forced_action_tool(_state("mark Ravi absent", "khata")) is None
+    assert _continuation_interrupted("రవి హాజరు పెట్టు")
+    assert _forced_action_tool(_state("రవి హాజరు పెట్టు", "bill")) is None
 
 
 def test_continuation_requires_latest_recent_assistant_marker():
