@@ -107,6 +107,9 @@ def test_rejects_postgres_server_file_and_large_object_functions():
         "pg_read_binary_file('/etc/passwd')",
         "pg_stat_file('/etc/passwd')",
         "pg_catalog.lo_get(1)",
+        "dblink_exec('remote_conn', 'SELECT 1')",
+        "pg_stat_reset_shared('bgwriter')",
+        "pg_switch_wal()",
     )
     for expression in blocked_functions:
         sql = (
