@@ -723,7 +723,8 @@ def register_customer(
             from email_notifications import EmailNotificationType
             EmailNotificationService.create_notification(
                 db=db,
-                user_id=customer.id,
+                user_id=None,
+                customer_id=customer.id,
                 recipient_email=data.email,
                 notification_type=EmailNotificationType.CUSTOMER_REGISTRATION,
                 subject=subject,
@@ -2092,6 +2093,7 @@ def place_guest_order(
         customer_id=customer_id,
         total_amount=total_amount,
         payment_method=selected_payment_method,
+        fulfillment_method=pricing["fulfillment_method"],
         payment_status="PENDING" if selected_payment_method == "UPI" else "COD_DUE",
         online_setup_fee=online_setup_fee,
         coupon_code=coupon_code,
