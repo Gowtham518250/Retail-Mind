@@ -148,8 +148,36 @@ def test_audit_failure_does_not_rollback_the_callers_session():
     text = source("audit_logging.py")
     method = text.split("def log_action", 1)[1].split("def get_user_audit_history", 1)[0]
     assert "Session(bind=db.get_bind()" in method
-    assert "db.rollback()" not in method
+    assert "audit_db.rollback()" in method
+    assert "\n            db.rollback()" not in method
 
+
+
+def test_guest_pickup_mode_is_persisted_for_owner_and_customer_views():
+    text = source("online_store.py")
+    guest = text.split("def place_guest_order", 1)[1].split("def _guest_phone_matches_verified", 1)[0]
+    assert 'fulfillment_method=pricing["fulfillment_method"]' in guest
+    assert '"fulfillment_method": order.fulfillment_method or "DELIVERY"' in text
+    assert '"fulfillment_method": o.fulfillment_method or "DELIVERY"' in text
+
+
+def test_welcome_email_is_persisted_against_customer_identity():
+    online = source("online_store.py")
+    register = online.split("def register_customer", 1)[1].split('@router.post("/customer/login")', 1)[0]
+    assert "EmailNotificationService.create_notification" in register
+    assert "customer_id=customer.id" in register
+    email = source("email_notifications.py")
+    model = email.split("class EmailNotification(Base)", 1)[1].split("class EmailNotificationService", 1)[0]
+    assert "customer_id = Column" in model
+    assert "user_id = Column" in model and "nullable=True" in model
+
+
+def test_email_customer_reference_and_order_fields_are_migrated():
+    migration = source("alembic/versions/063_preproduction_integrity_hardening.py")
+    assert '"customer_id" not in columns' in migration
+    assert '"fulfillment_method" not in columns' in migration
+    assert '"otp_ciphertext" not in columns' in migration
+    assert '"otp_display" in columns' in migration
 
 def test_retired_qr_bill_routes_return_gone():
     text = source("legacy_bill_routes.py")
