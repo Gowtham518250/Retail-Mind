@@ -695,6 +695,9 @@ async def _call_model(state: AgentState) -> dict[str, Any]:
     )
 
     async def request_model(model_id: str):
+        http_request = (state.get("context") or {}).get("http_request")
+        if http_request is not None:
+            http_request.state.ai_provider_started = True
         client = AsyncGroq(api_key=api_key, timeout=35.0, max_retries=1)
         try:
             return await client.chat.completions.create(
