@@ -445,7 +445,7 @@ def _safe_provider_status(status_code) -> int:
 @router.post("/chat")
 async def agent_chat(
     data: AgentChatRequest,
-    request: Request,
+    request: Request = None,
     current_user: dict = Depends(owner_only),
     db: Session = Depends(get_db),
 ):
@@ -464,8 +464,8 @@ async def agent_chat(
 
 @router.post("/voice")
 async def agent_voice(
-    request: Request,
     audio: UploadFile = File(...),
+    request: Request = None,
     conversation_id: Optional[str] = Form(None),
     language_code: str = Form("auto", max_length=16),
     current_user: dict = Depends(owner_only),
@@ -483,7 +483,7 @@ async def agent_voice(
     )
 
     try:
-        if os.getenv("SARVAM_API_KEY"):
+        if request is not None and os.getenv("SARVAM_API_KEY"):
             request.state.ai_provider_started = True
         # Do not bias the speech recognizer with this shop's product catalog.
         # The follow-on chat/voice-billing AI must first understand what the
@@ -535,13 +535,13 @@ async def agent_voice(
 @router.post("/speech")
 async def agent_speech(
     data: AgentSpeechRequest,
-    request: Request,
+    request: Request = None,
     current_user: dict = Depends(owner_only),
     db: Session = Depends(get_db),
 ):
     """Synthesize a bounded assistant response as a WAV stream."""
     _require_agent_access(db, resolve_shop_id(current_user), "voice")
-    if os.getenv("SARVAM_API_KEY"):
+    if request is not None and os.getenv("SARVAM_API_KEY"):
         request.state.ai_provider_started = True
     try:
         result = await run_in_threadpool(
