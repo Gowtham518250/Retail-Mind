@@ -4522,6 +4522,8 @@ async def parse_voice_billing(
             translated_search_text = sarvam_english_translation
             translation_source = "sarvam"
         else:
+            if http_request is not None:
+                http_request.state.ai_provider_started = True
             translation_started = time.perf_counter()
             translated_search_text = await _voice_billing_translate_search_query(
                 parser_transcript, request.language_code or "auto", api_key, model,
@@ -4613,6 +4615,8 @@ async def parse_voice_billing(
         )
 
         try:
+            if http_request is not None:
+                http_request.state.ai_provider_started = True
             extraction_started = time.perf_counter()
             async with httpx.AsyncClient(timeout=httpx.Timeout(25.0, connect=8.0)) as client:
                 response = await client.post(
@@ -5971,6 +5975,7 @@ def _voice_billing_supported_sarvam_language_code(value: str | None) -> str | No
 
 @router.post("/voice-billing/parse-audio")
 async def parse_voice_billing_audio(
+    http_request: Request,
     audio: UploadFile = File(...),
     language_code: str = Form("auto"),
     audio_duration_ms: Optional[int] = Form(None),
@@ -5994,6 +5999,7 @@ async def parse_voice_billing_audio(
         )
 
     audio_started = time.perf_counter()
+    http_request.state.ai_provider_started = True
 
     async def _call_sarvam(mode: str):
         """Run one Saaras v4 output mode without blocking the async route."""
