@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
 
-from fastapi import Form, File, UploadFile, HTTPException, Depends, APIRouter, Body
+from fastapi import Form, File, UploadFile, HTTPException, Depends, APIRouter, Body, Request
 from fastapi.concurrency import run_in_threadpool
 import httpx
 from fastapi.encoders import jsonable_encoder
@@ -4236,6 +4236,7 @@ async def _read_voice_upload(audio: UploadFile) -> tuple[bytes, str, str]:
 
 @app.post("/askquery/transcribe")
 async def transcribe_ask_query_audio(
+    request: Request,
     audio: UploadFile = File(...),
     language_code: str = Form(...),
     user_id: int = Depends(check_current_user),
@@ -4246,6 +4247,7 @@ async def transcribe_ask_query_audio(
         raise HTTPException(status_code=422, detail="Unsupported voice language.")
 
     content, filename, media_type = await _read_voice_upload(audio)
+    request.state.ai_provider_started = True
     transcription = await run_in_threadpool(
         _transcribe_audio_with_sarvam,
         content,
@@ -4347,6 +4349,7 @@ async def translate_ask_query_answer(
 
 @app.post("/askquery/voice")
 async def ask_query_voice(
+    request: Request,
     audio: UploadFile = File(...),
     language_code: str = Form(...),
     db: Session = Depends(get_db),
@@ -4358,6 +4361,7 @@ async def ask_query_voice(
         raise HTTPException(status_code=422, detail="Unsupported voice language.")
 
     content, filename, media_type = await _read_voice_upload(audio)
+    request.state.ai_provider_started = True
     transcript = await run_in_threadpool(
         _transcribe_audio_with_sarvam,
         content,
@@ -4373,6 +4377,7 @@ async def ask_query_voice(
         language_code=language_code,
         db=db,
         user_id=user_id,
+        request=request,
     )
     english_query = str(
         result.get("translated_query") or result.get("query") or transcript
@@ -4442,6 +4447,7 @@ def _product_discovery_distance_km(lat1: float, lon1: float, lat2: float, lon2: 
 
 @app.post("/askquery/product-discovery")
 async def ask_query_product_discovery(
+    request: Request,
     query: str = Form(...),
     language_code: str = Form("en"),
     latitude: float | None = Form(None),
@@ -4532,6 +4538,7 @@ async def ask_query_product_discovery(
             return {"error": "The search provider is temporarily unavailable."}
 
     try:
+        request.state.ai_provider_started = True
         async with httpx.AsyncClient(timeout=httpx.Timeout(12.0, connect=5.0)) as client:
             tasks = [provider_search(client, shopping_params)]
             if map_params is not None:
@@ -4659,6 +4666,7 @@ def _run_query_sync(func, *args, **kwargs):
 @app.post("/askquery")
 def ask_query(
     query: str = Form(...),
+    request: Request = None,
     language_code: str = Form("en"),
     db: Session = Depends(get_db),
     user_id: int = Depends(check_current_user),
@@ -4684,6 +4692,8 @@ def ask_query(
     )
     translation_used = language_code != "en" or any(not char.isascii() for char in query)
     if translation_used:
+        if request is not None:
+            request.state.ai_provider_started = True
         vocabulary_token = _QUERY_SHOP_VOCABULARY.set(shop_vocabulary)
         try:
             translated = _run_query_sync(_translate_query_and_classify, query, language_code)
@@ -5158,6 +5168,8 @@ def ask_query(
             detail="AI SQL generation is not configured. Set GROQ_API_KEY on the Retail Mind backend.",
         )
 
+    if request is not None:
+        request.state.ai_provider_started = True
     print("🔥 ENDPOINT CALLED")
     print("QUERY ENGINE VERSION:", QUERY_ENGINE_VERSION)
     print("QUERY:", query)
