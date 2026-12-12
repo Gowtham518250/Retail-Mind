@@ -108,8 +108,8 @@ class ReportService:
             StockMovement.product_id == Product.id,
             Product.user_id == user_id,
             StockMovement.movement_type == "OUT",
-            StockMovement.created_at >= datetime.combine(report_date, datetime.min.time()),
-            StockMovement.created_at < datetime.combine(report_date + timedelta(days=1), datetime.min.time())
+            StockMovement.created_at >= start_utc,
+            StockMovement.created_at < end_utc
         ).group_by(Product.product_name).order_by(
             func.sum(StockMovement.quantity).desc()
         ).first()
