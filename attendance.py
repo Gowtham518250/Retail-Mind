@@ -1151,8 +1151,14 @@ def request_leave(
     if employee.shopkeeper_id != current_user_id:
         raise HTTPException(status_code=403, detail="You can only request leave for your own workers")
 
-    from_dt = datetime.strptime(leave_request.from_date, "%Y-%m-%d").date()
-    to_dt = datetime.strptime(leave_request.to_date, "%Y-%m-%d").date()
+    try:
+        from_dt = datetime.strptime(leave_request.from_date, "%Y-%m-%d").date()
+        to_dt = datetime.strptime(leave_request.to_date, "%Y-%m-%d").date()
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=422,
+            detail="from_date and to_date must use YYYY-MM-DD format.",
+        ) from exc
     if to_dt < from_dt:
         raise HTTPException(status_code=400, detail="End date cannot be before start date")
 
@@ -1164,7 +1170,9 @@ def request_leave(
     }
     normalized_leave_type = leave_request.leave_type.upper()
     if normalized_leave_type not in valid_leave_types:
-        normalized_leave_type = leave_type_map.get(leave_request.leave_type.lower(), "PERSONAL")
+        normalized_leave_type = leave_type_map.get(leave_request.leave_type.lower())
+    if normalized_leave_type not in valid_leave_types:
+        raise HTTPException(status_code=422, detail="leave_type must be VACATION, SICK, or PERSONAL.")
 
     db_leave = LeaveRequest(
         employee_id=employee.shopkeeper_id,
@@ -1221,9 +1229,17 @@ def approve_leave(
     current_user_id: int = Depends(check_current_user)
 ):
     """Approve leave request"""
-    leave = db.query(LeaveRequest).filter(LeaveRequest.id == leave_id).first()
+    leave = db.query(LeaveRequest).filter(
+        LeaveRequest.id == leave_id
+    ).with_for_update().first()
     if not leave:
         raise HTTPException(status_code=404, detail="Leave request not found")
+    leave_status = getattr(leave.status, "value", leave.status)
+    if str(leave_status).upper() != "PENDING":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Only pending leave requests can be approved (current status: {leave_status}).",
+        )
     
     # leave.employee_id is the shop owner; the worker (if any) is leave.worker_id.
     # (The old code looked up a Worker whose id equalled the *owner's* id, which
@@ -1273,9 +1289,17 @@ def reject_leave(
     current_user_id: int = Depends(check_current_user)
 ):
     """Reject leave request"""
-    leave = db.query(LeaveRequest).filter(LeaveRequest.id == leave_id).first()
+    leave = db.query(LeaveRequest).filter(
+        LeaveRequest.id == leave_id
+    ).with_for_update().first()
     if not leave:
         raise HTTPException(status_code=404, detail="Leave request not found")
+    leave_status = getattr(leave.status, "value", leave.status)
+    if str(leave_status).upper() != "PENDING":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Only pending leave requests can be rejected (current status: {leave_status}).",
+        )
     
     if leave.employee_id != current_user_id:
         raise HTTPException(status_code=403, detail="You can only reject leave for yourself or your workers")
