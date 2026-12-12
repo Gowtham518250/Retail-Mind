@@ -150,13 +150,19 @@ def _repair_gift_card_status(bind) -> None:
     }
     _ensure_enum_type(bind, type_name, labels)
 
+    if "issued_date" not in columns:
+        # Preserve historical issue time as unknown. New cards get the model's
+        # server-side timestamp default.
+        bind.execute(sa.text(
+            "ALTER TABLE gift_cards ADD COLUMN issued_date TIMESTAMP"
+        ))
+    bind.execute(sa.text(
+        "ALTER TABLE gift_cards ALTER COLUMN issued_date SET DEFAULT CURRENT_TIMESTAMP"
+    ))
+
     if column not in columns:
-        # Existing gift-card rows are preserved and receive the model's
-        # default state. This also repairs the historical table created without
-        # the field that the current ORM maps.
-        # Historical cards have no recorded lifecycle status. Keep those
-        # values NULL rather than guessing from is_active/current_balance;
-        # new records get the ACTIVE default.
+        # Preserve historical lifecycle state as unknown rather than guessing
+        # from is_active/current_balance; new cards default to ACTIVE.
         bind.execute(sa.text(
             "ALTER TABLE gift_cards ADD COLUMN status gift_card_status"
         ))

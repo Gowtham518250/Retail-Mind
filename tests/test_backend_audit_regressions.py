@@ -349,3 +349,12 @@ def test_legacy_enum_name_repair_migration_covers_all_mapped_drift():
     assert 'ADD COLUMN status gift_card_status NOT NULL DEFAULT \'ACTIVE\'' in migration
     assert "unsupported enum values" in migration
     assert "ALTER COLUMN" in migration
+
+
+
+def test_legacy_enum_migration_adds_missing_gift_card_status_and_issue_time():
+    source = read_source("alembic/versions/068_legacy_postgres_enum_name_repair.py")
+    assert 'ALTER TABLE gift_cards ADD COLUMN issued_date TIMESTAMP' in source
+    assert "ALTER COLUMN issued_date SET DEFAULT CURRENT_TIMESTAMP" in source
+    assert "ALTER TABLE gift_cards ADD COLUMN status gift_card_status" in source
+    assert "ALTER COLUMN status SET DEFAULT 'ACTIVE'" in source

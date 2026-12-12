@@ -146,6 +146,21 @@ jobs:
           if missing:
               raise SystemExit(f"Fresh schema is missing required tables: {missing}")
 
+          # Verify every mapped model column, not only table existence.
+          # This catches partially upgraded legacy databases before release.
+          missing_columns = {}
+          for table_name, model_table in Base.metadata.tables.items():
+              actual_columns = {
+                  column["name"] for column in inspector.get_columns(table_name)
+              }
+              absent = sorted(set(model_table.columns.keys()) - actual_columns)
+              if absent:
+                  missing_columns[table_name] = absent
+          if missing_columns:
+              raise SystemExit(
+                  f"Fresh schema is missing mapped model columns: {missing_columns}"
+              )
+
           campaign_columns = {item["name"] for item in inspector.get_columns("growth_marketing_campaigns")}
           required_campaign_columns = {
               "shop_id", "campaign_key", "headline", "caption", "status",
