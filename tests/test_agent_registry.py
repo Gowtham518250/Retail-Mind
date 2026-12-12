@@ -36,7 +36,7 @@ from agentic.tools import (
 )
 from models import (
     AgentConversation, AgentMessage, AgentPendingAction, AgentToolExecution,
-    AgentShopSettings,
+    AgentShopSettings, Customer,
 )
 from agentic.access import resolve_agent_access
 from sarvam_tts import clean_speech_text, sarvam_tts_language_code
