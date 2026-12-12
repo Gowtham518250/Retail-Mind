@@ -1744,6 +1744,19 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
             "bill_draft": _bill_draft(parsed, explicit_customer_name, customer_phone),
         }
 
+    # Product identity uncertainty must be resolved before asking for customer
+    # details; otherwise the owner receives the wrong clarification prompt.
+    for parsed_item in (parsed.get("items") or []):
+        if isinstance(parsed_item, dict) and parsed_item.get("name_needs_confirmation"):
+            return {
+                "success": False,
+                "needs_clarification": True,
+                "message": parsed_item.get("name_warning")
+                or "Please confirm the product name before preparing the invoice preview.",
+                "parser": parsed,
+                "bill_draft": _bill_draft(parsed, explicit_customer_name, customer_phone),
+            }
+
     if parsed.get("needs_clarification"):
         # The extractor may set a broad clarification flag when it recovered a
         # quantity from the source speech. If product, quantity and unit are
@@ -1770,10 +1783,20 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
                 "bill_draft": _bill_draft(parsed, explicit_customer_name, customer_phone),
             }
 
+    is_bill_follow_up = (
+        _is_bill_follow_up_message(user_text)
+        or context.get("continuation_intent") == "bill"
+    )
+    # A new standalone sale with no customer details remains a walk-in/cash
+    # sale. Do not borrow identity from older messages in the conversation.
+    # For a follow-up or a partially supplied identity, require clarification.
+    if not explicit_customer_name and not customer_phone and not is_bill_follow_up:
+        explicit_customer_name = "Cash Customer"
+
     identity_missing = []
     if not explicit_customer_name:
         identity_missing.append("customer_name")
-    if not customer_phone:
+    if not customer_phone and (is_bill_follow_up or explicit_customer_name != "Cash Customer"):
         identity_missing.append("customer_phone")
     if identity_missing:
         missing_labels = []
