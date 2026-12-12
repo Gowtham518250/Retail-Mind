@@ -1317,6 +1317,7 @@ def _attendance_analytics_records(
     owner_id: int,
     cutoff_date: date,
     worker_id: Optional[int] = None,
+    include_all_workers: bool = True,
 ) -> list[dict]:
     """Combine legacy daily rows with the newer shift-based attendance table.
 
@@ -1330,7 +1331,12 @@ def _attendance_analytics_records(
         Attendance.employee_id == owner_id,
         Attendance.attendance_date >= cutoff_date,
     )
-    if worker_id is not None:
+    if include_all_workers:
+        if worker_id is not None:
+            legacy_query = legacy_query.filter(Attendance.worker_id == worker_id)
+    elif worker_id is None:
+        legacy_query = legacy_query.filter(Attendance.worker_id.is_(None))
+    else:
         legacy_query = legacy_query.filter(Attendance.worker_id == worker_id)
 
     for legacy in legacy_query.all():
@@ -1360,12 +1366,16 @@ def _attendance_analytics_records(
             FROM attendance_shifts
             WHERE employee_id = :owner_id
               AND attendance_date >= :cutoff_date
-              AND (:worker_id IS NULL OR worker_id = :worker_id)
+              AND (
+                  :include_all_workers
+                  OR worker_id IS NOT DISTINCT FROM :worker_id
+              )
             ORDER BY attendance_date, check_in_time
         """), {
             "owner_id": owner_id,
             "cutoff_date": cutoff_date,
             "worker_id": worker_id,
+            "include_all_workers": include_all_workers,
         }).mappings().all()
 
         for row in shift_rows:
@@ -1500,6 +1510,7 @@ def get_employee_analytics(
         owner_id=current_user_id,
         cutoff_date=cutoff_date,
         worker_id=selected_worker_id,
+        include_all_workers=False,
     )
 
     present = sum(1 for r in records if r["status"] == "PRESENT")
