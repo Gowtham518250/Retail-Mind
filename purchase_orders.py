@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Optional, List
 from datetime import date, datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
+from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -73,6 +74,30 @@ def _status_value(status) -> str:
 
 def _money(value) -> Decimal:
     return Decimal(str(value or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+_STOCK_QUANTITY_STEP = Decimal("0.001")
+_MAX_STOCK_QUANTITY = Decimal("999999999.999")
+
+
+def _normalize_receipt_quantity(value) -> Decimal:
+    """Normalize to the Numeric(12, 3) scale used by products and stock movements."""
+    try:
+        quantity = Decimal(str(value))
+        if not quantity.is_finite() or quantity <= 0:
+            raise HTTPException(status_code=422, detail="Receipt quantity must be finite and greater than zero.")
+        normalized = quantity.quantize(_STOCK_QUANTITY_STEP, rounding=ROUND_HALF_UP)
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="Receipt quantity is invalid.") from exc
+
+    if normalized <= 0:
+        raise HTTPException(
+            status_code=422,
+            detail="Receipt quantity is below the minimum supported precision of 0.001.",
+        )
+    if normalized > _MAX_STOCK_QUANTITY:
+        raise HTTPException(status_code=422, detail="Receipt quantity exceeds the supported stock precision.")
+    return normalized
 
 
 def _normalized_po_items(items: List[POItem], db: Session, shop_id: int) -> list[dict]:
@@ -266,16 +291,33 @@ def _receive_po_items(db: Session, shop_id: int, po_id: int, idempotency_key: st
         raise HTTPException(status_code=422, detail="A receipt cannot contain the same purchase-order line more than once.")
 
     expected_receipt = {}
+    normalized_quantities = {}
     for entry in requested_items:
         item_index = int(entry["item_index"])
         if item_index < 0 or item_index >= len(items_data):
             raise HTTPException(status_code=422, detail=f"Invalid purchase-order item index: {item_index}.")
-        quantity = Decimal(str(entry["quantity"]))
-        if not quantity.is_finite() or quantity <= 0:
-            raise HTTPException(status_code=422, detail="Receipt quantities must be finite and greater than zero.")
-        product_id = items_data[item_index].get("product_id")
-        # A line may be linked by a unique product name on its first receipt.
-        # Its product ID is written into items_json when that receipt commits.
+        quantity = _normalize_receipt_quantity(entry["quantity"])
+        normalized_quantities[item_index] = quantity
+
+        item = items_data[item_index]
+        product_id = item.get("product_id")
+        if product_id is None:
+            # Older purchase orders may contain only a product name. Resolve a
+            # unique, active product before comparing an existing receipt replay.
+            product_name = str(item.get("product_name") or "").strip()
+            candidates = db.query(Product.id).filter(
+                Product.user_id == shop_id,
+                func.lower(Product.product_name) == product_name.lower(),
+                Product.is_active.is_(True),
+            ).order_by(Product.id).limit(2).all() if product_name else []
+            if len(candidates) == 1:
+                product_id = int(candidates[0][0])
+            elif len(candidates) > 1:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"More than one inventory product matches '{product_name}'. Select the exact product before receiving.",
+                )
+
         expected_receipt[item_index] = (
             int(product_id) if product_id is not None else None,
             quantity,
@@ -323,7 +365,7 @@ def _receive_po_items(db: Session, shop_id: int, po_id: int, idempotency_key: st
             item = items_data[item_index]
             ordered_qty = Decimal(str(item.get("quantity") or 0))
             received_qty = Decimal(str(item.get("received_quantity") or 0))
-            receipt_qty = Decimal(str(entry["quantity"]))
+            receipt_qty = normalized_quantities[item_index]
             if ordered_qty <= 0 or received_qty < 0:
                 raise HTTPException(status_code=409, detail="Purchase order contains an invalid quantity.")
             remaining_qty = ordered_qty - received_qty
@@ -343,7 +385,7 @@ def _receive_po_items(db: Session, shop_id: int, po_id: int, idempotency_key: st
                     Product.user_id == shop_id,
                     Product.product_name.ilike(product_name),
                     Product.is_active.is_(True),
-                ).limit(2).all() if product_name else []
+                ).order_by(Product.id).with_for_update().limit(2).all() if product_name else []
                 if len(candidates) == 1:
                     product = candidates[0]
                     item["product_id"] = product.id

@@ -1,3 +1,4 @@
+import hashlib
 import json
 from decimal import Decimal
 
@@ -149,3 +150,70 @@ def test_first_receipt_can_link_an_unmapped_po_line_by_unique_product_name(shop_
     assert saved_item["product_id"] == product.id
     assert Decimal(str(product.current_stock)) == Decimal("7.000")
     assert Decimal(str(saved_item["received_quantity"])) == Decimal("4.0")
+
+
+
+def test_fractional_receipt_is_normalized_to_storage_precision_and_exact_retry_succeeds(shop_db):
+    db, user, product = shop_db
+    po = _order(db, user, product)
+
+    first = _receive_po_items(
+        db, user.id, po.id, "receipt-precision-0001",
+        [{"item_index": 0, "quantity": Decimal("1.2345")}],
+    )
+    replay = _receive_po_items(
+        db, user.id, po.id, "receipt-precision-0001",
+        [{"item_index": 0, "quantity": Decimal("1.2345")}],
+    )
+
+    db.refresh(product)
+    movement = db.query(StockMovement).one()
+    db.refresh(po)
+    saved_item = json.loads(po.items_json)[0]
+
+    assert first["duplicate"] is False
+    assert replay["duplicate"] is True
+    assert Decimal(str(movement.quantity)) == Decimal("1.235")
+    assert Decimal(str(product.current_stock)) == Decimal("4.235")
+    assert Decimal(str(saved_item["received_quantity"])) == Decimal("1.235")
+
+
+def test_name_only_legacy_purchase_order_receipt_replay_resolves_product_before_compare(shop_db):
+    db, user, product = shop_db
+    key = "legacy-name-receipt-0001"
+    po = PurchaseOrder(
+        shop_id=user.id,
+        supplier_name="Supplier A",
+        status=PurchaseOrderStatus.PARTIALLY_RECEIVED,
+        total_cost=Decimal("400"),
+        idempotency_key=None,
+        items_json=json.dumps([{
+            "product_id": None,
+            "product_name": "Rice",
+            "quantity": 10.0,
+            "unit_cost": 40.0,
+            "received_quantity": 4.0,
+        }]),
+    )
+    db.add(po)
+    db.commit()
+    db.refresh(po)
+
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:28]
+    db.add(StockMovement(
+        product_id=product.id,
+        movement_type="IN",
+        quantity=Decimal("4.000"),
+        reason="Purchase Order Receipt",
+        reference_id=f"PO-{po.id}-R-{digest}-0",
+    ))
+    db.commit()
+
+    replay = _receive_po_items(
+        db, user.id, po.id, key,
+        [{"item_index": 0, "quantity": Decimal("4.000")}],
+    )
+
+    assert replay["duplicate"] is True
+    assert replay["stock_updates"] == []
+    assert db.query(StockMovement).count() == 1
