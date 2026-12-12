@@ -276,9 +276,7 @@ def test_attendance_confirmation_rejects_missing_or_wrong_worker_pin():
 
     class ConfirmQuery(_Query):
         def first(self):
-            if self.result is Worker:
-                return worker
-            return action
+            return self.result
 
     class ConfirmDb:
         def query(self, model):
