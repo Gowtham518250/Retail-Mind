@@ -429,7 +429,7 @@ def test_batch_invoice_sync_rejects_changed_payment_state_on_invoice_replay():
         "def _apply_synced_invoice(",
         "def _sync_invoice_outcome(",
     )
-    assert 'return "payment_conflict"' in apply
+    assert 'else "payment_conflict"' in apply
     assert "_invoice_payment_snapshot_matches(existing, payment_facts)" in apply
     assert "paid_amount < 0 or paid_amount > facts[\"total_amount\"]" in payment_facts
     assert "invoice_payment_state_mismatch_use_payment_write" in source
