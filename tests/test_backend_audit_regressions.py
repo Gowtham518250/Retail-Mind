@@ -315,3 +315,17 @@ def test_active_shift_attendance_mutations_lock_employee_and_shift_rows():
     assert "FOR UPDATE" in check_out
     assert "RETURNING id" in check_out
     assert "if updated_id is None:" in check_out
+
+
+
+def test_universal_transaction_enum_migration_repairs_legacy_postgres_type():
+    migration = read_source(
+        "alembic/versions/067_universal_transaction_enum_repair.py"
+    )
+    assert 'revision = "067_universal_transaction_enum_repair"' in migration
+    assert 'down_revision = "066_online_order_idempotency_fingerprint"' in migration
+    assert "CREATE TYPE universal_transaction_type AS ENUM" in migration
+    assert "ALTER TABLE universal_transactions" in migration
+    assert "USING upper(tx_type::text)::universal_transaction_type" in migration
+    assert "invalid_values" in migration
+    assert "universal_transactions.tx_type did not migrate" in migration

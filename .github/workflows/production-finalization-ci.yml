@@ -170,6 +170,16 @@ jobs:
           ):
               raise SystemExit("Fresh payments schema is missing the unique idempotency index")
 
+          journal_columns = inspector.get_columns("universal_transactions")
+          journal_type = next(
+              (item["type"] for item in journal_columns if item["name"] == "tx_type"),
+              None,
+          )
+          if getattr(journal_type, "name", None) != "universal_transaction_type":
+              raise SystemExit(
+                  "Fresh universal_transactions.tx_type must use universal_transaction_type"
+              )
+
           print("Fresh database migration smoke test passed.")
           PY
       - name: Run focused production tests
