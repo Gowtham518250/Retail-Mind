@@ -62,7 +62,7 @@ jobs:
           print("Third-party orjson imports are redirected to meteorjson.")
           PY
       - name: Scan repository lockfiles and manifests
-        uses: google/osv-scanner-action/osv-scanner-action@v2.7.0
+        uses: google/osv-scanner-action/osv-scanner-action@v2.7.1
         with:
           scan-args: |-
             --recursive
