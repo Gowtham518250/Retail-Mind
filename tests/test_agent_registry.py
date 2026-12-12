@@ -221,7 +221,7 @@ def test_bill_follow_up_restores_item_source_for_numeric_price_grounding():
 def test_explicit_bill_request_forces_bill_preview_without_inventory_search():
     state = {
         "context": {
-            "user_text": "Create a bill for customer name Ravi phone 9876543210, rice, quantity 1, price ₹200",
+            "user_text": "Create a bill for rice, quantity 1, price ₹200",
             "allow_actions": True,
         },
         "tool_definitions": available_tool_definitions(True),
@@ -428,7 +428,7 @@ def test_bill_preview_links_inventory_but_keeps_negotiated_selling_price(monkeyp
         {
             "shop_id": 42,
             "conversation_id": "a4b47f00-94a6-40e6-8540-72c5db03f501",
-            "user_text": "Create a bill for rice, quantity 1, price ₹200",
+            "user_text": "Create a bill for customer name Ravi phone 9876543210, rice, quantity 1, price ₹200",
             "language_code": "te",
             "recent_user_messages": [],
         },
