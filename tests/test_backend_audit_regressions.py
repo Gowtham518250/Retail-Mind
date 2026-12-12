@@ -359,3 +359,11 @@ def test_legacy_enum_migration_adds_missing_gift_card_status_and_issue_time():
     assert "ALTER COLUMN issued_date SET DEFAULT CURRENT_TIMESTAMP" in source
     assert "ALTER TABLE gift_cards ADD COLUMN status gift_card_status" in source
     assert "ALTER COLUMN status SET DEFAULT 'ACTIVE'" in source
+
+
+
+def test_predeploy_schema_guard_checks_mapped_model_columns():
+    source = read_source("predeploy_db.py")
+    assert "Base.metadata.tables.items()" in source
+    assert "model_table.columns.keys()" in source
+    assert "missing model columns" in source

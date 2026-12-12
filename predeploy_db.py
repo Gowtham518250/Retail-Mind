@@ -39,8 +39,9 @@ def main() -> None:
     from db import engine
     from models import Base
 
+    inspector = inspect(engine)
     expected_tables = set(Base.metadata.tables.keys())
-    actual_tables = set(inspect(engine).get_table_names())
+    actual_tables = set(inspector.get_table_names())
     missing_tables = sorted(expected_tables - actual_tables)
     if missing_tables:
         raise RuntimeError(
@@ -48,9 +49,28 @@ def main() -> None:
             + ", ".join(missing_tables)
         )
 
+    # Verify all mapped columns as well. A present table can still be unusable
+    # when a legacy database is missing a column that SQLAlchemy selects.
+    missing_columns = {}
+    for table_name, model_table in Base.metadata.tables.items():
+        actual_columns = {
+            column["name"] for column in inspector.get_columns(table_name)
+        }
+        absent = sorted(set(model_table.columns.keys()) - actual_columns)
+        if absent:
+            missing_columns[table_name] = absent
+    if missing_columns:
+        raise RuntimeError(
+            "Database schema is incomplete after migrations; missing model columns: "
+            + "; ".join(
+                f"{table}: {', '.join(columns)}"
+                for table, columns in sorted(missing_columns.items())
+            )
+        )
+
     print(
         f"[PREDEPLOY] Database bootstrap completed; verified "
-        f"{len(expected_tables)} model tables.",
+        f"{len(expected_tables)} model tables and all mapped columns.",
         flush=True,
     )
 
