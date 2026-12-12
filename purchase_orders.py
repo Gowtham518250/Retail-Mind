@@ -274,9 +274,12 @@ def _receive_po_items(db: Session, shop_id: int, po_id: int, idempotency_key: st
         if not quantity.is_finite() or quantity <= 0:
             raise HTTPException(status_code=422, detail="Receipt quantities must be finite and greater than zero.")
         product_id = items_data[item_index].get("product_id")
-        if product_id is None:
-            raise HTTPException(status_code=409, detail=f"Purchase-order line {item_index + 1} has not been linked to an inventory product.")
-        expected_receipt[item_index] = (int(product_id), quantity)
+        # A line may be linked by a unique product name on its first receipt.
+        # Its product ID is written into items_json when that receipt commits.
+        expected_receipt[item_index] = (
+            int(product_id) if product_id is not None else None,
+            quantity,
+        )
 
     duplicate_movements = db.query(StockMovement).filter(
         StockMovement.reference_id.like(reference_prefix + "-%")

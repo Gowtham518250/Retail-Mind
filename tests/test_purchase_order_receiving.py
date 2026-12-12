@@ -124,3 +124,28 @@ def test_receipt_replay_with_changed_quantity_is_rejected_without_adding_stock(s
     assert Decimal(str(product.current_stock)) == Decimal("7.000")
     assert Decimal(str(json.loads(po.items_json)[0]["received_quantity"])) == Decimal("4.0")
     assert db.query(StockMovement).count() == 1
+
+
+def test_first_receipt_can_link_an_unmapped_po_line_by_unique_product_name(shop_db):
+    db, user, product = shop_db
+    po = _order(db, user, product)
+    items = json.loads(po.items_json)
+    items[0]["product_id"] = None
+    po.items_json = json.dumps(items)
+    db.commit()
+
+    result = _receive_po_items(
+        db,
+        user.id,
+        po.id,
+        "receipt-name-link-0001",
+        [{"item_index": 0, "quantity": Decimal("4")}],
+    )
+
+    db.refresh(product)
+    db.refresh(po)
+    saved_item = json.loads(po.items_json)[0]
+    assert result["duplicate"] is False
+    assert saved_item["product_id"] == product.id
+    assert Decimal(str(product.current_stock)) == Decimal("7.000")
+    assert Decimal(str(saved_item["received_quantity"])) == Decimal("4.0")
