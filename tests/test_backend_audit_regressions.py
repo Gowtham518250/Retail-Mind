@@ -329,3 +329,23 @@ def test_universal_transaction_enum_migration_repairs_legacy_postgres_type():
     assert "USING upper(tx_type::text)::universal_transaction_type" in migration
     assert "invalid_values" in migration
     assert "universal_transactions.tx_type did not migrate" in migration
+
+
+
+def test_legacy_enum_name_repair_migration_covers_all_mapped_drift():
+    migration = read_source(
+        "alembic/versions/068_legacy_postgres_enum_name_repair.py"
+    )
+    for table, column, type_name in (
+        ("agent_escalations", "priority", "task_priority"),
+        ("agent_escalations", "status", "task_status"),
+        ("bank_reconciliations", "status", "bank_reconciliation_status"),
+        ("customer_credit_scores", "score_badge", "score_badge"),
+        ("online_orders", "order_status", "online_order_status"),
+        ("purchase_orders", "status", "purchase_order_status"),
+    ):
+        assert f'("{table}", "{column}", "{type_name}"' in migration
+    assert "def _repair_gift_card_status" in migration
+    assert 'ADD COLUMN status gift_card_status NOT NULL DEFAULT \'ACTIVE\'' in migration
+    assert "unsupported enum values" in migration
+    assert "ALTER COLUMN" in migration

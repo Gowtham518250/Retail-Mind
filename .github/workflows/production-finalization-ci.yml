@@ -216,6 +216,7 @@ jobs:
           pytest -q tests/test_online_order_cancellation.py
           pytest -q tests/test_backend_audit_regressions.py
           pytest -q tests/test_universal_transaction_enum_migration_postgres.py
+          pytest -q tests/test_legacy_enum_name_migration_postgres.py
           pytest -q tests/test_billing.py
           pytest -q tests/test_access_token_boundaries.py
           pytest -q tests/test_production_edge_hardening.py
