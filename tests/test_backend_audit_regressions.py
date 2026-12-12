@@ -279,3 +279,39 @@ def test_purchase_order_receipt_replay_compares_exact_line_payload():
     )
     assert "actual_receipt != expected_receipt" in receipt
     assert "Receipt idempotency key was reused with different line quantities or products." in receipt
+
+
+
+def test_active_shift_attendance_mutations_lock_employee_and_shift_rows():
+    source = read_source("production_boot.py")
+    resolver = function_block(
+        source,
+        "def _resolve_employee(",
+        "def _parse_attendance_datetime(",
+    )
+    check_in = function_block(
+        source,
+        "def shift_check_in(",
+        "def shift_check_out(",
+    )
+    check_out = function_block(
+        source,
+        "def shift_check_out(",
+        "def make_shift_attendance_endpoint(",
+    )
+
+    # Locking the owning row prevents NULL worker_id owner check-ins from
+    # racing past PostgreSQL's ordinary UNIQUE NULL semantics.
+    assert "def _resolve_employee(employee_id, current_user_id, db, *, lock: bool = False)" in resolver
+    assert "worker_query = worker_query.with_for_update()" in resolver
+    assert "user_query = user_query.with_for_update()" in resolver
+    assert "_resolve_employee(" in check_in and "lock=True" in check_in
+    assert "_resolve_employee(" in check_out and "lock=True" in check_out
+
+    # The patched production routes, not just attendance.py's original route,
+    # must lock the existing shift and avoid a second sync event after a lost update.
+    assert "FOR UPDATE" in check_in
+    assert "except IntegrityError:" in check_in
+    assert "FOR UPDATE" in check_out
+    assert "RETURNING id" in check_out
+    assert "if updated_id is None:" in check_out
