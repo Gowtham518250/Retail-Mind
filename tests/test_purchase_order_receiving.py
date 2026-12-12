@@ -108,3 +108,19 @@ def test_purchase_order_creation_uses_idempotency_key_and_conflict_guard(shop_db
     with pytest.raises(HTTPException) as exc:
         create_purchase_order(changed, db=db, current_user={"user_id": user.id})
     assert exc.value.status_code == 409
+
+
+def test_receipt_replay_with_changed_quantity_is_rejected_without_adding_stock(shop_db):
+    db, user, product = shop_db
+    po = _order(db, user, product)
+    _receive_po_items(db, user.id, po.id, "receipt-key-0002", [{"item_index": 0, "quantity": Decimal("4")}])
+
+    with pytest.raises(HTTPException) as exc:
+        _receive_po_items(db, user.id, po.id, "receipt-key-0002", [{"item_index": 0, "quantity": Decimal("5")}])
+
+    db.refresh(product)
+    db.refresh(po)
+    assert exc.value.status_code == 409
+    assert Decimal(str(product.current_stock)) == Decimal("7.000")
+    assert Decimal(str(json.loads(po.items_json)[0]["received_quantity"])) == Decimal("4.0")
+    assert db.query(StockMovement).count() == 1

@@ -552,6 +552,82 @@ class GuestOrder(BaseModel):
     coupon_code: Optional[str] = Field(None, min_length=3, max_length=50)
     payment_method: Literal["COD", "UPI"] = "COD"
     firebase_id_token: str = Field(..., min_length=1, description="Required Firebase Auth ID token proving ownership of the checkout phone number")
+def _online_order_request_fingerprint(
+    *,
+    shop_id: int,
+    items,
+    delivery_address: Optional[str],
+    fulfillment_method: Optional[str],
+    coupon_code: Optional[str],
+    payment_method: Optional[str],
+    customer_id: Optional[int] = None,
+    phone: Optional[str] = None,
+    customer_name: Optional[str] = None,
+) -> str:
+    """Fingerprint checkout intent, not prices recalculated after the first request."""
+    normalised_items = []
+    for item in items or []:
+        if isinstance(item, dict):
+            product_id = item.get("product_id")
+            quantity = item.get("quantity", item.get("qty"))
+        else:
+            product_id = getattr(item, "product_id", None)
+            quantity = getattr(item, "quantity", getattr(item, "qty", None))
+        try:
+            product_id = int(product_id)
+            quantity_decimal = Decimal(str(quantity)).normalize()
+        except (TypeError, ValueError, ArithmeticError):
+            raise HTTPException(status_code=422, detail="Order items contain an invalid product or quantity.")
+        if product_id <= 0 or not quantity_decimal.is_finite() or quantity_decimal <= 0:
+            raise HTTPException(status_code=422, detail="Order items contain an invalid product or quantity.")
+        normalised_items.append([product_id, format(quantity_decimal, "f")])
+    normalised_items.sort(key=lambda row: (row[0], row[1]))
+    normalised_phone = "".join(character for character in str(phone or "") if character.isdigit())
+    payload = {
+        "version": 1,
+        "shop_id": int(shop_id),
+        "customer_id": int(customer_id) if customer_id is not None else None,
+        "phone": normalised_phone,
+        "customer_name": " ".join(str(customer_name or "").split()).casefold(),
+        "items": normalised_items,
+        "delivery_address": " ".join(str(delivery_address or "Store pickup").split()).casefold(),
+        "fulfillment_method": str(fulfillment_method or "DELIVERY").strip().upper(),
+        "coupon_code": str(coupon_code or "").strip().upper(),
+        "payment_method": str(payment_method or "COD").strip().upper(),
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _online_order_replay_matches(
+    existing_order: OnlineOrder,
+    expected_fingerprint: str,
+    *,
+    customer_phone: Optional[str] = None,
+    customer_name: Optional[str] = None,
+) -> bool:
+    """Compare a retry to stored intent, reconstructing pre-migration rows safely."""
+    stored_fingerprint = str(getattr(existing_order, "idempotency_payload_hash", None) or "").strip()
+    if stored_fingerprint:
+        return hmac.compare_digest(stored_fingerprint, expected_fingerprint)
+    try:
+        stored_items = json.loads(existing_order.items_json or "[]")
+        legacy_fingerprint = _online_order_request_fingerprint(
+            shop_id=int(existing_order.shop_id),
+            customer_id=int(existing_order.customer_id) if customer_phone is None else None,
+            phone=customer_phone,
+            customer_name=customer_name,
+            items=stored_items,
+            delivery_address=existing_order.delivery_address,
+            fulfillment_method=existing_order.fulfillment_method,
+            coupon_code=existing_order.coupon_code,
+            payment_method=existing_order.payment_method,
+        )
+        return hmac.compare_digest(legacy_fingerprint, expected_fingerprint)
+    except Exception:
+        return False
+
+
 class OwnerOrderAction(BaseModel):
     """Optional verification payload for owner order state changes."""
     customer_otp: Optional[str] = Field(
@@ -1662,6 +1738,12 @@ def place_order(
         raise HTTPException(status_code=401, detail="Customer account is not active.")
 
     idempotency_key = (data.idempotency_key or "").strip() or None
+    request_fingerprint = _online_order_request_fingerprint(
+        shop_id=data.shop_id, customer_id=customer_id, items=data.items,
+        delivery_address=data.delivery_address or "Store pickup",
+        fulfillment_method=data.fulfillment_method, coupon_code=data.coupon_code,
+        payment_method=data.payment_method,
+    )
     if idempotency_key:
         existing_order = db.query(OnlineOrder).filter(
             OnlineOrder.shop_id == data.shop_id,
@@ -1669,6 +1751,8 @@ def place_order(
             OnlineOrder.idempotency_key == idempotency_key,
         ).first()
         if existing_order:
+            if not _online_order_replay_matches(existing_order, request_fingerprint):
+                raise HTTPException(status_code=409, detail="Idempotency key was already used for a different order payload.")
             profile = db.query(ShopProfile).filter(
                 ShopProfile.shop_id == data.shop_id
             ).first()
@@ -1774,6 +1858,7 @@ def place_order(
         items_json=json.dumps(order_items),
         order_status="PENDING",
         idempotency_key=idempotency_key,
+        idempotency_payload_hash=request_fingerprint,
     )
     db.add(order)
     try:
@@ -1803,6 +1888,34 @@ def place_order(
         ]
         db.commit()
         db.refresh(order)
+    except IntegrityError as e:
+        db.rollback()
+        if idempotency_key:
+            duplicate_order = db.query(OnlineOrder).filter(
+                OnlineOrder.shop_id == data.shop_id,
+                OnlineOrder.customer_id == customer_id,
+                OnlineOrder.idempotency_key == idempotency_key,
+            ).first()
+            if duplicate_order:
+                if not _online_order_replay_matches(duplicate_order, request_fingerprint):
+                    raise HTTPException(status_code=409, detail="Idempotency key was already used for a different order payload.")
+                profile = db.query(ShopProfile).filter(ShopProfile.shop_id == data.shop_id).first()
+                duplicate_items = json.loads(duplicate_order.items_json or "[]")
+                return {
+                    "message": "Order already placed.",
+                    "order_id": duplicate_order.id,
+                    "shop_name": profile.shop_name if profile else "",
+                    "subtotal": round(sum(float(row.get("line_total", 0) or 0) for row in duplicate_items), 2),
+                    "total_amount": float(duplicate_order.total_amount),
+                    "items": duplicate_items,
+                    "status": duplicate_order.order_status,
+                    "payment_method": duplicate_order.payment_method or "COD",
+                    "payment_status": duplicate_order.payment_status or "COD_DUE",
+                    "payment_confirmation_source": duplicate_order.payment_confirmation_source,
+                    "fulfillment_method": duplicate_order.fulfillment_method or "DELIVERY",
+                    "duplicate": True,
+                }
+        raise HTTPException(status_code=409, detail="Order creation conflicted with an existing request. Refresh order history before retrying.")
     except Exception as e:
         logger.error("Failed to save online order for shop_id=%s customer_id=%s (%s)", data.shop_id, customer_id, type(e).__name__)
         db.rollback()
@@ -1959,6 +2072,13 @@ def place_guest_order(
         logger.info("Guest checkout has no Firebase phone token: shop_id=%s", data.shop_id)
 
     idempotency_key = (data.idempotency_key or "").strip() or None
+    normalised_customer_name = sanitize_input(data.customer_name, "name")
+    request_fingerprint = _online_order_request_fingerprint(
+        shop_id=data.shop_id, phone=data.phone, customer_name=normalised_customer_name,
+        items=data.items, delivery_address=data.delivery_address or "Store pickup",
+        fulfillment_method=data.fulfillment_method, coupon_code=data.coupon_code,
+        payment_method=data.payment_method,
+    )
     if idempotency_key:
         existing_order = db.query(OnlineOrder).filter(
             OnlineOrder.shop_id == data.shop_id,
@@ -1969,6 +2089,12 @@ def place_guest_order(
                 OnlineCustomerAuth.id == existing_order.customer_id
             ).first()
             if existing_customer and existing_customer.phone == data.phone:
+                if not _online_order_replay_matches(
+                    existing_order, request_fingerprint,
+                    customer_phone=existing_customer.phone,
+                    customer_name=existing_customer.user_name,
+                ):
+                    raise HTTPException(status_code=409, detail="Idempotency key was already used for a different guest-order payload.")
                 profile = db.query(ShopProfile).filter(
                     ShopProfile.shop_id == data.shop_id
                 ).first()
@@ -2014,7 +2140,7 @@ def place_guest_order(
     if not customer:
         import secrets
         customer = OnlineCustomerAuth(
-            user_name=sanitize_input(data.customer_name, "name"),
+            user_name=normalised_customer_name,
             email=f"guest_{data.phone}@example.com",
             phone=data.phone,
             address=sanitize_input(data.delivery_address, "address"),
@@ -2108,6 +2234,7 @@ def place_guest_order(
         items_json=json.dumps(order_items),
         order_status="PENDING",
         idempotency_key=idempotency_key,
+        idempotency_payload_hash=request_fingerprint,
     )
     db.add(order)
     try:
@@ -2145,6 +2272,19 @@ def place_guest_order(
                 OnlineOrder.idempotency_key == idempotency_key,
             ).first()
             if duplicate_order:
+                duplicate_customer = db.query(OnlineCustomerAuth).filter(
+                    OnlineCustomerAuth.id == duplicate_order.customer_id
+                ).first()
+                if (
+                    duplicate_customer is None
+                    or duplicate_customer.phone != data.phone
+                    or not _online_order_replay_matches(
+                        duplicate_order, request_fingerprint,
+                        customer_phone=duplicate_customer.phone if duplicate_customer else None,
+                        customer_name=duplicate_customer.user_name if duplicate_customer else None,
+                    )
+                ):
+                    raise HTTPException(status_code=409, detail="Idempotency key was already used for a different guest-order payload.")
                 from production_hardening_middleware import _tracking_token
                 return {
                     "message": "Guest order already placed.",

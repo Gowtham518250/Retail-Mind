@@ -257,3 +257,25 @@ def test_guest_customer_account_claim_requires_country_aware_verified_phone_matc
     assert "_guest_phone_matches_verified(data.phone, decoded_phone)" in register
     assert "verified_digits.endswith(registration_digits)" not in register
     assert "existing_phone.auth_version = int(existing_phone.auth_version or 1) + 1" in register
+
+
+def test_attendance_checkout_locks_the_attendance_row_before_updating_it():
+    source = read_source("attendance.py")
+    checkout = function_block(
+        source,
+        "def employee_check_out(",
+        '@router.post("/sync-session")',
+    )
+    lookup = checkout.split("attendance = db.query(Attendance)", 1)[1].split("if not attendance", 1)[0]
+    assert ".with_for_update().first()" in lookup
+
+
+def test_purchase_order_receipt_replay_compares_exact_line_payload():
+    source = read_source("purchase_orders.py")
+    receipt = function_block(
+        source,
+        "def _receive_po_items(",
+        '@router.post("/{po_id}/receive")',
+    )
+    assert "actual_receipt != expected_receipt" in receipt
+    assert "Receipt idempotency key was reused with different line quantities or products." in receipt

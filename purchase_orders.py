@@ -253,23 +253,6 @@ def _receive_po_items(db: Session, shop_id: int, po_id: int, idempotency_key: st
 
     digest = hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()[:28]
     reference_prefix = f"PO-{po.id}-R-{digest}"
-    duplicate_movement = db.query(StockMovement.id).filter(
-        StockMovement.reference_id.like(reference_prefix + "-%")
-    ).first()
-    if duplicate_movement:
-        return {
-            "success": True, "duplicate": True, "purchase_order_id": po.id,
-            "status": _status_value(po.status), "items_json": po.items_json,
-            "stock_updates": [], "message": "This receipt was already applied; no additional stock was added.",
-        }
-
-    status = _status_value(po.status)
-    if status == "CANCELLED":
-        raise HTTPException(status_code=409, detail="Cannot receive a cancelled purchase order.")
-    if status == "DRAFT":
-        raise HTTPException(status_code=409, detail="Mark the purchase order as ordered before receiving stock.")
-    if status in {"RECEIVED", "DELIVERED"}:
-        raise HTTPException(status_code=409, detail="All ordered quantities have already been received.")
 
     try:
         items_data = json.loads(po.items_json or "[]")
@@ -281,6 +264,52 @@ def _receive_po_items(db: Session, shop_id: int, po_id: int, idempotency_key: st
     indexes = [int(entry["item_index"]) for entry in requested_items]
     if len(indexes) != len(set(indexes)):
         raise HTTPException(status_code=422, detail="A receipt cannot contain the same purchase-order line more than once.")
+
+    expected_receipt = {}
+    for entry in requested_items:
+        item_index = int(entry["item_index"])
+        if item_index < 0 or item_index >= len(items_data):
+            raise HTTPException(status_code=422, detail=f"Invalid purchase-order item index: {item_index}.")
+        quantity = Decimal(str(entry["quantity"]))
+        if not quantity.is_finite() or quantity <= 0:
+            raise HTTPException(status_code=422, detail="Receipt quantities must be finite and greater than zero.")
+        product_id = items_data[item_index].get("product_id")
+        if product_id is None:
+            raise HTTPException(status_code=409, detail=f"Purchase-order line {item_index + 1} has not been linked to an inventory product.")
+        expected_receipt[item_index] = (int(product_id), quantity)
+
+    duplicate_movements = db.query(StockMovement).filter(
+        StockMovement.reference_id.like(reference_prefix + "-%")
+    ).all()
+    if duplicate_movements:
+        actual_receipt = {}
+        prefix = reference_prefix + "-"
+        for movement in duplicate_movements:
+            movement_reference = str(movement.reference_id or "")
+            if not movement_reference.startswith(prefix):
+                raise HTTPException(status_code=409, detail="Existing receipt record cannot be verified; manual review is required.")
+            try:
+                item_index = int(movement_reference[len(prefix):])
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=409, detail="Existing receipt record cannot be verified; manual review is required.")
+            if item_index in actual_receipt:
+                raise HTTPException(status_code=409, detail="Existing receipt contains duplicate line movements; manual review is required.")
+            actual_receipt[item_index] = (int(movement.product_id), Decimal(str(movement.quantity)))
+        if actual_receipt != expected_receipt:
+            raise HTTPException(status_code=409, detail="Receipt idempotency key was reused with different line quantities or products.")
+        return {
+            "success": True, "duplicate": True, "purchase_order_id": po.id,
+            "status": _status_value(po.status), "items_json": po.items_json,
+            "stock_updates": [], "message": "This exact receipt was already applied; no additional stock was added.",
+        }
+
+    status = _status_value(po.status)
+    if status == "CANCELLED":
+        raise HTTPException(status_code=409, detail="Cannot receive a cancelled purchase order.")
+    if status == "DRAFT":
+        raise HTTPException(status_code=409, detail="Mark the purchase order as ordered before receiving stock.")
+    if status in {"RECEIVED", "DELIVERED"}:
+        raise HTTPException(status_code=409, detail="All ordered quantities have already been received.")
 
     stock_updates = []
     try:
