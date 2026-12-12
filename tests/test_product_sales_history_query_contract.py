@@ -302,6 +302,38 @@ def test_product_search_terms_remove_question_words_and_keep_multiword_product()
     ) == ["amul", "cow", "ghee", "1l"]
 
 
+def test_aggregate_sales_question_is_not_misread_as_product_name():
+    from query_retrival import (
+        _extract_product_sales_search_terms,
+        _fast_product_sales_history_query,
+        _make_deterministic_query_plan,
+    )
+
+    query = "How many sales did I make today?"
+    assert _extract_product_sales_search_terms(query) == []
+    assert _fast_product_sales_history_query(
+        query, _FakeDb([[]]), user_id=7, date_scope=_scope()
+    ) is None
+    plan = _make_deterministic_query_plan(
+        query,
+        {"kind": "exact", "start_date": date(2026, 12, 3),
+         "end_date": date(2026, 12, 3), "label": "today"},
+    )
+    assert plan["intent"] == "aggregate"
+    assert plan["metric"] == "sales_count"
+
+
+def test_quantity_unit_is_not_treated_as_part_of_product_name():
+    from query_retrival import _extract_product_sales_search_terms
+
+    assert _extract_product_sales_search_terms(
+        "How many kilograms of mutton were sold today?"
+    ) == ["mutton"]
+    assert _extract_product_sales_search_terms(
+        "How many kg mutton sales today?"
+    ) == ["mutton"]
+
+
 def test_screenshot_voice_translation_does_not_turn_ghee_into_ghee_based():
     from query_retrival import _extract_product_sales_search_terms
 
