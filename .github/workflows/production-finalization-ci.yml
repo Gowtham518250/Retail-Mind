@@ -117,7 +117,7 @@ jobs:
           pip install -r requirements-dev.txt
       - name: Compile production modules
         run: |
-          python -m py_compile             app.py production_app.py             auth_routes.py auth_hardening_service.py jwt_session_service.py session_routes.py security.py rate_limiter.py host_validation.py db_pool_config.py             distributed_job_lock.py             health_routes.py             models.py             voice_audio_validation.py             durable_sync.py             query_retrival.py query_safety.py query_answering.py support_chat_retrieval.py voice_asr_guard.py voice_billing_core.py             speech_service/app.py             invoices_billing.py             inventory.py             inventory_sync_service.py             online_store.py             growth_suite.py             backup_recovery.py             realtime.py             audit_logging.py             production_boot.py purchase_orders.py retail_intelligence.py             agentic/tools.py agentic/service.py agentic/graph.py agentic/routes.py             agentic/preview_policy.py agentic/khata_actions.py agentic/inventory_actions.py agentic/attendance_actions.py             tools/ai_query_eval.py tools/staging_config.py tools/run_staging_ai_eval.py tools/run_staging_voice_billing_eval.py
+          python -m py_compile             app.py production_app.py             auth_routes.py auth_hardening_service.py jwt_session_service.py session_routes.py security.py rate_limiter.py host_validation.py db_pool_config.py             distributed_job_lock.py             health_routes.py             predeploy_db.py             models.py             voice_audio_validation.py             durable_sync.py             query_retrival.py query_safety.py query_answering.py support_chat_retrieval.py voice_asr_guard.py voice_billing_core.py             speech_service/app.py             invoices_billing.py             inventory.py             inventory_sync_service.py             online_store.py             growth_suite.py             backup_recovery.py             realtime.py             audit_logging.py             production_boot.py purchase_orders.py retail_intelligence.py             agentic/tools.py agentic/service.py agentic/graph.py agentic/routes.py             agentic/preview_policy.py agentic/khata_actions.py agentic/inventory_actions.py agentic/attendance_actions.py             tools/ai_query_eval.py tools/staging_config.py tools/run_staging_ai_eval.py tools/run_staging_voice_billing_eval.py
       - name: Validate Alembic migration graph
         run: |
           heads="$(alembic heads)"
@@ -146,6 +146,21 @@ jobs:
           if missing:
               raise SystemExit(f"Fresh schema is missing required tables: {missing}")
 
+          # Verify every mapped model column, not only table existence.
+          # This catches partially upgraded legacy databases before release.
+          missing_columns = {}
+          for table_name, model_table in Base.metadata.tables.items():
+              actual_columns = {
+                  column["name"] for column in inspector.get_columns(table_name)
+              }
+              absent = sorted(set(model_table.columns.keys()) - actual_columns)
+              if absent:
+                  missing_columns[table_name] = absent
+          if missing_columns:
+              raise SystemExit(
+                  f"Fresh schema is missing mapped model columns: {missing_columns}"
+              )
+
           campaign_columns = {item["name"] for item in inspector.get_columns("growth_marketing_campaigns")}
           required_campaign_columns = {
               "shop_id", "campaign_key", "headline", "caption", "status",
@@ -169,6 +184,16 @@ jobs:
               for index in payment_indexes
           ):
               raise SystemExit("Fresh payments schema is missing the unique idempotency index")
+
+          journal_columns = inspector.get_columns("universal_transactions")
+          journal_type = next(
+              (item["type"] for item in journal_columns if item["name"] == "tx_type"),
+              None,
+          )
+          if getattr(journal_type, "name", None) != "universal_transaction_type":
+              raise SystemExit(
+                  "Fresh universal_transactions.tx_type must use universal_transaction_type"
+              )
 
           print("Fresh database migration smoke test passed.")
           PY
@@ -205,6 +230,8 @@ jobs:
           pytest -q tests/test_customer_otp_password_reset.py
           pytest -q tests/test_online_order_cancellation.py
           pytest -q tests/test_backend_audit_regressions.py
+          pytest -q tests/test_universal_transaction_enum_migration_postgres.py
+          pytest -q tests/test_legacy_enum_name_migration_postgres.py
           pytest -q tests/test_billing.py
           pytest -q tests/test_access_token_boundaries.py
           pytest -q tests/test_production_edge_hardening.py

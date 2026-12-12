@@ -765,14 +765,27 @@ def _ensure_shift_table():
         db.close()
 
 
-def _resolve_employee(employee_id, current_user_id, db):
-    worker = db.query(Worker).filter(Worker.id == employee_id).first()
+def _resolve_employee(employee_id, current_user_id, db, *, lock: bool = False):
+    """Resolve an owner/worker and optionally serialize attendance mutations.
+
+    Locking the owning row is important for owner self-attendance because
+    PostgreSQL UNIQUE indexes treat NULL worker_id values as distinct by
+    default. The attendance_shifts unique key alone cannot serialize those
+    owner check-ins.
+    """
+    worker_query = db.query(Worker).filter(Worker.id == employee_id)
+    if lock:
+        worker_query = worker_query.with_for_update()
+    worker = worker_query.first()
     if worker:
         if worker.shopkeeper_id != current_user_id:
             raise HTTPException(403, "You can only manage your own workers")
         return worker.shopkeeper_id, worker.id
 
-    user = db.query(User).filter(User.id == employee_id).first()
+    user_query = db.query(User).filter(User.id == employee_id)
+    if lock:
+        user_query = user_query.with_for_update()
+    user = user_query.first()
     if not user:
         raise HTTPException(404, "Employee not found")
     if employee_id != current_user_id:
@@ -1034,7 +1047,11 @@ def _patch_routes():
                 "Afternoon: 2 PM-11 PM.",
             )
 
-        actual_employee_id, worker_id = _resolve_employee(employee_id, current_user_id, db)
+        # Serialize by the owning User/Worker row before checking whether this
+        # shift exists. This also protects owner rows whose worker_id is NULL.
+        actual_employee_id, worker_id = _resolve_employee(
+            employee_id, current_user_id, db, lock=True
+        )
         today = now.date()
         row = db.execute(text("""
             SELECT id, check_in_time, check_out_time, status
@@ -1043,6 +1060,7 @@ def _patch_routes():
               AND worker_id IS NOT DISTINCT FROM :worker_id
               AND attendance_date = :attendance_date
               AND shift = :shift
+            FOR UPDATE
         """), {
             "employee_id": actual_employee_id,
             "worker_id": worker_id,
@@ -1061,19 +1079,28 @@ def _patch_routes():
                 f"{shift.title()} attendance is already active. Please check out first.",
             )
 
-        inserted_id = db.execute(text("""
-            INSERT INTO attendance_shifts
-                (employee_id, worker_id, attendance_date, shift, check_in_time, status)
-            VALUES
-                (:employee_id, :worker_id, :attendance_date, :shift, :check_in_time, 'PRESENT')
-            RETURNING id
-        """), {
-            "employee_id": actual_employee_id,
-            "worker_id": worker_id,
-            "attendance_date": today,
-            "shift": shift,
-            "check_in_time": now.replace(tzinfo=None),
-        }).scalar_one()
+        from sqlalchemy.exc import IntegrityError
+
+        try:
+            inserted_id = db.execute(text("""
+                INSERT INTO attendance_shifts
+                    (employee_id, worker_id, attendance_date, shift, check_in_time, status)
+                VALUES
+                    (:employee_id, :worker_id, :attendance_date, :shift, :check_in_time, 'PRESENT')
+                RETURNING id
+            """), {
+                "employee_id": actual_employee_id,
+                "worker_id": worker_id,
+                "attendance_date": today,
+                "shift": shift,
+                "check_in_time": now.replace(tzinfo=None),
+            }).scalar_one()
+        except IntegrityError as exc:
+            db.rollback()
+            raise HTTPException(
+                409,
+                "Attendance for this shift was already recorded. Refresh before trying again.",
+            ) from exc
         sync_event = append_sync_event(db, {
             "event_id": str(uuid.uuid4()),
             "type": "attendance.changed",
@@ -1124,7 +1151,11 @@ def _patch_routes():
         db=Depends(get_db),
         current_user_id=Depends(check_current_user),
     ):
-        actual_employee_id, worker_id = _resolve_employee(employee_id, current_user_id, db)
+        # Lock the employee identity and the selected open shift. A repeated
+        # checkout waits for the first transaction, then observes no open row.
+        actual_employee_id, worker_id = _resolve_employee(
+            employee_id, current_user_id, db, lock=True
+        )
         today = datetime.now(IST).date()
         row = db.execute(text("""
             SELECT id, employee_id, worker_id, attendance_date,
@@ -1137,6 +1168,7 @@ def _patch_routes():
               AND check_out_time IS NULL
             ORDER BY check_in_time DESC
             LIMIT 1
+            FOR UPDATE
         """), {
             "employee_id": actual_employee_id,
             "worker_id": worker_id,
@@ -1158,12 +1190,19 @@ def _patch_routes():
         if now < row["check_in_time"]:
             raise HTTPException(409, "Checkout time cannot be before check-in time.")
         hours = (now - row["check_in_time"]).total_seconds() / 3600.0
-        db.execute(text("""
+        updated_id = db.execute(text("""
             UPDATE attendance_shifts
             SET check_out_time = :check_out_time, working_hours = :working_hours,
                 checkout_reason = 'MANUAL'
             WHERE id = :id AND check_out_time IS NULL
-        """), {"check_out_time": now, "working_hours": hours, "id": row["id"]})
+            RETURNING id
+        """), {"check_out_time": now, "working_hours": hours, "id": row["id"]}).scalar_one_or_none()
+        if updated_id is None:
+            db.rollback()
+            raise HTTPException(
+                409,
+                "Attendance session was already checked out. Refresh the attendance screen.",
+            )
         sync_event = append_sync_event(db, {
             "event_id": str(uuid.uuid4()),
             "type": "attendance.changed",

@@ -1438,6 +1438,8 @@ class OnlineOrder(Base):
     delivery_address = Column(Text)
     items_json = Column(Text, nullable=False) # JSON: [{product_id, name, qty, price}, ...]
     idempotency_key = Column(String(128), nullable=True, index=True)
+    # Hash of normalized checkout intent; rejects changed-cart idempotency replays.
+    idempotency_payload_hash = Column(String(64), nullable=True)
     branch_id = Column(Integer, ForeignKey("retail_branches.id", ondelete="SET NULL"), nullable=True, index=True)
     created_at = Column(DateTime, server_default=func.now())
 

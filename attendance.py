@@ -622,7 +622,7 @@ def employee_check_out(
             Attendance.attendance_date == today,
             Attendance.worker_id == worker_id_to_store if worker_id_to_store is not None else True
         )
-    ).first()
+    ).with_for_update().first()
 
     if not attendance or not attendance.check_in_time:
         raise HTTPException(status_code=400, detail="No active check-in found for today")

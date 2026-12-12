@@ -257,3 +257,113 @@ def test_guest_customer_account_claim_requires_country_aware_verified_phone_matc
     assert "_guest_phone_matches_verified(data.phone, decoded_phone)" in register
     assert "verified_digits.endswith(registration_digits)" not in register
     assert "existing_phone.auth_version = int(existing_phone.auth_version or 1) + 1" in register
+
+
+def test_attendance_checkout_locks_the_attendance_row_before_updating_it():
+    source = read_source("attendance.py")
+    checkout = function_block(
+        source,
+        "def employee_check_out(",
+        '@router.post("/sync-session")',
+    )
+    lookup = checkout.split("attendance = db.query(Attendance)", 1)[1].split("if not attendance", 1)[0]
+    assert ".with_for_update().first()" in lookup
+
+
+def test_purchase_order_receipt_replay_compares_exact_line_payload():
+    source = read_source("purchase_orders.py")
+    receipt = function_block(
+        source,
+        "def _receive_po_items(",
+        '@router.post("/{po_id}/receive")',
+    )
+    assert "actual_receipt != expected_receipt" in receipt
+    assert "Receipt idempotency key was reused with different line quantities or products." in receipt
+
+
+
+def test_active_shift_attendance_mutations_lock_employee_and_shift_rows():
+    source = read_source("production_boot.py")
+    resolver = function_block(
+        source,
+        "def _resolve_employee(",
+        "def _parse_attendance_datetime(",
+    )
+    check_in = function_block(
+        source,
+        "def shift_check_in(",
+        "def shift_check_out(",
+    )
+    check_out = function_block(
+        source,
+        "def shift_check_out(",
+        "def make_shift_attendance_endpoint(",
+    )
+
+    # Locking the owning row prevents NULL worker_id owner check-ins from
+    # racing past PostgreSQL's ordinary UNIQUE NULL semantics.
+    assert "def _resolve_employee(employee_id, current_user_id, db, *, lock: bool = False)" in resolver
+    assert "worker_query = worker_query.with_for_update()" in resolver
+    assert "user_query = user_query.with_for_update()" in resolver
+    assert "_resolve_employee(" in check_in and "lock=True" in check_in
+    assert "_resolve_employee(" in check_out and "lock=True" in check_out
+
+    # The patched production routes, not just attendance.py's original route,
+    # must lock the existing shift and avoid a second sync event after a lost update.
+    assert "FOR UPDATE" in check_in
+    assert "except IntegrityError as exc:" in check_in
+    assert "FOR UPDATE" in check_out
+    assert "RETURNING id" in check_out
+    assert "if updated_id is None:" in check_out
+
+
+
+def test_universal_transaction_enum_migration_repairs_legacy_postgres_type():
+    migration = read_source(
+        "alembic/versions/067_universal_transaction_enum_repair.py"
+    )
+    assert 'revision = "067_universal_transaction_enum_repair"' in migration
+    assert 'down_revision = "066_online_order_idempotency_fingerprint"' in migration
+    assert "CREATE TYPE universal_transaction_type AS ENUM" in migration
+    assert "ALTER TABLE universal_transactions" in migration
+    assert "USING upper(tx_type::text)::universal_transaction_type" in migration
+    assert "invalid_values" in migration
+    assert "universal_transactions.tx_type did not migrate" in migration
+
+
+
+def test_legacy_enum_name_repair_migration_covers_all_mapped_drift():
+    migration = read_source(
+        "alembic/versions/068_legacy_postgres_enum_name_repair.py"
+    )
+    for table, column, type_name in (
+        ("agent_escalations", "priority", "task_priority"),
+        ("agent_escalations", "status", "task_status"),
+        ("bank_reconciliations", "status", "bank_reconciliation_status"),
+        ("customer_credit_scores", "score_badge", "score_badge"),
+        ("online_orders", "order_status", "online_order_status"),
+        ("purchase_orders", "status", "purchase_order_status"),
+    ):
+        assert f'("{table}", "{column}", "{type_name}"' in migration
+    assert "def _repair_gift_card_status" in migration
+    assert 'ADD COLUMN status gift_card_status' in migration
+    assert "ALTER COLUMN status SET DEFAULT 'ACTIVE'" in migration
+    assert "unsupported enum values" in migration
+    assert "ALTER COLUMN" in migration
+
+
+
+def test_legacy_enum_migration_adds_missing_gift_card_status_and_issue_time():
+    source = read_source("alembic/versions/068_legacy_postgres_enum_name_repair.py")
+    assert 'ALTER TABLE gift_cards ADD COLUMN issued_date TIMESTAMP' in source
+    assert "ALTER COLUMN issued_date SET DEFAULT CURRENT_TIMESTAMP" in source
+    assert "ALTER TABLE gift_cards ADD COLUMN status gift_card_status" in source
+    assert "ALTER COLUMN status SET DEFAULT 'ACTIVE'" in source
+
+
+
+def test_predeploy_schema_guard_checks_mapped_model_columns():
+    source = read_source("predeploy_db.py")
+    assert "Base.metadata.tables.items()" in source
+    assert "model_table.columns.keys()" in source
+    assert "missing model columns" in source
