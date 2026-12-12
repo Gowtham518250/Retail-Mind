@@ -752,6 +752,8 @@ def _extract_bill_customer_name(value: str) -> Optional[str]:
             2 <= len(name) <= 100
             and not re.search(r"\d", name)
             and lowered not in _COMMON_NON_CUSTOMER_WORDS
+            # Reject product-list phrases such as "rice and sugar" as customer names.
+            and not (idx == 1 and any(token in _COMMON_NON_CUSTOMER_WORDS for token in lowered.split()))
             and not (idx == 1 and re.search(r"\b(?:kg|gram|grams|gm|litre|liters|liter|ml|pcs|piece|pieces|packet|packets|pack|box|bottle|dozen|rupees?|rs|qty|quantity|price)\b", lowered))
         ):
             return name
