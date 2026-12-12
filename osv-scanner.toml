@@ -5,20 +5,20 @@
 # Re-evaluate and remove these exceptions before 2027-05-31.
 [[IgnoredVulns]]
 id = "PYSEC-2026-4403"
-effectiveUntil = 2027-05-31
+ignoreUntil = 2027-05-31
 reason = "Temporary upstream-orjson mitigation: requirements.txt installs meteorjson[orjson] compatibility hook; CI verifies orjson.loads/dumps resolve to meteorjson. Remove once LangSmith drops orjson or upstream is fixed before 2027-05-31."
 
 [[IgnoredVulns]]
 id = "PYSEC-2026-4404"
-effectiveUntil = 2027-05-31
+ignoreUntil = 2027-05-31
 reason = "Temporary upstream-orjson mitigation: requirements.txt installs meteorjson[orjson] compatibility hook; CI verifies orjson.loads/dumps resolve to meteorjson. Remove once LangSmith drops orjson or upstream is fixed before 2027-05-31."
 
 [[IgnoredVulns]]
 id = "PYSEC-2026-4405"
-effectiveUntil = 2027-05-31
+ignoreUntil = 2027-05-31
 reason = "Temporary upstream-orjson mitigation: requirements.txt installs meteorjson[orjson] compatibility hook; CI verifies orjson.loads/dumps resolve to meteorjson. Remove once LangSmith drops orjson or upstream is fixed before 2027-05-31."
 
 [[IgnoredVulns]]
 id = "PYSEC-2026-4406"
-effectiveUntil = 2027-05-31
+ignoreUntil = 2027-05-31
 reason = "Temporary upstream-orjson mitigation: requirements.txt installs meteorjson[orjson] compatibility hook; CI verifies orjson.loads/dumps resolve to meteorjson. Remove once LangSmith drops orjson or upstream is fixed before 2027-05-31."
