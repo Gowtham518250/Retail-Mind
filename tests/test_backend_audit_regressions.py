@@ -346,7 +346,8 @@ def test_legacy_enum_name_repair_migration_covers_all_mapped_drift():
     ):
         assert f'("{table}", "{column}", "{type_name}"' in migration
     assert "def _repair_gift_card_status" in migration
-    assert 'ADD COLUMN status gift_card_status NOT NULL DEFAULT \'ACTIVE\'' in migration
+    assert 'ADD COLUMN status gift_card_status' in migration
+    assert "ALTER COLUMN status SET DEFAULT 'ACTIVE'" in migration
     assert "unsupported enum values" in migration
     assert "ALTER COLUMN" in migration
 
