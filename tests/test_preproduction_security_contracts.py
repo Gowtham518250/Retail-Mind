@@ -106,3 +106,22 @@ def test_daily_report_separates_sales_revenue_and_payment_date_collections():
     assert "Invoice.invoice_date == report_date" in text
     assert "Payment.payment_date >= start_utc" in text
     assert "excludes unrecorded cost of goods sold" in text
+
+
+def test_invoice_sync_replay_compares_customer_and_product_tenant():
+    text = source("new_feature_routers.py")
+    helper = text.split("def _invoice_matches_payload", 1)[1].split("def _apply_synced_invoice", 1)[0]
+    facts = text.split("def _invoice_payload_facts", 1)[1].split("def _invoice_matches_payload", 1)[0]
+    assert 'existing.customer_id != facts["customer_id"]' in helper
+    assert "Product.user_id == user_id" in facts
+
+
+def test_legacy_payment_retry_without_fingerprint_fails_closed():
+    text = source("invoices_billing.py")
+    helper = text.split("def _assert_payment_replay_matches", 1)[1].split("def _apply_payment_write", 1)[0]
+    assert "This legacy payment retry cannot be verified safely" in helper
+
+
+def test_batch_import_counts_only_flushed_rows():
+    text = source("batch_operations.py")
+    assert text.count("                    db.flush()\n                processed += 1") == 2

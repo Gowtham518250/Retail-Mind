@@ -629,11 +629,6 @@ def _assert_payment_replay_matches(existing, existing_invoice, data, mode: str, 
             raise HTTPException(status_code=409, detail="Idempotency key was already used with a different payment payload.")
         return
 
-    if mode == "delta" and data.amount is not None:
-        if abs(float(existing.amount or 0) - float(data.amount)) <= 0.009:
-            return
-        raise HTTPException(status_code=409, detail="Legacy idempotency key was reused with a different payment amount.")
-
     raise HTTPException(
         status_code=409,
         detail="This legacy payment retry cannot be verified safely. Reconcile the invoice before retrying.",

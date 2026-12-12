@@ -383,8 +383,8 @@ def _process_product_import(operation_id: int, user_id: int, rows: List[dict], o
                             unit_price=price,
                             category=row.get("category"),
                         ))
-                    processed += 1
                     db.flush()
+                processed += 1
             except Exception as e:
                 failed_items.append({"row": idx + 2, "error": str(e)})  # +2: header + 1-based
                 failed += 1
@@ -506,8 +506,8 @@ def _process_customer_import(operation_id: int, user_id: int, rows: List[dict]):
                         address=row.get("address"),
                         city=row.get("city"),
                     ))
-                    processed += 1
                     db.flush()
+                processed += 1
             except Exception as e:
                 failed_items.append({"row": idx + 2, "error": str(e)})
                 failed += 1

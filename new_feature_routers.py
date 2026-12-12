@@ -928,6 +928,12 @@ def _invoice_payload_facts(db: Session, user_id: int, inv: dict) -> dict:
                 product_id = int(product_id)
             except (TypeError, ValueError):
                 raise HTTPException(status_code=400, detail="product_id must be an integer.")
+            owned_product = db.query(Product.id).filter(
+                Product.id == product_id,
+                Product.user_id == user_id,
+            ).first()
+            if not owned_product:
+                raise HTTPException(status_code=404, detail=f"Product {product_id} not found for this shop.")
         description = str(
             item.get("item", item.get("product_name", item.get("product", item.get("itemName", item.get("description", "Unknown Product")))))
             or "Unknown Product"
@@ -963,9 +969,9 @@ def _invoice_matches_payload(db: Session, existing: Invoice, facts: dict) -> boo
         str(existing.invoice_number or "").strip() != facts["invoice_number"]
         or existing.invoice_date != facts["invoice_date"]
         or _money_for_sync(existing.total_amount) != facts["total_amount"]
-        or (facts["customer_id"] is not None and existing.customer_id != facts["customer_id"])
-        or (facts["customer_name"] and _normalise_invoice_text(existing.customer_name) != facts["customer_name"])
-        or (facts["customer_phone"] and _normalise_invoice_text(existing.customer_phone) != facts["customer_phone"])
+        or existing.customer_id != facts["customer_id"]
+        or _normalise_invoice_text(existing.customer_name) != facts["customer_name"]
+        or _normalise_invoice_text(existing.customer_phone) != facts["customer_phone"]
     ):
         return False
     stored_lines = db.query(InvoiceLineItem).filter(InvoiceLineItem.invoice_id == existing.id).all()
