@@ -964,6 +964,44 @@ def _invoice_payload_facts(db: Session, user_id: int, inv: dict) -> dict:
     }
 
 
+def _invoice_payment_facts(inv: dict, facts: dict) -> dict:
+    """Validate mutable payment state separately from immutable invoice facts.
+
+    An invoice replay must not silently discard a changed payment state.
+    Payment changes belong to the dedicated payment-write flow, which has its
+    own idempotency and ledger protections.
+    """
+    payment_status = str(inv.get("payment_status", "PAID") or "PAID").upper()
+    if payment_status not in {"UNPAID", "PARTIAL", "PAID", "OVERDUE"}:
+        raise HTTPException(status_code=400, detail="Invalid payment_status.")
+    paid_default = facts["total_amount"] if payment_status == "PAID" else Decimal("0")
+    paid_amount = to_decimal(
+        inv.get("paid_amount"), "paid_amount", default=paid_default
+    ).quantize(_MONEY)
+    if paid_amount < 0 or paid_amount > facts["total_amount"]:
+        raise HTTPException(
+            status_code=400,
+            detail="paid_amount must be between zero and total_amount.",
+        )
+    payment_method = str(inv.get("payment_method", "CASH") or "CASH").upper()[:50]
+    return {
+        "payment_status": payment_status,
+        "paid_amount": paid_amount,
+        "payment_method": payment_method,
+    }
+
+
+def _invoice_payment_snapshot_matches(existing: Invoice, payment_facts: dict) -> bool:
+    saved_status = getattr(existing.payment_status, "value", existing.payment_status)
+    saved_method = str(existing.payment_method or "CASH").upper()[:50]
+    saved_paid = _money_for_sync(existing.paid_amount)
+    return (
+        str(saved_status or "").upper() == payment_facts["payment_status"]
+        and saved_paid == payment_facts["paid_amount"]
+        and saved_method == payment_facts["payment_method"]
+    )
+
+
 def _invoice_matches_payload(db: Session, existing: Invoice, facts: dict) -> bool:
     if (
         str(existing.invoice_number or "").strip() != facts["invoice_number"]
@@ -990,29 +1028,28 @@ def _invoice_matches_payload(db: Session, existing: Invoice, facts: dict) -> boo
 
 def _apply_synced_invoice(db: Session, user_id: int, inv: dict) -> str:
     facts = _invoice_payload_facts(db, user_id, inv)
+    payment_facts = _invoice_payment_facts(inv, facts)
     existing = db.query(Invoice).filter(
         Invoice.user_id == user_id,
         Invoice.invoice_number == facts["invoice_number"],
     ).first()
     if existing:
-        return "duplicate" if _invoice_matches_payload(db, existing, facts) else "conflict"
-
-    payment_status = str(inv.get("payment_status", "PAID") or "PAID").upper()
-    if payment_status not in {"UNPAID", "PARTIAL", "PAID", "OVERDUE"}:
-        raise HTTPException(status_code=400, detail="Invalid payment_status.")
-    paid_default = facts["total_amount"] if payment_status == "PAID" else Decimal("0")
-    paid_amount = to_decimal(inv.get("paid_amount"), "paid_amount", default=paid_default).quantize(_MONEY)
-    if paid_amount > facts["total_amount"]:
-        raise HTTPException(status_code=400, detail="paid_amount cannot exceed total_amount.")
+        if not _invoice_matches_payload(db, existing, facts):
+            return "conflict"
+        return (
+            "duplicate"
+            if _invoice_payment_snapshot_matches(existing, payment_facts)
+            else "payment_conflict"
+        )
 
     new_invoice = Invoice(
         user_id=user_id,
         invoice_number=facts["invoice_number"],
         invoice_date=facts["invoice_date"],
         total_amount=facts["total_amount"],
-        paid_amount=paid_amount,
-        payment_status=payment_status,
-        payment_method=str(inv.get("payment_method", "CASH") or "CASH").upper()[:50],
+        paid_amount=payment_facts["paid_amount"],
+        payment_status=payment_facts["payment_status"],
+        payment_method=payment_facts["payment_method"],
         customer_id=facts["customer_id"],
         customer_name=str(inv.get("customer_name") or "")[:100] or None,
         customer_phone=str(inv.get("customer_phone") or "")[:20] or None,
@@ -1075,7 +1112,10 @@ def _sync_invoice_outcome(db: Session, user_id: int, inv: dict) -> str:
             Invoice.invoice_number == facts["invoice_number"],
         ).first()
         if existing and _invoice_matches_payload(db, existing, facts):
-            return "duplicate"
+            payment_facts = _invoice_payment_facts(inv, facts)
+            if _invoice_payment_snapshot_matches(existing, payment_facts):
+                return "duplicate"
+            return "payment_conflict"
         raise HTTPException(status_code=409, detail="Invoice sync conflicts with an existing database record.")
 
 
@@ -1097,7 +1137,12 @@ async def sync_invoices_batch(payload: dict = Body(...), user_id: int = Depends(
             else:
                 invoice_number = str(inv.get("invoice_number"))
                 conflicts.append(invoice_number)
-                conflict_details.append({"invoice_number": invoice_number, "reason": "invoice_payload_mismatch"})
+                reason = (
+                    "invoice_payment_state_mismatch_use_payment_write"
+                    if outcome == "payment_conflict"
+                    else "invoice_payload_mismatch"
+                )
+                conflict_details.append({"invoice_number": invoice_number, "reason": reason})
 
         db.commit()
         return {
@@ -1391,7 +1436,12 @@ async def sync_invoices_chunked(
             else:
                 invoice_number = str(inv.get("invoice_number"))
                 conflicts.append(invoice_number)
-                conflict_details.append({"invoice_number": invoice_number, "reason": "invoice_payload_mismatch"})
+                reason = (
+                    "invoice_payment_state_mismatch_use_payment_write"
+                    if outcome == "payment_conflict"
+                    else "invoice_payload_mismatch"
+                )
+                conflict_details.append({"invoice_number": invoice_number, "reason": reason})
 
         chunks_received = None
         if receipts_enabled and not conflicts:
