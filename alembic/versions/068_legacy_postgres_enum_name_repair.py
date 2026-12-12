@@ -154,9 +154,14 @@ def _repair_gift_card_status(bind) -> None:
         # Existing gift-card rows are preserved and receive the model's
         # default state. This also repairs the historical table created without
         # the field that the current ORM maps.
+        # Historical cards have no recorded lifecycle status. Keep those
+        # values NULL rather than guessing from is_active/current_balance;
+        # new records get the ACTIVE default.
         bind.execute(sa.text(
-            "ALTER TABLE gift_cards ADD COLUMN status "
-            "gift_card_status NOT NULL DEFAULT 'ACTIVE'"
+            "ALTER TABLE gift_cards ADD COLUMN status gift_card_status"
+        ))
+        bind.execute(sa.text(
+            "ALTER TABLE gift_cards ALTER COLUMN status SET DEFAULT 'ACTIVE'"
         ))
         return
 

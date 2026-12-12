@@ -117,8 +117,15 @@ def test_migration_converts_legacy_enum_columns_and_adds_missing_gift_card_statu
                     assert column_name in actual_columns
                     assert actual_columns[column_name]["type"].name == type_name
 
+            # Do not infer a historical lifecycle state for an old card.
             assert connection.execute(text(
                 "SELECT status::text FROM gift_cards WHERE id=1"
+            )).scalar_one_or_none() is None
+            connection.execute(text(
+                "INSERT INTO gift_cards (id, card_code) VALUES (2, 'NEW-CARD')"
+            ))
+            assert connection.execute(text(
+                "SELECT status::text FROM gift_cards WHERE id=2"
             )).scalar_one() == "ACTIVE"
             assert connection.execute(text(
                 "SELECT priority::text || ':' || status::text FROM agent_escalations WHERE id=1"
