@@ -28,7 +28,14 @@ _ENUM_COLUMNS = (
      ("CAUTION", "REGULAR", "TRUSTED"), "REGULAR"),
     ("online_orders", "order_status", "online_order_status",
      ("PENDING", "ACCEPTED", "DISPATCHED", "DELIVERED",
-      "CANCELLED", "RETURNED", "REJECTED"), "PENDING"),
+      "CANCELLED", "RETURNED", "REJECTED"), "PENDING",
+     ((
+         "DROP INDEX IF EXISTS ix_online_orders_upi_pending_reservation",
+         "CREATE INDEX IF NOT EXISTS ix_online_orders_upi_pending_reservation "
+         "ON online_orders (created_at) "
+         "WHERE payment_method = 'UPI' AND payment_status = 'PENDING' "
+         "AND order_status IN ('PENDING', 'ACCEPTED')",
+     ),)),
     ("purchase_orders", "status", "purchase_order_status",
      ("DRAFT", "ORDERED", "SENT", "PENDING",
       "PARTIALLY_RECEIVED", "RECEIVED", "DELIVERED", "CANCELLED"), "DRAFT"),
@@ -79,6 +86,7 @@ def _repair_enum_column(
     type_name: str,
     labels: tuple[str, ...],
     default: str,
+    index_rebuild: tuple[tuple[str, str], ...] = (),
 ) -> None:
     inspector = sa.inspect(bind)
     if table not in set(inspector.get_table_names()):
@@ -110,6 +118,12 @@ def _repair_enum_column(
 
     current_type_name = getattr(columns[column]["type"], "name", None)
     if current_type_name != type_name:
+        # Partial indexes can contain enum-typed constants and block ALTER TYPE
+        # because their predicates remain bound to the legacy enum. Rebuild
+        # known dependent indexes around this single-column conversion.
+        for drop_sql, _create_sql in index_rebuild:
+            bind.execute(sa.text(drop_sql))
+
         # Old enum defaults are typed against the legacy enum. Drop the default
         # during conversion and re-add a target-enum default afterward.
         bind.execute(sa.text(
@@ -119,6 +133,9 @@ def _repair_enum_column(
             f"ALTER TABLE {table} ALTER COLUMN {column} "
             f"TYPE {type_name} USING upper({column}::text)::{type_name}"
         ))
+
+    for _drop_sql, create_sql in index_rebuild:
+        bind.execute(sa.text(create_sql))
 
     bind.execute(sa.text(
         f"ALTER TABLE {table} ALTER COLUMN {column} SET DEFAULT '{default}'"
@@ -209,7 +226,8 @@ def upgrade() -> None:
     if bind.dialect.name != "postgresql":
         return
 
-    for table, column, type_name, labels, default in _ENUM_COLUMNS:
+    for entry in _ENUM_COLUMNS:
+        table, column, type_name, labels, default, *extra = entry
         _repair_enum_column(
             bind,
             table=table,
@@ -217,6 +235,7 @@ def upgrade() -> None:
             type_name=type_name,
             labels=labels,
             default=default,
+            index_rebuild=extra[0] if extra else (),
         )
 
     _repair_gift_card_status(bind)

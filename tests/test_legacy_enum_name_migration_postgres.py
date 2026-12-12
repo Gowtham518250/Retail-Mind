@@ -65,8 +65,18 @@ def test_migration_converts_legacy_enum_columns_and_adds_missing_gift_card_statu
             connection.execute(text("""
                 CREATE TABLE online_orders (
                     id INTEGER PRIMARY KEY,
+                    created_at TIMESTAMP,
+                    payment_method VARCHAR(20),
+                    payment_status VARCHAR(24),
                     order_status order_status DEFAULT 'PENDING'
                 )
+            """))
+            connection.execute(text("""
+                CREATE INDEX ix_online_orders_upi_pending_reservation
+                ON online_orders (created_at)
+                WHERE payment_method = 'UPI'
+                  AND payment_status = 'PENDING'
+                  AND order_status IN ('PENDING'::order_status, 'ACCEPTED'::order_status)
             """))
             connection.execute(text("""
                 CREATE TABLE purchase_orders (
@@ -116,6 +126,11 @@ def test_migration_converts_legacy_enum_columns_and_adds_missing_gift_card_statu
                 for column_name, type_name in columns.items():
                     assert column_name in actual_columns
                     assert actual_columns[column_name]["type"].name == type_name
+
+            online_order_indexes = {
+                item["name"] for item in inspector.get_indexes("online_orders")
+            }
+            assert "ix_online_orders_upi_pending_reservation" in online_order_indexes
 
             # Do not infer a historical lifecycle state or issue timestamp.
             legacy_card = connection.execute(text(

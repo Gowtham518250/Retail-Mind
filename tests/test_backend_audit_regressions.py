@@ -311,7 +311,7 @@ def test_active_shift_attendance_mutations_lock_employee_and_shift_rows():
     # The patched production routes, not just attendance.py's original route,
     # must lock the existing shift and avoid a second sync event after a lost update.
     assert "FOR UPDATE" in check_in
-    assert "except IntegrityError:" in check_in
+    assert "except IntegrityError as exc:" in check_in
     assert "FOR UPDATE" in check_out
     assert "RETURNING id" in check_out
     assert "if updated_id is None:" in check_out
