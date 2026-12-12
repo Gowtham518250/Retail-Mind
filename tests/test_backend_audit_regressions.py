@@ -367,3 +367,67 @@ def test_predeploy_schema_guard_checks_mapped_model_columns():
     assert "Base.metadata.tables.items()" in source
     assert "model_table.columns.keys()" in source
     assert "missing model columns" in source
+
+
+
+def test_leave_actions_are_locked_and_only_pending_requests_can_transition():
+    source = read_source("attendance.py")
+    approve = function_block(
+        source,
+        "def approve_leave(",
+        "def reject_leave(",
+    )
+    reject = function_block(
+        source,
+        "def reject_leave(",
+        "# ==================== ANALYTICS",
+    )
+    assert ".with_for_update().first()" in approve
+    assert ".with_for_update().first()" in reject
+    assert 'str(leave_status).upper() != "PENDING"' in approve
+    assert 'str(leave_status).upper() != "PENDING"' in reject
+
+
+def test_leave_request_rejects_invalid_date_and_leave_type_instead_of_coercing():
+    source = read_source("attendance.py")
+    request = function_block(
+        source,
+        "def request_leave(",
+        '@router.get("/leave-requests")',
+    )
+    assert "from_date and to_date must use YYYY-MM-DD format" in request
+    assert "leave_type must be VACATION, SICK, or PERSONAL" in request
+    assert 'leave_type_map.get(leave_request.leave_type.lower())' in request
+
+
+def test_daily_report_uses_ist_utc_window_for_stock_movement_dates():
+    source = read_source("report_service.py")
+    daily = function_block(
+        source,
+        "def generate_daily_report(",
+        "def get_report(",
+    )
+    assert "start_utc = local_start.astimezone(timezone.utc)" in daily
+    assert "end_utc = local_end.astimezone(timezone.utc)" in daily
+    top_products = daily.split("# 3. Top product", 1)[1]
+    assert "StockMovement.created_at >= start_utc" in top_products
+    assert "StockMovement.created_at < end_utc" in top_products
+    assert "datetime.combine(report_date, datetime.min.time())," not in top_products
+
+
+def test_batch_invoice_sync_rejects_changed_payment_state_on_invoice_replay():
+    source = read_source("new_feature_routers.py")
+    payment_facts = function_block(
+        source,
+        "def _invoice_payment_facts(",
+        "def _invoice_matches_payload(",
+    )
+    apply = function_block(
+        source,
+        "def _apply_synced_invoice(",
+        "def _sync_invoice_outcome(",
+    )
+    assert 'return "payment_conflict"' in apply
+    assert "_invoice_payment_snapshot_matches(existing, payment_facts)" in apply
+    assert "paid_amount < 0 or paid_amount > facts[\"total_amount\"]" in payment_facts
+    assert "invoice_payment_state_mismatch_use_payment_write" in source
