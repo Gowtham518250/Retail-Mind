@@ -5,7 +5,8 @@ from sqlalchemy import Numeric
 from pydantic import ValidationError
 
 import inventory as inventory_module
-from models import Product, ProductBatch, StockMovement
+from models import DailyReport, Product, ProductBatch, StockMovement
+from report_service import _report_quantity, _weekly_report_range
 
 
 def test_product_create_preserves_fractional_stock_and_unit():
@@ -196,3 +197,23 @@ def test_product_duplicate_guard_allows_editing_the_same_product():
         exclude_product_id=7,
     )
     assert matches == []
+
+
+
+def test_daily_report_model_and_calculation_preserve_fractional_stock_units():
+    column = DailyReport.__table__.c.top_product_qty
+    assert isinstance(column.type, Numeric)
+    assert column.type.precision == 12
+    assert column.type.scale == 3
+    assert _report_quantity(Decimal("1.875")) == Decimal("1.875")
+    assert _report_quantity(Decimal("0.250")) == Decimal("0.250")
+    assert _report_quantity(None) == Decimal("0.000")
+
+
+def test_weekly_report_range_is_exactly_seven_ist_business_dates():
+    from datetime import date
+
+    start, end = _weekly_report_range(date(2026, 12, 12))
+    assert start == date(2026, 12, 6)
+    assert end == date(2026, 12, 12)
+    assert (end - start).days == 6

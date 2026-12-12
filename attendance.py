@@ -1151,8 +1151,14 @@ def request_leave(
     if employee.shopkeeper_id != current_user_id:
         raise HTTPException(status_code=403, detail="You can only request leave for your own workers")
 
-    from_dt = datetime.strptime(leave_request.from_date, "%Y-%m-%d").date()
-    to_dt = datetime.strptime(leave_request.to_date, "%Y-%m-%d").date()
+    try:
+        from_dt = datetime.strptime(leave_request.from_date, "%Y-%m-%d").date()
+        to_dt = datetime.strptime(leave_request.to_date, "%Y-%m-%d").date()
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=422,
+            detail="from_date and to_date must use YYYY-MM-DD format.",
+        ) from exc
     if to_dt < from_dt:
         raise HTTPException(status_code=400, detail="End date cannot be before start date")
 
@@ -1164,7 +1170,9 @@ def request_leave(
     }
     normalized_leave_type = leave_request.leave_type.upper()
     if normalized_leave_type not in valid_leave_types:
-        normalized_leave_type = leave_type_map.get(leave_request.leave_type.lower(), "PERSONAL")
+        normalized_leave_type = leave_type_map.get(leave_request.leave_type.lower())
+    if normalized_leave_type not in valid_leave_types:
+        raise HTTPException(status_code=422, detail="leave_type must be VACATION, SICK, or PERSONAL.")
 
     db_leave = LeaveRequest(
         employee_id=employee.shopkeeper_id,
@@ -1221,15 +1229,20 @@ def approve_leave(
     current_user_id: int = Depends(check_current_user)
 ):
     """Approve leave request"""
-    leave = db.query(LeaveRequest).filter(LeaveRequest.id == leave_id).first()
+    leave = db.query(LeaveRequest).filter(
+        LeaveRequest.id == leave_id
+    ).with_for_update().first()
     if not leave:
         raise HTTPException(status_code=404, detail="Leave request not found")
-    
-    # leave.employee_id is the shop owner; the worker (if any) is leave.worker_id.
-    # (The old code looked up a Worker whose id equalled the *owner's* id, which
-    # could match an unrelated worker in another shop.)
+    # Check tenant ownership before returning the request's current status.
     if leave.employee_id != current_user_id:
         raise HTTPException(status_code=403, detail="You can only approve leave for yourself or your workers")
+    leave_status = getattr(leave.status, "value", leave.status)
+    if str(leave_status).upper() != "PENDING":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Only pending leave requests can be approved (current status: {leave_status}).",
+        )
     
     leave.status = "APPROVED"
     
@@ -1273,12 +1286,20 @@ def reject_leave(
     current_user_id: int = Depends(check_current_user)
 ):
     """Reject leave request"""
-    leave = db.query(LeaveRequest).filter(LeaveRequest.id == leave_id).first()
+    leave = db.query(LeaveRequest).filter(
+        LeaveRequest.id == leave_id
+    ).with_for_update().first()
     if not leave:
         raise HTTPException(status_code=404, detail="Leave request not found")
-    
+    # Check tenant ownership before returning the request's current status.
     if leave.employee_id != current_user_id:
         raise HTTPException(status_code=403, detail="You can only reject leave for yourself or your workers")
+    leave_status = getattr(leave.status, "value", leave.status)
+    if str(leave_status).upper() != "PENDING":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Only pending leave requests can be rejected (current status: {leave_status}).",
+        )
     
     leave.status = "REJECTED"
     try:
@@ -1289,6 +1310,138 @@ def reject_leave(
         raise HTTPException(status_code=500, detail="Failed to reject leave. Please try again.")
     
     return {"message": "Leave rejected"}
+
+
+def _attendance_analytics_records(
+    db: Session,
+    owner_id: int,
+    cutoff_date: date,
+    worker_id: Optional[int] = None,
+    include_all_workers: bool = True,
+) -> list[dict]:
+    """Combine legacy daily rows with the newer shift-based attendance table.
+
+    Check-in/check-out now writes attendance_shifts, while manual attendance and
+    approved leave remain in attendance. Analytics must read both stores and
+    collapse them to one employee/day record.
+    """
+    records_by_day = {}
+
+    legacy_query = db.query(Attendance).filter(
+        Attendance.employee_id == owner_id,
+        Attendance.attendance_date >= cutoff_date,
+    )
+    if include_all_workers:
+        if worker_id is not None:
+            legacy_query = legacy_query.filter(Attendance.worker_id == worker_id)
+    elif worker_id is None:
+        legacy_query = legacy_query.filter(Attendance.worker_id.is_(None))
+    else:
+        legacy_query = legacy_query.filter(Attendance.worker_id == worker_id)
+
+    for legacy in legacy_query.all():
+        key = (
+            int(legacy.employee_id),
+            int(legacy.worker_id) if legacy.worker_id is not None else None,
+            legacy.attendance_date,
+        )
+        sessions, total_hours = _session_breakdown(legacy)
+        raw_status = getattr(legacy.status, "value", legacy.status)
+        records_by_day[key] = {
+            "employee_id": key[0],
+            "worker_id": key[1],
+            "attendance_date": legacy.attendance_date,
+            "sessions": dict(sessions),
+            "legacy_status": str(raw_status or "").upper(),
+            "total_working_hours": float(total_hours or 0.0),
+        }
+
+    from sqlalchemy import inspect, text
+
+    bind = db.get_bind()
+    if inspect(bind).has_table("attendance_shifts"):
+        shift_rows = db.execute(text("""
+            SELECT id, employee_id, worker_id, attendance_date, shift,
+                   check_in_time, check_out_time, status, working_hours
+            FROM attendance_shifts
+            WHERE employee_id = :owner_id
+              AND attendance_date >= :cutoff_date
+              AND (
+                  :include_all_workers
+                  OR worker_id IS NOT DISTINCT FROM :worker_id
+              )
+            ORDER BY attendance_date, check_in_time
+        """), {
+            "owner_id": owner_id,
+            "cutoff_date": cutoff_date,
+            "worker_id": worker_id,
+            "include_all_workers": include_all_workers,
+        }).mappings().all()
+
+        for row in shift_rows:
+            employee_key = int(row["employee_id"])
+            resolved_worker_id = (
+                int(row["worker_id"]) if row["worker_id"] is not None else None
+            )
+            attendance_day = row["attendance_date"]
+            key = (employee_key, resolved_worker_id, attendance_day)
+            record = records_by_day.setdefault(key, {
+                "employee_id": employee_key,
+                "worker_id": resolved_worker_id,
+                "attendance_date": attendance_day,
+                "sessions": {},
+                "legacy_status": "",
+                "total_working_hours": 0.0,
+            })
+
+            shift_key = str(row["shift"] or "").strip().lower()
+            if shift_key == "evening":
+                shift_key = "afternoon"
+            if shift_key not in {"morning", "afternoon"}:
+                continue
+
+            check_in = row["check_in_time"]
+            check_out = row["check_out_time"]
+            record["sessions"][shift_key] = {
+                "session_key": shift_key,
+                "session_index": 0 if shift_key == "morning" else 1,
+                "check_in_time": (
+                    _serialize_attendance_time(check_in) if check_in else None
+                ),
+                "check_out_time": (
+                    _serialize_attendance_time(check_out) if check_out else None
+                ),
+                "working_hours": float(row["working_hours"] or 0.0),
+            }
+
+    output = []
+    for record in records_by_day.values():
+        sessions = record["sessions"]
+        summary = _attendance_summary_from_sessions(sessions)
+        legacy_status = record["legacy_status"]
+        if legacy_status == "LEAVE":
+            attendance_status = "LEAVE"
+        elif summary["attended_sessions"]:
+            attendance_status = summary["attendance_status"]
+        else:
+            attendance_status = legacy_status or "ABSENT"
+
+        output.append({
+            "employee_id": record["employee_id"],
+            "worker_id": record["worker_id"],
+            "attendance_date": record["attendance_date"],
+            "status": attendance_status,
+            "total_working_hours": round(
+                sum(float(item.get("working_hours") or 0.0) for item in sessions.values()),
+                2,
+            ),
+            "attended_sessions": summary["attended_sessions"],
+            "completed_sessions": summary["completed_sessions"],
+            "attendance_complete": summary["attendance_complete"],
+        })
+
+    output.sort(key=lambda item: (item["attendance_date"], item["employee_id"], item["worker_id"] or 0), reverse=True)
+    return output
 
 # ==================== ANALYTICS ====================
 
@@ -1303,18 +1456,21 @@ def get_attendance_summary(
     # Window includes today: N days = today plus the previous N-1 dates.
     cutoff_date = _local_now().date() - timedelta(days=days - 1)
     
-    records = db.query(Attendance).filter(
-        Attendance.employee_id == current_user_id,
-        Attendance.attendance_date >= cutoff_date
-    ).all()
+    records = _attendance_analytics_records(
+        db, owner_id=current_user_id, cutoff_date=cutoff_date
+    )
     
     worker_count = db.query(func.count(Worker.id)).filter(
         Worker.shopkeeper_id == current_user_id
     ).scalar() or 0
     
-    present = sum(1 for r in records if r.status == "PRESENT")
-    absent = sum(1 for r in records if r.status == "ABSENT")
-    leave = sum(1 for r in records if r.status == "LEAVE")
+    present = sum(1 for r in records if r["status"] == "PRESENT")
+    absent = sum(1 for r in records if r["status"] == "ABSENT")
+    leave = sum(1 for r in records if r["status"] == "LEAVE")
+    half_day = sum(1 for r in records if r["status"] == "HALF_DAY")
+    total_working_hours = round(
+        sum(float(r["total_working_hours"] or 0.0) for r in records), 2
+    )
     
     return {
         "period_days": days,
@@ -1322,6 +1478,8 @@ def get_attendance_summary(
         "present": present,
         "absent": absent,
         "leave": leave,
+        "half_day": half_day,
+        "total_working_hours": total_working_hours,
         "total_employees": int(worker_count) + 1,
         "attendance_percentage": (present / len(records) * 100) if records else 0
     }
@@ -1338,27 +1496,28 @@ def get_employee_analytics(
     if worker:
         if worker.shopkeeper_id != current_user_id:
             raise HTTPException(status_code=403, detail="You can only view your own workers' analytics")
-        query = db.query(Attendance).filter(Attendance.worker_id == worker.id)
+        selected_worker_id = worker.id
     else:
         if employee_id != current_user_id:
             raise HTTPException(status_code=403, detail="You can only view your own attendance analytics")
-        query = db.query(Attendance).filter(
-            Attendance.employee_id == current_user_id,
-            Attendance.worker_id.is_(None)
-        )
+        selected_worker_id = None
 
     days = max(1, min(days, 366))
     # Window includes today: N days = today plus the previous N-1 dates.
     cutoff_date = _local_now().date() - timedelta(days=days - 1)
-    records = query.filter(Attendance.attendance_date >= cutoff_date).all()
+    records = _attendance_analytics_records(
+        db,
+        owner_id=current_user_id,
+        cutoff_date=cutoff_date,
+        worker_id=selected_worker_id,
+        include_all_workers=False,
+    )
 
-    present = sum(1 for r in records if r.status == "PRESENT")
-    absent = sum(1 for r in records if r.status == "ABSENT")
-    leave = sum(1 for r in records if r.status == "LEAVE")
-    total_hours = 0.0
-    for r in records:
-        _sessions, day_total = _session_breakdown(r)
-        total_hours += day_total
+    present = sum(1 for r in records if r["status"] == "PRESENT")
+    absent = sum(1 for r in records if r["status"] == "ABSENT")
+    leave = sum(1 for r in records if r["status"] == "LEAVE")
+    half_day = sum(1 for r in records if r["status"] == "HALF_DAY")
+    total_hours = sum(float(r["total_working_hours"] or 0.0) for r in records)
 
     return {
         "employee_id": employee_id,
@@ -1366,6 +1525,7 @@ def get_employee_analytics(
         "present": present,
         "absent": absent,
         "leave": leave,
+        "half_day": half_day,
         "total_working_hours": round(total_hours, 2),
         "attendance_percentage": (present / len(records) * 100) if records else 0
     }

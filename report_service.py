@@ -19,13 +19,19 @@ _REPORT_TZ = ZoneInfo("Asia/Kolkata")
 
 
 def _local_business_date() -> date:
-    """India business date, not the server's (likely UTC on Render) date.
-    Using date.today() directly here caused the exact class of timezone
-    bug already fixed elsewhere in this codebase (attendance.py) - a sale
-    made late evening IST could get filed under the wrong calendar day
-    once the server's own UTC clock had already rolled over, silently
-    splitting one day's real business across two different reports."""
+    """India business date, not the server's (likely UTC on Render) date."""
     return datetime.now(_REPORT_TZ).date()
+
+
+def _weekly_report_range(end_date: date = None) -> tuple[date, date]:
+    """Return exactly seven inclusive business dates ending on the chosen day."""
+    last_day = end_date or _local_business_date()
+    return last_day - timedelta(days=6), last_day
+
+
+def _report_quantity(value) -> Decimal:
+    """Keep stock-movement precision when persisting and returning report quantities."""
+    return Decimal(str(value or 0)).quantize(Decimal("0.001"))
 
 
 class ReportService:
@@ -108,14 +114,14 @@ class ReportService:
             StockMovement.product_id == Product.id,
             Product.user_id == user_id,
             StockMovement.movement_type == "OUT",
-            StockMovement.created_at >= datetime.combine(report_date, datetime.min.time()),
-            StockMovement.created_at < datetime.combine(report_date + timedelta(days=1), datetime.min.time())
+            StockMovement.created_at >= start_utc,
+            StockMovement.created_at < end_utc
         ).group_by(Product.product_name).order_by(
             func.sum(StockMovement.quantity).desc()
         ).first()
         
         top_product_name = top_products[0] if top_products else "N/A"
-        top_product_qty = int(top_products[1]) if top_products and top_products[1] else 0
+        top_product_qty = _report_quantity(top_products[1]) if top_products else Decimal("0.000")
         
         # Create the report, or refresh today's row in place: the day is still
         # open, so freezing the first call's numbers would under-report it.
@@ -148,7 +154,7 @@ class ReportService:
             "profit_is_complete": False,
             "bill_count": bill_count,
             "top_product": top_product_name,
-            "top_product_qty": top_product_qty,
+            "top_product_qty": float(top_product_qty),
             "cash": float(cash_collected),
             "upi": float(upi_collected),
             "card": float(card_collected),
@@ -173,7 +179,7 @@ class ReportService:
             "profit_is_complete": False,
             "bill_count": report.bill_count,
             "top_product": report.top_product_name,
-            "top_product_qty": report.top_product_qty or 0,
+            "top_product_qty": float(report.top_product_qty or 0),
             "cash": float(report.cash_collected or 0),
             "upi": float(report.upi_collected or 0),
             "card": float(report.card_collected or 0),
@@ -184,6 +190,8 @@ class ReportService:
     def format_whatsapp_message(report: dict, shop_name: str) -> str:
         """Format report as WhatsApp message"""
         g = report.get
+        top_quantity = Decimal(str(g("top_product_qty", 0) or 0))
+        top_quantity_text = format(top_quantity.normalize(), "f")
         message = f"""📊 Daily Report - {g('report_date', '')}
 {shop_name}
 
@@ -192,7 +200,7 @@ class ReportService:
 ✅ Profit before unrecorded stock costs: ₹{float(g('total_profit', 0) or 0):.2f}
 
 📈 Bills: {g('bill_count', 0) or 0}
-⭐ Top Product: {g('top_product', 'N/A') or 'N/A'} ({g('top_product_qty', 0) or 0} sold)
+⭐ Top Product: {g('top_product', 'N/A') or 'N/A'} ({top_quantity_text} sold)
 
 💵 Cash: ₹{float(g('cash', 0) or 0):.2f}
 📱 UPI: ₹{float(g('upi', 0) or 0):.2f}
@@ -242,11 +250,12 @@ Generated: {datetime.now(_REPORT_TZ).strftime('%I:%M %p')}"""
     def get_weekly_reports(db: Session, user_id: int) -> list:
         """Get last 7 days of reports"""
         from datetime import timedelta
-        start_date = date.today() - timedelta(days=7)
-        
+        start_date, end_date = _weekly_report_range()
+
         reports = db.query(DailyReport).filter(
             DailyReport.user_id == user_id,
-            DailyReport.report_date >= start_date
+            DailyReport.report_date >= start_date,
+            DailyReport.report_date <= end_date,
         ).order_by(DailyReport.report_date.desc()).all()
         
         return [{

@@ -1098,7 +1098,8 @@ class DailyReport(Base):
     
     top_product_id = Column(Integer, ForeignKey("products.id"))
     top_product_name = Column(String(100))
-    top_product_qty = Column(Integer, default=0)
+    # Stock movement quantities support three decimal places (e.g. kg/litre).
+    top_product_qty = Column(Numeric(12, 3), default=0)
     
     cash_collected = Column(Numeric(10, 2), default=0)
     upi_collected = Column(Numeric(10, 2), default=0)

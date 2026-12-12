@@ -195,6 +195,17 @@ jobs:
                   "Fresh universal_transactions.tx_type must use universal_transaction_type"
               )
 
+          report_columns = inspector.get_columns("daily_reports")
+          top_qty = next(
+              (item["type"] for item in report_columns if item["name"] == "top_product_qty"),
+              None,
+          )
+          if not (
+              getattr(top_qty, "precision", None) == 12
+              and getattr(top_qty, "scale", None) == 3
+          ):
+              raise SystemExit("daily_reports.top_product_qty must use NUMERIC(12, 3)")
+
           print("Fresh database migration smoke test passed.")
           PY
       - name: Run focused production tests
@@ -232,6 +243,7 @@ jobs:
           pytest -q tests/test_backend_audit_regressions.py
           pytest -q tests/test_universal_transaction_enum_migration_postgres.py
           pytest -q tests/test_legacy_enum_name_migration_postgres.py
+          pytest -q tests/test_daily_report_fractional_migration_postgres.py
           pytest -q tests/test_billing.py
           pytest -q tests/test_access_token_boundaries.py
           pytest -q tests/test_production_edge_hardening.py
