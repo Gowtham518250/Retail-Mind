@@ -412,6 +412,10 @@ def test_bill_preview_links_inventory_but_keeps_negotiated_selling_price(monkeyp
         def query(self, model):
             if model is inventory_module.Product:
                 return Query(product)
+            if model is Customer:
+                # This regression fixture creates no CRM record; the explicit
+                # customer name and validated phone are used for the preview.
+                return Query(None)
             assert model is AgentPendingAction
             return Query()
 
