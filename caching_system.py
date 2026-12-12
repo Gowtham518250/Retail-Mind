@@ -13,9 +13,10 @@ import hashlib
 import logging
 from decimal import Decimal
 from enum import Enum
+import re
 import threading
 import time
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 
 logger = logging.getLogger(__name__)
 
@@ -324,21 +325,28 @@ class CacheWarmer:
             return False
 
 
+# The cache is one Redis keyspace shared by every shop. Operating on it (stats,
+# warming, invalidation) is a platform concern, so these routes require the
+# platform admin key (X-Admin-API-Key) instead of any shop-owner token.
+from admin_subscription_finance import require_platform_admin
+
 router = APIRouter(prefix="/api/cache", tags=["Cache Management"])
+
+_CACHE_PATTERN_RE = re.compile(r"^[A-Za-z0-9_:.\-]{1,100}$")
 
 
 @router.get("/stats")
-async def get_cache_stats(current_user_id: int = Depends(get_current_user)):
-    """Get cache statistics (requires authentication)."""
+async def get_cache_stats(_admin: bool = Depends(require_platform_admin)):
+    """Get cache statistics (platform admin only)."""
     return cache_manager.get_stats()
 
 
 @router.post("/warm/products")
 async def warm_product_cache(
     db: Session = Depends(get_db),
-    current_user_id: int = Depends(get_current_user),
+    _admin: bool = Depends(require_platform_admin),
 ):
-    """Pre-warm product cache (requires authentication)."""
+    """Pre-warm product cache (platform admin only)."""
     count = CacheWarmer.warm_product_cache(db)
     return {"status": "success", "products_cached": count}
 
@@ -346,9 +354,9 @@ async def warm_product_cache(
 @router.post("/warm/analytics")
 async def warm_analytics_cache(
     db: Session = Depends(get_db),
-    current_user_id: int = Depends(get_current_user),
+    _admin: bool = Depends(require_platform_admin),
 ):
-    """Pre-warm analytics cache (requires authentication)."""
+    """Pre-warm analytics cache (platform admin only)."""
     success = CacheWarmer.warm_analytics_cache(db)
     return {"status": "success" if success else "failed"}
 
@@ -356,18 +364,22 @@ async def warm_analytics_cache(
 @router.delete("/clear/{pattern}")
 async def clear_cache_pattern(
     pattern: str,
-    current_user_id: int = Depends(get_current_user)
+    _admin: bool = Depends(require_platform_admin),
 ):
-    """Clear cache entries by pattern (requires authentication)"""
+    """Clear cache entries by key prefix (platform admin only)."""
+    # Plain prefixes only: Redis glob characters (* ? [ ]) are rejected so a
+    # caller cannot widen the match beyond what they named.
+    if not _CACHE_PATTERN_RE.match(pattern):
+        raise HTTPException(status_code=400, detail="Invalid cache key prefix.")
     count = cache_manager.delete_pattern(pattern)
     return {"status": "success", "cleared": count}
 
 
 @router.delete("/clear-all")
 async def clear_all_cache(
-    current_user_id: int = Depends(get_current_user)
+    _admin: bool = Depends(require_platform_admin),
 ):
-    """Clear entire cache (requires authentication)"""
+    """Clear entire cache (platform admin only)."""
     success = cache_manager.clear_all()
     return {"status": "success" if success else "failed"}
 

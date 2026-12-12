@@ -1,4 +1,5 @@
 import inspect
+from finance_constants import non_revenue_sql_list
 import json
 import logging
 import re
@@ -2832,7 +2833,9 @@ def _fast_profit_query(query: str, db: Session, user_id: int, date_scope: dict |
 
     sql = (
         "SELECT COUNT(*)::bigint AS transaction_count, "
-        "COALESCE(SUM(CASE WHEN tx_type = 'INCOME' THEN amount ELSE 0 END), 0)::numeric AS total_income, "
+        "COALESCE(SUM(CASE WHEN tx_type = 'INCOME' "
+        f"AND COALESCE(category, '') NOT IN ({non_revenue_sql_list()}) "
+        "THEN amount ELSE 0 END), 0)::numeric AS total_income, "
         "COALESCE(SUM(CASE WHEN tx_type = 'EXPENSE' THEN amount ELSE 0 END), 0)::numeric AS total_expenses "
         "FROM universal_transactions "
         "WHERE shop_id = :user_id AND tx_type IN ('INCOME', 'EXPENSE')"

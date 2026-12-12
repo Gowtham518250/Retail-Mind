@@ -321,7 +321,20 @@ class sales(Base):
     sale_date = Column(Date, index=True)
     # Online-order reference used to reverse accepted sales safely on cancellation/return.
     reference_order_id = Column(Integer, nullable=True, index=True)
-    
+    # Retry-safe identity for /sync/sales (unique per shop when present).
+    idempotency_key = Column(String(128), nullable=True)
+
+    __table_args__ = (
+        Index(
+            "uq_sales_shop_idempotency",
+            "shopkeeper_id",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+            sqlite_where=text("idempotency_key IS NOT NULL"),
+        ),
+    )
+
     # 🔒 PERFORMANCE FIX: Add index on foreign key (already has index=True)
     # Relationship
     shopkeeper = relationship("User", back_populates="sales")
@@ -531,7 +544,10 @@ class LeaveRequest(Base):
     __tablename__ = "leave_requests"
     
     id = Column(Integer, primary_key=True)
+    # employee_id is the shop owner's user_details.id (same convention as Attendance);
+    # worker_id records which worker the leave is actually for (NULL = the owner).
     employee_id = Column(Integer, ForeignKey("user_details.id", ondelete="CASCADE"), nullable=False)
+    worker_id = Column(Integer, ForeignKey("workers.id", ondelete="SET NULL"), nullable=True, index=True)
     leave_type = Column(Enum(LeaveType, name="leave_type"), nullable=False)
     from_date = Column(Date, nullable=False)
     to_date = Column(Date, nullable=False)
@@ -658,6 +674,7 @@ class Payment(Base):
     # Durable offline idempotency key.
     # Retrying the same offline payment must never create a second Payment row.
     idempotency_key = Column(String(128), unique=True, nullable=True, index=True)
+    idempotency_payload_hash = Column(String(64), nullable=True)
 
     # Relationship
     invoice = relationship("Invoice", back_populates="payments")
@@ -1799,7 +1816,41 @@ class BatchOperation(Base):
             "progress_percent": round((self.processed_records / max(self.total_records, 1)) * 100),
             "started_at": self.started_at.isoformat() if self.started_at else None,
             "completed_at": self.completed_at.isoformat() if self.completed_at else None,
+            "errors": self._parse_json(self.errors, []),
+            "has_download": bool(
+                self.operation_type == "EXPORT"
+                and self.status == "COMPLETED"
+                and self.operation_metadata
+            ),
         }
+
+    @staticmethod
+    def _parse_json(raw, default):
+        if not raw:
+            return default
+        try:
+            import json as _json
+            return _json.loads(raw)
+        except (TypeError, ValueError):
+            return default
+
+class SyncChunkReceipt(Base):
+    """One row per accepted chunk of a chunked sync, so completion is provable."""
+    __tablename__ = "sync_chunk_receipts"
+
+    id = Column(Integer, primary_key=True)
+    shop_id = Column(Integer, ForeignKey("user_details.id", ondelete="CASCADE"), nullable=False, index=True)
+    sync_id = Column(String(128), nullable=False)
+    chunk_index = Column(Integer, nullable=False)
+    total_chunks = Column(Integer, nullable=False)
+    item_count = Column(Integer, nullable=False, default=0)
+    checksum = Column(String(64), nullable=False)
+    created_at = Column(DateTime, server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("shop_id", "sync_id", "chunk_index", name="uq_sync_chunk_receipt"),
+    )
+
 
 class FlashSale(Base):
     __tablename__ = "flash_sales"

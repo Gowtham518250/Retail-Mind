@@ -20,9 +20,13 @@ def test_invoice_sync_is_tenant_scoped_and_replays_do_not_mutate_totals():
     text = source("new_feature_routers.py")
     normal = text.split('@router.post("/sync/invoices")', 1)[1].split('@router.post("/sync/khata-balances")', 1)[0]
     chunked = text.split('@router.post("/sync/invoices/chunked")', 1)[1].split('@router.post("/sync/', 1)[0]
-    assert "Invoice.user_id == user_id" in normal
-    assert "Invoice.user_id == user_id" in chunked
-    assert "existing.total_amount =" not in normal + chunked
+    # Both routes delegate to one helper that owns the tenant-scoped lookup.
+    helper = text.split('def _invoice_payload_facts', 1)[1].split('@router.post("/sync/invoices")', 1)[0]
+    assert "_sync_invoice_outcome(db, user_id, inv)" in normal
+    assert "_sync_invoice_outcome(db, user_id, inv)" in chunked
+    assert "Invoice.user_id == user_id" in helper
+    assert "_invoice_matches_payload" in helper
+    assert "existing.total_amount =" not in normal + chunked + helper
     assert "shop_id=shop_id" not in normal + chunked
 
 
@@ -75,3 +79,30 @@ def test_generic_operation_write_path_is_not_exposed_until_implemented():
     assert text.count("status_code=501") == 2
     assert "WHERE operation_id = :op_id AND user_id = :user_id" in text
     assert "hashlib.sha256(f\"{int(user_id)}:{operation_id}\"" in text
+
+
+
+def test_sales_expense_sync_rejects_changed_payload_for_same_key():
+    text = source("new_feature_routers.py")
+    assert "_assert_sale_replay_matches" in text
+    assert "_assert_expense_replay_matches" in text
+
+
+def test_chunk_conflicts_are_not_acknowledged_as_completed():
+    text = source("new_feature_routers.py")
+    chunk = text.split('@router.post("/sync/invoices/chunked")', 1)[1]
+    assert "if receipts_enabled and not conflicts" in chunk
+    assert '"completion_verifiable": receipts_enabled' in chunk
+    assert "total_chunks cannot change within one sync_id" in chunk
+
+
+def test_payment_idempotency_compares_persisted_request_fingerprint():
+    assert "idempotency_payload_hash = Column(String(64)" in source("models.py")
+    assert "_payment_request_fingerprint" in source("invoices_billing.py")
+
+
+def test_daily_report_separates_sales_revenue_and_payment_date_collections():
+    text = source("report_service.py")
+    assert "Invoice.invoice_date == report_date" in text
+    assert "Payment.payment_date >= start_utc" in text
+    assert "excludes unrecorded cost of goods sold" in text

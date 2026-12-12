@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy import func, and_, or_
+from finance_constants import NON_REVENUE_INCOME_CATEGORIES
 
 from db import get_db
 from models import (
@@ -613,7 +614,7 @@ def get_profit_and_loss(
     # Total income from universal journal
     # PAYMENT rows are cash-receipt evidence, not a second sale; refund-required
     # receipts are kept for audit but must not inflate revenue after cancellation.
-    excluded_income_categories = ["PAYMENT", "REFUND_REQUIRED", "SALE_REVERSAL"]
+    excluded_income_categories = list(NON_REVENUE_INCOME_CATEGORIES)
     income = db.query(func.sum(UniversalTransaction.amount)).filter(
         UniversalTransaction.shop_id == shop_id,
         UniversalTransaction.tx_type == "INCOME",
@@ -649,7 +650,7 @@ def get_profit_and_loss(
         UniversalTransaction.tx_date <= end_dt,
         or_(
             UniversalTransaction.category.is_(None),
-            UniversalTransaction.category.notin_(["PAYMENT", "REFUND_REQUIRED", "SALE_REVERSAL"]),
+            UniversalTransaction.category.notin_(list(NON_REVENUE_INCOME_CATEGORIES)),
         ),
     ).group_by(UniversalTransaction.category, UniversalTransaction.tx_type).all()
 

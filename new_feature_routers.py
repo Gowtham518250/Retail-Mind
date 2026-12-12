@@ -32,6 +32,14 @@ from realtime import publish_realtime_event
 
 router = APIRouter(prefix="/api", tags=["New Features"])
 
+def _shop_profile_for_owner(db: Session, owner_id: int) -> ShopProfile:
+    profile = db.query(ShopProfile).filter(ShopProfile.shop_id == owner_id).first()
+    if profile is None:
+        raise HTTPException(status_code=404, detail="Shop profile not found.")
+    return profile
+
+
+
 async def get_user_shop_id(user_id: int, db: Session) -> int:
     """Helper to get shop_id for a user"""
     profile = db.query(ShopProfile).filter(ShopProfile.shop_id == user_id).first()
@@ -68,12 +76,26 @@ class DeliveryCreateReq(BaseModel):
 
 @router.post("/delivery/create")
 def create_delivery(req: DeliveryCreateReq, db: Session = Depends(get_db), current_user: int = Depends(check_current_user)):
+    from models import Customer
+    profile = _shop_profile_for_owner(db, current_user)
+    customer = db.query(Customer).filter(
+        Customer.id == req.customer_id,
+        Customer.user_id == current_user,
+    ).first()
+    invoice = db.query(Invoice).filter(
+        Invoice.id == req.invoice_id,
+        Invoice.user_id == current_user,
+        Invoice.customer_id == req.customer_id,
+    ).first()
+    if not customer or not invoice:
+        raise HTTPException(status_code=404, detail="Customer or invoice not found for this shop.")
     d_date = date.fromisoformat(req.delivery_date) if req.delivery_date else None
     return DeliveryService.create_delivery(
-        db, shop_id=current_user, customer_id=req.customer_id, invoice_id=req.invoice_id,
+        db, shop_id=profile.id, customer_id=req.customer_id, invoice_id=req.invoice_id,
         delivery_address=req.delivery_address, delivery_date=d_date,
         special_instructions=req.special_instructions
     )
+
 
 @router.get("/delivery/today")
 def get_today_deliveries(db: Session = Depends(get_db), current_user: int = Depends(check_current_user)):
@@ -81,7 +103,12 @@ def get_today_deliveries(db: Session = Depends(get_db), current_user: int = Depe
 
 @router.post("/delivery/{delivery_id}/update-status")
 def update_delivery(delivery_id: int, status: str = Body(embed=True), notes: Optional[str] = Body(default=None, embed=True), current_user: int = Depends(check_current_user), db: Session = Depends(get_db)):
-    return DeliveryService.update_status(db, delivery_id, status, notes=notes)
+    profile = _shop_profile_for_owner(db, current_user)
+    result = DeliveryService.update_status(db, delivery_id, status, notes=notes, shop_id=profile.id)
+    if "error" in result:
+        code = 404 if result.get("code") == "not_found" else 409
+        raise HTTPException(status_code=code, detail=result["error"])
+    return result
 
 
 # ==========================================
@@ -89,14 +116,33 @@ def update_delivery(delivery_id: int, status: str = Body(embed=True), notes: Opt
 # ==========================================
 @router.post("/loyalty/earn")
 def earn_points(customer_id: int = Body(...), invoice_id: int = Body(...), amount: float = Body(...), current_user: int = Depends(check_current_user), db: Session = Depends(get_db)):
-    return LoyaltyService.earn_points(db, customer_id, invoice_id, amount)
+    from models import Customer
+    customer = db.query(Customer.id).filter(Customer.id == customer_id, Customer.user_id == current_user).first()
+    invoice = db.query(Invoice.id).filter(
+        Invoice.id == invoice_id, Invoice.user_id == current_user, Invoice.customer_id == customer_id
+    ).first()
+    if not customer or not invoice:
+        raise HTTPException(status_code=404, detail="Customer or invoice not found for this shop.")
+    result = LoyaltyService.earn_points(db, customer_id, invoice_id, amount)
+    if isinstance(result, dict) and result.get("error"):
+        raise HTTPException(status_code=409, detail=result["error"])
+    return result
+
 
 @router.post("/loyalty/redeem")
 def redeem_points(customer_id: int = Body(...), points: int = Body(...), invoice_id: int = Body(...), current_user: int = Depends(check_current_user), db: Session = Depends(get_db)):
+    from models import Customer
+    customer = db.query(Customer.id).filter(Customer.id == customer_id, Customer.user_id == current_user).first()
+    invoice = db.query(Invoice.id).filter(
+        Invoice.id == invoice_id, Invoice.user_id == current_user, Invoice.customer_id == customer_id
+    ).first()
+    if not customer or not invoice:
+        raise HTTPException(status_code=404, detail="Customer or invoice not found for this shop.")
     result = LoyaltyService.redeem_points(db, customer_id, points, invoice_id)
     if not result.get("success", False):
         raise HTTPException(status_code=400, detail=result.get("error", "Failed to redeem"))
     return result
+
 
 # ==========================================
 # 4. FESTIVAL PREDICTOR (FEATURE 3)
@@ -699,188 +745,404 @@ def verify_data_integrity(user_id: int = Depends(check_current_user), db: Sessio
 # ==========================================
 # BATCH SYNC ENDPOINTS (for app resilience)
 # ==========================================
+# Every endpoint here is retry-safe:
+#   * sales / expenses carry a per-item idempotency key (client supplied, batch
+#     derived, or - for legacy clients - a content fingerprint).
+#   * invoices dedupe on invoice number but now *compare* the replay with the
+#     stored invoice and report a conflict instead of silently dropping changes.
+#   * khata balances are applied as ledger adjustments with an optimistic check.
+from decimal import Decimal
+from fastapi import Header
+from sqlalchemy.exc import IntegrityError
+from sync_helpers import (
+    ItemKeyer, MAX_CHUNK_ITEMS, MAX_SYNC_ITEMS, canonical_checksum, clean_key, to_decimal,
+)
+
+_MONEY = Decimal("0.01")
+_SYNC_LOG = logging.getLogger(__name__)
+
+
+def _sync_items(payload: dict, limit: int) -> list:
+    items = payload.get("data", [])
+    if not isinstance(items, list):
+        raise HTTPException(status_code=400, detail="'data' must be a list.")
+    if len(items) > limit:
+        raise HTTPException(status_code=413, detail=f"Too many items. Maximum is {limit} per request.")
+    for entry in items:
+        if not isinstance(entry, dict):
+            raise HTTPException(status_code=400, detail="Every item in 'data' must be an object.")
+    return items
+
+
+def _batch_key(payload: dict, header_key: Optional[str]) -> Optional[str]:
+    return header_key or payload.get("batch_id") or payload.get("sync_id")
+
+
+def _parse_iso_date(raw, field: str = "date") -> date:
+    if not raw:
+        return datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    try:
+        return date.fromisoformat(str(raw))
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"{field} must be an ISO date (YYYY-MM-DD).")
+
 
 @router.post("/sync/sales")
-async def sync_sales_batch(payload: dict = Body(...), user_id: int = Depends(check_current_user), db: Session = Depends(get_db)):
-    """Bulk sync sales records from mobile app - PERSISTED TO DB"""
+async def sync_sales_batch(
+    payload: dict = Body(...),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    user_id: int = Depends(check_current_user),
+    db: Session = Depends(get_db),
+):
+    """Bulk sync sales records from mobile app - retry-safe."""
     try:
-        sales_items = payload.get('data', [])
+        sales_items = _sync_items(payload, MAX_SYNC_ITEMS)
+        keyer = ItemKeyer("sale", _batch_key(payload, idempotency_key))
         synced_count = 0
-        
-        for item in sales_items:
-            # Check for existing sale to prevent duplicates (idempotency)
-            # Use timestamp and product name as a simple unique check
-            sale_date_str = item.get('sale_date')
-            sale_date = date.fromisoformat(sale_date_str) if sale_date_str else date.today()
-            
-            new_sale = sales(
-                shopkeeper_id=user_id,
-                product_name=item.get('product_name', 'Unknown'),
-                price=item.get('price', 0),
-                quantity=item.get('quantity', 0),
-                total=item.get('total', 0),
-                sale_date=sale_date,
-                created_at=datetime.utcnow()
-            )
-            db.add(new_sale)
-            synced_count += 1
-        
+        duplicate_count = 0
+
+        for index, item in enumerate(sales_items):
+            sale_date = _parse_iso_date(item.get("sale_date"), "sale_date")
+            price = to_decimal(item.get("price"), "price")
+            quantity = to_decimal(item.get("quantity"), "quantity")
+            if quantity != quantity.to_integral_value():
+                raise HTTPException(status_code=400, detail="sales.quantity must be a whole number.")
+            total = to_decimal(item.get("total"), "total")
+            product_name = str(item.get("product_name") or "Unknown")[:100]
+
+            key = keyer.key_for(item, index, sale_date, product_name, price, quantity, total)
+            exists = db.query(sales.id).filter(
+                sales.shopkeeper_id == user_id, sales.idempotency_key == key
+            ).first()
+            if exists:
+                duplicate_count += 1
+                continue
+            try:
+                with db.begin_nested():
+                    db.add(sales(
+                        shopkeeper_id=user_id,
+                        product_name=product_name,
+                        price=price,
+                        quantity=int(quantity),
+                        total=total,
+                        sale_date=sale_date,
+                        idempotency_key=key,
+                    ))
+                    db.flush()
+                synced_count += 1
+            except IntegrityError:
+                # Concurrent retry won the race; treat as a duplicate.
+                duplicate_count += 1
+
         db.commit()
         return {
             "status": "success",
             "synced_count": synced_count,
-            "user_id": user_id
-        }
-    except Exception as e:
-        db.rollback()
-        logging.getLogger(__name__).exception('Sales sync failed')
-        raise HTTPException(status_code=500, detail="Sales sync failed. Please try again.")
-
-@router.post("/sync/invoices")
-async def sync_invoices_batch(payload: dict = Body(...), user_id: int = Depends(check_current_user), db: Session = Depends(get_db)):
-    """Bulk sync invoices with line items from mobile app - PERSISTED TO DB"""
-    try:
-        invoices_data = payload.get('data', [])
-        synced_count = 0
-        skipped_count = 0  # FIX: was undefined, caused NameError on duplicate invoices
-        for inv in invoices_data:
-            # Check if invoice already exists to avoid duplication
-            invoice_number = str(inv.get('invoice_number') or '').strip()
-            if not invoice_number:
-                raise HTTPException(status_code=400, detail="invoice_number is required.")
-            existing = db.query(Invoice).filter(
-                Invoice.user_id == user_id,
-                Invoice.invoice_number == invoice_number,
-            ).first()
-            if existing:
-                # A replay is idempotent: never overwrite financial fields on an existing invoice.
-                skipped_count += 1
-                continue
-            
-            # Create invoice record
-            new_invoice = Invoice(
-                user_id=user_id,
-                invoice_number=inv.get('invoice_number'),
-                invoice_date=date.fromisoformat(inv.get('invoice_date')) if inv.get('invoice_date') else date.today(),
-                total_amount=inv.get('total_amount', 0),
-                paid_amount=inv.get('paid_amount', inv.get('total_amount', 0) if inv.get('payment_status') == 'PAID' else 0),
-                payment_status=inv.get('payment_status', 'PAID'),
-                payment_method=inv.get('payment_method', 'CASH'),
-                customer_id=inv.get('customer_id'),
-                created_at=datetime.utcnow()
-            )
-            db.add(new_invoice)
-            db.flush() # Get new_invoice.id
-            
-            # Add line items if present
-            line_items = inv.get('line_items', [])
-            for item in line_items:
-                new_item = InvoiceLineItem(
-                    invoice_id=new_invoice.id,
-                    product_id=item.get('product_id'),
-                    description=item.get('item', item.get('product_name', item.get('product', item.get('itemName', item.get('description', 'Unknown Product'))))),
-                    quantity=item.get('qty', item.get('quantity', 1)),
-                    unit_price=item.get('price', item.get('unit_price', 0)),
-                    line_total=item.get('total', 0)
-                )
-                db.add(new_item)
-                
-                # Deduct inventory using row-level lock
-                product_id = item.get('product_id')
-                if product_id:
-                    from models import Product
-                    product = db.query(Product).filter(Product.id == product_id, Product.user_id == user_id).with_for_update().first()
-                    if product and product.current_stock is not None:
-                        qty = int(item.get('qty', item.get('quantity', 1)))
-                        if int(product.current_stock) < qty:
-                            raise HTTPException(
-                                status_code=400,
-                                detail=f"Insufficient stock for product ID {product_id} while syncing invoice {inv.get('invoice_number')}. Available: {product.current_stock}, Required: {qty}"
-                            )
-                        product.current_stock = int(product.current_stock) - qty
-                
-            synced_count += 1
-            
-        db.commit()
-        return {
-            "status": "success",
-            "synced_count": synced_count
+            "skipped_duplicates": duplicate_count,
+            "legacy_fingerprint_dedupe": keyer.used_legacy_fallback,
+            "user_id": user_id,
         }
     except HTTPException:
         db.rollback()
         raise
-    except Exception as e:
+    except Exception:
         db.rollback()
-        logging.getLogger(__name__).exception('Invoices sync failed')
+        _SYNC_LOG.exception("Sales sync failed")
+        raise HTTPException(status_code=500, detail="Sales sync failed. Please try again.")
+
+
+def _invoice_signature(total, status, line_count) -> tuple:
+    return (
+        Decimal(str(total or 0)).quantize(_MONEY),
+        str(getattr(status, "value", status) or "").upper(),
+        int(line_count),
+    )
+
+
+def _apply_synced_invoice(db: Session, user_id: int, inv: dict) -> str:
+    """Create one synced invoice. Returns 'created', 'duplicate' or 'conflict'."""
+    invoice_number = str(inv.get("invoice_number") or "").strip()
+    if not invoice_number:
+        raise HTTPException(status_code=400, detail="invoice_number is required.")
+
+    line_items = inv.get("line_items", []) or []
+    if not isinstance(line_items, list):
+        raise HTTPException(status_code=400, detail="line_items must be a list.")
+    total_amount = to_decimal(inv.get("total_amount"), "total_amount")
+    payment_status = str(inv.get("payment_status", "PAID")).upper()
+
+    existing = db.query(Invoice).filter(
+        Invoice.user_id == user_id,
+        Invoice.invoice_number == invoice_number,
+    ).first()
+    if existing:
+        stored_lines = db.query(InvoiceLineItem).filter(InvoiceLineItem.invoice_id == existing.id).count()
+        same = _invoice_signature(existing.total_amount, existing.payment_status, stored_lines) == \
+            _invoice_signature(total_amount, payment_status, len(line_items))
+        # An identical replay is a harmless duplicate; a changed one is surfaced.
+        return "duplicate" if same else "conflict"
+
+    paid_default = total_amount if payment_status == "PAID" else Decimal("0")
+    new_invoice = Invoice(
+        user_id=user_id,
+        invoice_number=invoice_number,
+        invoice_date=_parse_iso_date(inv.get("invoice_date"), "invoice_date"),
+        total_amount=total_amount,
+        paid_amount=to_decimal(inv.get("paid_amount"), "paid_amount", default=paid_default),
+        payment_status=inv.get("payment_status", "PAID"),
+        payment_method=inv.get("payment_method", "CASH"),
+        customer_id=inv.get("customer_id"),
+        created_at=datetime.utcnow(),
+    )
+    db.add(new_invoice)
+    db.flush()  # Get new_invoice.id
+
+    from models import StockMovement
+    for line_no, item in enumerate(line_items):
+        qty = to_decimal(item.get("qty", item.get("quantity", 1)), "quantity")
+        if qty <= 0:
+            raise HTTPException(status_code=400, detail="Line quantity must be greater than zero.")
+        db.add(InvoiceLineItem(
+            invoice_id=new_invoice.id,
+            product_id=item.get("product_id"),
+            description=item.get("item", item.get("product_name", item.get("product", item.get("itemName", item.get("description", "Unknown Product"))))),
+            quantity=qty,
+            unit_price=to_decimal(item.get("price", item.get("unit_price", 0)), "price"),
+            line_total=to_decimal(item.get("total", 0), "total"),
+        ))
+
+        # Deduct inventory using a row-level lock; decimals are preserved
+        # (loose goods) and every deduction leaves an auditable StockMovement.
+        product_id = item.get("product_id")
+        if product_id:
+            product = db.query(Product).filter(
+                Product.id == product_id, Product.user_id == user_id
+            ).with_for_update().first()
+            if product and product.current_stock is not None:
+                available = Decimal(str(product.current_stock))
+                if available < qty:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Insufficient stock for product ID {product_id} while syncing invoice {invoice_number}. Available: {available}, Required: {qty}",
+                    )
+                product.current_stock = available - qty
+                db.add(StockMovement(
+                    product_id=product.id,
+                    movement_type="OUT",
+                    quantity=qty,
+                    reason="Offline invoice sync",
+                    reference_id=invoice_number,
+                    idempotency_key=f"sync-invoice:{user_id}:{invoice_number}:{line_no}"[:128],
+                ))
+    return "created"
+
+
+@router.post("/sync/invoices")
+async def sync_invoices_batch(payload: dict = Body(...), user_id: int = Depends(check_current_user), db: Session = Depends(get_db)):
+    """Bulk sync invoices with line items from mobile app - retry-safe."""
+    try:
+        invoices_data = _sync_items(payload, MAX_SYNC_ITEMS)
+        synced_count = 0
+        skipped_count = 0
+        conflicts = []
+        for inv in invoices_data:
+            outcome = _apply_synced_invoice(db, user_id, inv)
+            if outcome == "created":
+                synced_count += 1
+            elif outcome == "duplicate":
+                skipped_count += 1
+            else:
+                conflicts.append(str(inv.get("invoice_number")))
+
+        db.commit()
+        return {
+            "status": "partial" if conflicts else "success",
+            "synced_count": synced_count,
+            "skipped_duplicates": skipped_count,
+            "conflicts": conflicts,
+        }
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        _SYNC_LOG.exception("Invoices sync failed")
         raise HTTPException(status_code=500, detail="Invoices sync failed. Please try again.")
 
+
+def _legacy_khata_overwrite_allowed() -> bool:
+    import os
+    return os.getenv("KHATA_SYNC_ALLOW_LEGACY_OVERWRITE", "false").strip().lower() in {"1", "true", "yes"}
+
+
 @router.post("/sync/khata-balances")
-async def sync_khata_batch(payload: dict = Body(...), user_id: int = Depends(check_current_user), db: Session = Depends(get_db)):
-    """Bulk sync khata balances from mobile app - PERSISTED TO DB"""
+async def sync_khata_batch(
+    payload: dict = Body(...),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    user_id: int = Depends(check_current_user),
+    db: Session = Depends(get_db),
+):
+    """Sync khata balances from the mobile app.
+
+    A client balance is never written over the server balance blindly:
+      * new customers are created with an opening-balance ledger entry;
+      * existing customers need ``previous_balance`` (the balance the client last
+        saw). If it still matches, the difference is applied as an ADJUSTMENT
+        ledger row; if not, the item is returned in ``conflicts``.
+    ``KHATA_SYNC_ALLOW_LEGACY_OVERWRITE=true`` re-enables overwrite for clients
+    that cannot send ``previous_balance`` yet (the ledger row is still written).
+    """
     try:
-        khata_data = payload.get('data', [])
+        khata_data = _sync_items(payload, MAX_SYNC_ITEMS)
         synced_count = 0
-        shop_id = await get_user_shop_id(user_id, db)
-        
-        for k_item in khata_data:
-            # Update or create khata record
+        duplicate_count = 0
+        conflicts = []
+        batch_key = clean_key(_batch_key(payload, idempotency_key))
+
+        for index, k_item in enumerate(khata_data):
             customer_phone = k_item.get('customer_phone')
-            if not customer_phone: continue
-            
+            if not customer_phone:
+                continue
+            new_balance = to_decimal(k_item.get('balance'), "balance").quantize(_MONEY)
+
             khata = db.query(KhataBalance).filter(
                 KhataBalance.customer_phone == customer_phone,
-                KhataBalance.shop_id == user_id # Using user_id as shop owner ID for KhataBalance
-            ).first()
-            
-            if not khata:
+                KhataBalance.shop_id == user_id,
+            ).with_for_update().first()
+
+            raw_key = clean_key(k_item.get("idempotency_key")) or (f"{batch_key}:{index}" if batch_key else None)
+
+            is_new = khata is None
+            if is_new:
                 khata = KhataBalance(
                     shop_id=user_id,
                     customer_phone=customer_phone,
                     customer_name=k_item.get('customer_name', 'Unknown'),
-                    khata_balance=k_item.get('balance', 0)
+                    khata_balance=Decimal("0"),
                 )
                 db.add(khata)
+                db.flush()
+                current = Decimal("0")
             else:
-                khata.khata_balance = k_item.get('balance', 0)
-            
+                current = Decimal(str(khata.khata_balance or 0)).quantize(_MONEY)
+
+            scoped_key = None
+            if raw_key:
+                import hashlib
+                scoped_key = "sync-khata:" + hashlib.sha256(
+                    f"{user_id}:{khata.id}:{raw_key}".encode("utf-8")
+                ).hexdigest()
+                if db.query(KhataHistory.id).filter(KhataHistory.idempotency_key == scoped_key).first():
+                    duplicate_count += 1
+                    continue
+
+            if new_balance == current:
+                continue
+
+            if not is_new:
+                previous = k_item.get("previous_balance")
+                if previous is not None:
+                    prev_dec = to_decimal(previous, "previous_balance", allow_negative=True).quantize(_MONEY)
+                    if prev_dec != current:
+                        conflicts.append({
+                            "customer_phone": customer_phone,
+                            "server_balance": float(current),
+                            "client_previous_balance": float(prev_dec),
+                            "reason": "balance_changed_on_server",
+                        })
+                        continue
+                elif not _legacy_khata_overwrite_allowed():
+                    conflicts.append({
+                        "customer_phone": customer_phone,
+                        "server_balance": float(current),
+                        "reason": "previous_balance_required",
+                    })
+                    continue
+
+            delta = new_balance - current
+            khata.khata_balance = new_balance
+            khata.last_transaction = datetime.utcnow()
+            db.add(KhataHistory(
+                khata_id=khata.id,
+                transaction_type="ADJUSTMENT",
+                amount=abs(delta),
+                reference_id=f"SYNC-{khata.id}",
+                description=f"App sync adjustment {'+' if delta > 0 else '-'}{abs(delta)} (balance {current} -> {new_balance})"[:200],
+                idempotency_key=scoped_key,
+            ))
             synced_count += 1
-            
+
         db.commit()
         return {
-            "status": "success",
-            "synced_count": synced_count
+            "status": "partial" if conflicts else "success",
+            "synced_count": synced_count,
+            "skipped_duplicates": duplicate_count,
+            "conflicts": conflicts,
         }
-    except Exception as e:
+    except HTTPException:
         db.rollback()
-        logging.getLogger(__name__).exception('Khata sync failed')
+        raise
+    except Exception:
+        db.rollback()
+        _SYNC_LOG.exception("Khata sync failed")
         raise HTTPException(status_code=500, detail="Khata sync failed. Please try again.")
 
+
 @router.post("/sync/expenses")
-async def sync_expenses_batch(payload: dict = Body(...), user_id: int = Depends(check_current_user), db: Session = Depends(get_db)):
-    """Bulk sync expenses from mobile app - PERSISTED TO DB"""
+async def sync_expenses_batch(
+    payload: dict = Body(...),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    user_id: int = Depends(check_current_user),
+    db: Session = Depends(get_db),
+):
+    """Bulk sync expenses from mobile app - retry-safe."""
     try:
-        expenses_data = payload.get('data', [])
+        expenses_data = _sync_items(payload, MAX_SYNC_ITEMS)
+        keyer = ItemKeyer("expense", _batch_key(payload, idempotency_key))
         synced_count = 0
-        
-        for exp in expenses_data:
-            new_expense = ShopExpense(
-                shop_id=user_id,
-                category=exp.get('category', 'Supplies'),
-                amount=exp.get('amount', 0),
-                description=exp.get('description', ''),
-                expense_date=date.fromisoformat(exp.get('date')) if exp.get('date') else date.today()
-            )
-            db.add(new_expense)
-            synced_count += 1
-            
+        duplicate_count = 0
+
+        for index, exp in enumerate(expenses_data):
+            amount = to_decimal(exp.get('amount'), "amount")
+            expense_date = _parse_iso_date(exp.get('date'), "date")
+            category = str(exp.get('category', 'Supplies'))[:50]
+            description = str(exp.get('description', ''))[:200]
+
+            key = keyer.key_for(exp, index, expense_date, category, amount, description)
+            exists = db.query(ShopExpense.id).filter(
+                ShopExpense.shop_id == user_id, ShopExpense.idempotency_key == key
+            ).first()
+            if exists:
+                duplicate_count += 1
+                continue
+            try:
+                with db.begin_nested():
+                    db.add(ShopExpense(
+                        shop_id=user_id,
+                        category=category,
+                        amount=amount,
+                        description=description,
+                        expense_date=expense_date,
+                        idempotency_key=key,
+                    ))
+                    db.flush()
+                synced_count += 1
+            except IntegrityError:
+                duplicate_count += 1
+
         db.commit()
         return {
             "status": "success",
-            "synced_count": synced_count
+            "synced_count": synced_count,
+            "skipped_duplicates": duplicate_count,
+            "legacy_fingerprint_dedupe": keyer.used_legacy_fallback,
         }
-    except Exception as e:
+    except HTTPException:
         db.rollback()
-        logging.getLogger(__name__).exception('Expenses sync failed')
+        raise
+    except Exception:
+        db.rollback()
+        _SYNC_LOG.exception("Expenses sync failed")
         raise HTTPException(status_code=500, detail="Expenses sync failed. Please try again.")
 
 
@@ -894,81 +1156,102 @@ async def sync_invoices_chunked(
     user_id: int = Depends(check_current_user),
     db: Session = Depends(get_db)
 ):
-    """Chunked invoice sync - safe for large offline vaults. Send in batches of 100."""
+    """Chunked invoice sync - safe for large offline vaults.
+
+    Send chunks of up to 100 invoices with a stable ``sync_id``, a 0-based
+    ``chunk_index``, ``total_chunks`` and (recommended) ``checksum`` =
+    sha256 of the canonical JSON of ``data`` (sorted keys, compact separators).
+    Each accepted chunk stores a receipt; ``is_complete`` is true only when
+    receipts exist for every chunk index.
+    """
+    from models import SyncChunkReceipt
     try:
-        chunk = payload.get('data', [])  # Expect max 100 at a time from client
-        chunk_index = payload.get('chunk_index', 0)
-        total_chunks = payload.get('total_chunks', 1)
+        chunk = _sync_items(payload, MAX_CHUNK_ITEMS)
+        try:
+            chunk_index = int(payload.get('chunk_index', 0))
+            total_chunks = int(payload.get('total_chunks', 1))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="chunk_index and total_chunks must be integers.")
+        if total_chunks < 1 or total_chunks > 10_000 or not (0 <= chunk_index < total_chunks):
+            raise HTTPException(status_code=400, detail="chunk_index must be within 0..total_chunks-1.")
+
+        checksum = canonical_checksum(chunk)
+        client_checksum = payload.get("checksum")
+        if client_checksum is not None and str(client_checksum).lower() != checksum:
+            raise HTTPException(status_code=422, detail="Chunk checksum mismatch; resend the chunk.")
+
+        sync_id = clean_key(payload.get("sync_id"))
+        receipts_enabled = sync_id is not None
+        if receipts_enabled:
+            receipt = db.query(SyncChunkReceipt).filter(
+                SyncChunkReceipt.shop_id == user_id,
+                SyncChunkReceipt.sync_id == sync_id,
+                SyncChunkReceipt.chunk_index == chunk_index,
+            ).first()
+            if receipt:
+                if receipt.checksum != checksum or receipt.total_chunks != total_chunks:
+                    raise HTTPException(status_code=409, detail="This chunk index was already accepted with different content.")
+                received = db.query(SyncChunkReceipt).filter(
+                    SyncChunkReceipt.shop_id == user_id, SyncChunkReceipt.sync_id == sync_id
+                ).count()
+                return {
+                    "status": "success",
+                    "chunk_index": chunk_index,
+                    "total_chunks": total_chunks,
+                    "synced_count": 0,
+                    "skipped_duplicates": receipt.item_count,
+                    "conflicts": [],
+                    "already_received": True,
+                    "chunks_received": received,
+                    "is_complete": received >= total_chunks,
+                }
+
         synced_count = 0
         skipped_count = 0
-
+        conflicts = []
         for inv in chunk:
-            invoice_number = str(inv.get('invoice_number') or '').strip()
-            if not invoice_number:
-                raise HTTPException(status_code=400, detail="invoice_number is required.")
-            existing = db.query(Invoice).filter(
-                Invoice.user_id == user_id,
-                Invoice.invoice_number == invoice_number,
-            ).first()
-            if existing:
-                # A retry must not mutate totals or payment state.
+            outcome = _apply_synced_invoice(db, user_id, inv)
+            if outcome == "created":
+                synced_count += 1
+            elif outcome == "duplicate":
                 skipped_count += 1
-                continue
+            else:
+                conflicts.append(str(inv.get("invoice_number")))
 
-            new_invoice = Invoice(
-                user_id=user_id,
-                invoice_number=inv.get('invoice_number'),
-                invoice_date=date.fromisoformat(inv.get('invoice_date')) if inv.get('invoice_date') else date.today(),
-                total_amount=inv.get('total_amount', 0),
-                paid_amount=inv.get('paid_amount', inv.get('total_amount', 0) if inv.get('payment_status') == 'PAID' else 0),
-                payment_status=inv.get('payment_status', 'PAID'),
-                payment_method=inv.get('payment_method', 'CASH'),
-                customer_id=inv.get('customer_id'),
-                created_at=datetime.utcnow()
-            )
-            db.add(new_invoice)
-            db.flush()
-
-            for item in inv.get('line_items', []):
-                db.add(InvoiceLineItem(
-                    invoice_id=new_invoice.id,
-                    product_id=item.get('product_id'),
-                    description=item.get('item', item.get('product_name', item.get('product', item.get('itemName', item.get('description', 'Unknown Product'))))),
-                    quantity=item.get('qty', item.get('quantity', 1)),
-                    unit_price=item.get('price', item.get('unit_price', 0)),
-                    line_total=item.get('total', 0)
-                ))
-                
-                # Deduct inventory using row-level lock
-                product_id = item.get('product_id')
-                if product_id:
-                    from models import Product
-                    product = db.query(Product).filter(Product.id == product_id, Product.user_id == user_id).with_for_update().first()
-                    if product and product.current_stock is not None:
-                        qty = int(item.get('qty', item.get('quantity', 1)))
-                        if int(product.current_stock) < qty:
-                            raise HTTPException(
-                                status_code=400,
-                                detail=f"Insufficient stock for product ID {product_id} while syncing invoice {inv.get('invoice_number')}. Available: {product.current_stock}, Required: {qty}"
-                            )
-                        product.current_stock = int(product.current_stock) - qty
-            synced_count += 1
-
+        chunks_received = None
+        if receipts_enabled:
+            db.add(SyncChunkReceipt(
+                shop_id=user_id, sync_id=sync_id, chunk_index=chunk_index,
+                total_chunks=total_chunks, item_count=len(chunk), checksum=checksum,
+            ))
         db.commit()
+        if receipts_enabled:
+            chunks_received = db.query(SyncChunkReceipt).filter(
+                SyncChunkReceipt.shop_id == user_id, SyncChunkReceipt.sync_id == sync_id
+            ).count()
+
         return {
-            "status": "success",
+            "status": "partial" if conflicts else "success",
             "chunk_index": chunk_index,
             "total_chunks": total_chunks,
             "synced_count": synced_count,
             "skipped_duplicates": skipped_count,
-            "is_complete": chunk_index + 1 >= total_chunks
+            "conflicts": conflicts,
+            "checksum": checksum,
+            "receipts": receipts_enabled,
+            "chunks_received": chunks_received,
+            # With receipts this is proven; without a sync_id it is only index arithmetic.
+            "is_complete": (chunks_received >= total_chunks) if receipts_enabled else (chunk_index + 1 >= total_chunks),
         }
     except HTTPException:
         db.rollback()
         raise
-    except Exception as e:
+    except IntegrityError:
         db.rollback()
-        logging.getLogger(__name__).exception('Chunked sync failed')
+        raise HTTPException(status_code=409, detail="Chunk is being processed concurrently; retry shortly.")
+    except Exception:
+        db.rollback()
+        _SYNC_LOG.exception("Chunked sync failed")
         raise HTTPException(status_code=500, detail="Chunked sync failed. Please try again.")
 
 
