@@ -456,3 +456,5 @@ def test_attendance_analytics_merges_shift_and_legacy_attendance_sources():
     assert 'legacy_status == "LEAVE"' in helper
     assert "_attendance_analytics_records(" in summary
     assert "_attendance_analytics_records(" in employee
+    assert "include_all_workers=False" in employee
+    assert "elif worker_id is None:" in helper
