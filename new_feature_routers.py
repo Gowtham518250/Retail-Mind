@@ -1315,17 +1315,6 @@ async def sync_expenses_batch(
 # CHUNKED SYNC - handles massive offline vaults
 # ==========================================
 
-ollback()
-        raise
-    except Exception:
-        db.rollback()
-        _SYNC_LOG.exception("Expenses sync failed")
-        raise HTTPException(status_code=500, detail="Expenses sync failed. Please try again.")
-
-
-# ==========================================
-# CHUNKED SYNC - handles massive offline vaults
-# ==========================================
 
 @router.post("/sync/invoices/chunked")
 async def sync_invoices_chunked(
