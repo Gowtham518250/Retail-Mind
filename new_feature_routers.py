@@ -1081,6 +1081,7 @@ async def sync_invoices_batch(payload: dict = Body(...), user_id: int = Depends(
         synced_count = 0
         skipped_count = 0
         conflicts = []
+        conflict_details = []
         for inv in invoices_data:
             outcome = _sync_invoice_outcome(db, user_id, inv)
             if outcome == "created":
@@ -1088,7 +1089,9 @@ async def sync_invoices_batch(payload: dict = Body(...), user_id: int = Depends(
             elif outcome == "duplicate":
                 skipped_count += 1
             else:
-                conflicts.append({"invoice_number": str(inv.get("invoice_number")), "reason": "invoice_payload_mismatch"})
+                invoice_number = str(inv.get("invoice_number"))
+                conflicts.append(invoice_number)
+                conflict_details.append({"invoice_number": invoice_number, "reason": "invoice_payload_mismatch"})
 
         db.commit()
         return {
@@ -1096,6 +1099,7 @@ async def sync_invoices_batch(payload: dict = Body(...), user_id: int = Depends(
             "synced_count": synced_count,
             "skipped_duplicates": skipped_count,
             "conflicts": conflicts,
+            "conflict_details": conflict_details,
         }
     except HTTPException:
         db.rollback()
@@ -1382,6 +1386,7 @@ async def sync_invoices_chunked(
         synced_count = 0
         skipped_count = 0
         conflicts = []
+        conflict_details = []
         for inv in chunk:
             outcome = _sync_invoice_outcome(db, user_id, inv)
             if outcome == "created":
@@ -1389,7 +1394,9 @@ async def sync_invoices_chunked(
             elif outcome == "duplicate":
                 skipped_count += 1
             else:
-                conflicts.append({"invoice_number": str(inv.get("invoice_number")), "reason": "invoice_payload_mismatch"})
+                invoice_number = str(inv.get("invoice_number"))
+                conflicts.append(invoice_number)
+                conflict_details.append({"invoice_number": invoice_number, "reason": "invoice_payload_mismatch"})
 
         chunks_received = None
         if receipts_enabled and not conflicts:
@@ -1410,6 +1417,7 @@ async def sync_invoices_chunked(
             "synced_count": synced_count,
             "skipped_duplicates": skipped_count,
             "conflicts": conflicts,
+            "conflict_details": conflict_details,
             "checksum": checksum,
             "receipts": receipts_enabled,
             "chunks_received": chunks_received,
