@@ -88,9 +88,17 @@ def test_cancellation_removes_all_legacy_invoice_variants_and_journal_reversals(
 
 def test_profit_and_loss_excludes_payment_and_cancellation_artifact_categories():
     source = (ROOT / "retail_intelligence.py").read_text(encoding="utf-8")
-    assert 'excluded_income_categories = ["PAYMENT", "REFUND_REQUIRED", "SALE_REVERSAL"]' in source
-    assert 'notin_(["SALE_REVERSAL", "REFUND_REQUIRED"])' in source
-    assert 'notin_(["PAYMENT", "REFUND_REQUIRED", "SALE_REVERSAL"])' in source
+    constants = (ROOT / "finance_constants.py").read_text(encoding="utf-8")
+
+    # The P&L uses the shared accounting exclusion list rather than duplicating
+    # a hard-coded list in each report query.
+    assert "from finance_constants import NON_REVENUE_INCOME_CATEGORIES" in source
+    assert "excluded_income_categories = list(NON_REVENUE_INCOME_CATEGORIES)" in source
+    assert "UniversalTransaction.category.notin_(excluded_income_categories)" in source
+    assert "UniversalTransaction.category.notin_(list(NON_REVENUE_INCOME_CATEGORIES))" in source
+
+    for category in ("PAYMENT", "REFUND_REQUIRED", "SALE_REVERSAL", "KHATA_REPAY"):
+        assert f'"{category}"' in constants
 
 
 
