@@ -386,6 +386,8 @@ def test_leave_actions_are_locked_and_only_pending_requests_can_transition():
     assert ".with_for_update().first()" in reject
     assert 'str(leave_status).upper() != "PENDING"' in approve
     assert 'str(leave_status).upper() != "PENDING"' in reject
+    assert approve.index("if leave.employee_id != current_user_id") < approve.index('str(leave_status).upper() != "PENDING"')
+    assert reject.index("if leave.employee_id != current_user_id") < reject.index('str(leave_status).upper() != "PENDING"')
 
 
 def test_leave_request_rejects_invalid_date_and_leave_type_instead_of_coercing():
