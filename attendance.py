@@ -1234,18 +1234,15 @@ def approve_leave(
     ).with_for_update().first()
     if not leave:
         raise HTTPException(status_code=404, detail="Leave request not found")
+    # Check tenant ownership before returning the request's current status.
+    if leave.employee_id != current_user_id:
+        raise HTTPException(status_code=403, detail="You can only approve leave for yourself or your workers")
     leave_status = getattr(leave.status, "value", leave.status)
     if str(leave_status).upper() != "PENDING":
         raise HTTPException(
             status_code=409,
             detail=f"Only pending leave requests can be approved (current status: {leave_status}).",
         )
-    
-    # leave.employee_id is the shop owner; the worker (if any) is leave.worker_id.
-    # (The old code looked up a Worker whose id equalled the *owner's* id, which
-    # could match an unrelated worker in another shop.)
-    if leave.employee_id != current_user_id:
-        raise HTTPException(status_code=403, detail="You can only approve leave for yourself or your workers")
     
     leave.status = "APPROVED"
     
@@ -1294,15 +1291,15 @@ def reject_leave(
     ).with_for_update().first()
     if not leave:
         raise HTTPException(status_code=404, detail="Leave request not found")
+    # Check tenant ownership before returning the request's current status.
+    if leave.employee_id != current_user_id:
+        raise HTTPException(status_code=403, detail="You can only reject leave for yourself or your workers")
     leave_status = getattr(leave.status, "value", leave.status)
     if str(leave_status).upper() != "PENDING":
         raise HTTPException(
             status_code=409,
             detail=f"Only pending leave requests can be rejected (current status: {leave_status}).",
         )
-    
-    if leave.employee_id != current_user_id:
-        raise HTTPException(status_code=403, detail="You can only reject leave for yourself or your workers")
     
     leave.status = "REJECTED"
     try:
