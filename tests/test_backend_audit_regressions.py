@@ -433,3 +433,26 @@ def test_batch_invoice_sync_rejects_changed_payment_state_on_invoice_replay():
     assert "_invoice_payment_snapshot_matches(existing, payment_facts)" in apply
     assert "paid_amount < 0 or paid_amount > facts[\"total_amount\"]" in payment_facts
     assert "invoice_payment_state_mismatch_use_payment_write" in source
+
+
+
+def test_attendance_analytics_merges_shift_and_legacy_attendance_sources():
+    source = read_source("attendance.py")
+    helper = function_block(
+        source,
+        "def _attendance_analytics_records(",
+        "# ==================== ANALYTICS",
+    )
+    summary = function_block(
+        source,
+        "def get_attendance_summary(",
+        "def get_employee_analytics(",
+    )
+    employee = source[source.index("def get_employee_analytics("):]
+    assert 'inspect(bind).has_table("attendance_shifts")' in helper
+    assert "FROM attendance_shifts" in helper
+    assert "_session_breakdown(legacy)" in helper
+    assert "_attendance_summary_from_sessions(sessions)" in helper
+    assert 'legacy_status == "LEAVE"' in helper
+    assert "_attendance_analytics_records(" in summary
+    assert "_attendance_analytics_records(" in employee
