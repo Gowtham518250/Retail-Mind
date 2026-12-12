@@ -6,9 +6,9 @@ Generate daily WhatsApp reports with revenue, expenses, profit, top product
 
 import logging
 from sqlalchemy.orm import Session
-from models import DailyReport, Invoice, Payment, Product, StockMovement
+from models import DailyReport, Invoice, InvoiceStatus, Payment, Product, ShopExpense, StockMovement
 from sqlalchemy import func
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from fastapi import HTTPException
 
@@ -42,7 +42,7 @@ class ReportService:
             report_date=report_date
         ).first()
         
-        if existing_report:
+        if existing_report and report_date != _local_business_date():
             # FIX: previously returned only {"status": "exists", "report_id": id}
             # with none of the actual numbers. Any caller expecting the full
             # report shape (e.g. format_whatsapp_message, which reads
@@ -54,37 +54,52 @@ class ReportService:
         
         # Calculate metrics
         
-        # 1. Revenue (total paid invoices for the day)
+        # Accrual revenue includes credit invoices on the invoice date. Cancelled invoices are excluded.
         invoices = db.query(Invoice).filter(
             Invoice.user_id == user_id,
-            Invoice.invoice_date == report_date
+            Invoice.invoice_date == report_date,
+            Invoice.status != InvoiceStatus.CANCELLED,
         ).all()
-        
-        total_revenue = Decimal("0")
-        bill_count = 0
+        total_revenue = sum(
+            (Decimal(str(inv.total_amount or 0)) for inv in invoices),
+            Decimal("0"),
+        )
+        bill_count = len(invoices)
+
+        # Collections are calculated on the actual payment date, not invoice date.
+        local_start = datetime.combine(report_date, datetime.min.time(), tzinfo=_REPORT_TZ)
+        local_end = local_start + timedelta(days=1)
+        start_utc = local_start.astimezone(timezone.utc).replace(tzinfo=None)
+        end_utc = local_end.astimezone(timezone.utc).replace(tzinfo=None)
+        payments = db.query(Payment).join(Invoice, Payment.invoice_id == Invoice.id).filter(
+            Invoice.user_id == user_id,
+            Payment.payment_date >= start_utc,
+            Payment.payment_date < end_utc,
+        ).all()
+
         cash_collected = Decimal("0")
         upi_collected = Decimal("0")
         card_collected = Decimal("0")
-        
-        for inv in invoices:
-            bill_count += 1
-            payments = db.query(Payment).filter_by(invoice_id=inv.id).all()
-            
-            for payment in payments:
-                if payment.payment_method == "CASH":
-                    cash_collected += payment.amount
-                elif payment.payment_method == "ONLINE":  # UPI
-                    upi_collected += payment.amount
-                elif payment.payment_method == "CARD":
-                    card_collected += payment.amount
-                
-                total_revenue += payment.amount
-        
-        # 2. Expenses (simplified: assume cost = 40% of revenue for now)
-        # In real system, would query actual purchases
-        total_expenses = total_revenue * Decimal("0.4")
+        for payment in payments:
+            method = getattr(payment.payment_method, "value", payment.payment_method)
+            method = str(method or "").upper()
+            amount = Decimal(str(payment.amount or 0))
+            if method == "CASH":
+                cash_collected += amount
+            elif method in {"ONLINE", "TRANSFER"}:
+                upi_collected += amount
+            elif method == "CARD":
+                card_collected += amount
+
+        # Recorded expenses are not complete COGS. This is revenue less recorded
+        # operating expenses, not final net profit.
+        recorded_expenses = db.query(func.coalesce(func.sum(ShopExpense.amount), 0)).filter(
+            ShopExpense.shop_id == user_id,
+            ShopExpense.expense_date == report_date,
+        ).scalar()
+        total_expenses = Decimal(str(recorded_expenses or 0))
         total_profit = total_revenue - total_expenses
-        
+
         # 3. Top product (by quantity sold)
         top_products = db.query(
             Product.product_name,
@@ -102,21 +117,20 @@ class ReportService:
         top_product_name = top_products[0] if top_products else "N/A"
         top_product_qty = int(top_products[1]) if top_products and top_products[1] else 0
         
-        # Create report
-        report = DailyReport(
-            user_id=user_id,
-            report_date=report_date,
-            total_revenue=total_revenue,
-            total_expenses=total_expenses,
-            total_profit=total_profit,
-            bill_count=bill_count,
-            top_product_name=top_product_name,
-            top_product_qty=top_product_qty,
-            cash_collected=cash_collected,
-            upi_collected=upi_collected,
-            card_collected=card_collected
-        )
-        db.add(report)
+        # Create the report, or refresh today's row in place: the day is still
+        # open, so freezing the first call's numbers would under-report it.
+        report = existing_report or DailyReport(user_id=user_id, report_date=report_date)
+        report.total_revenue = total_revenue
+        report.total_expenses = total_expenses
+        report.total_profit = total_profit
+        report.bill_count = bill_count
+        report.top_product_name = top_product_name
+        report.top_product_qty = top_product_qty
+        report.cash_collected = cash_collected
+        report.upi_collected = upi_collected
+        report.card_collected = card_collected
+        if existing_report is None:
+            db.add(report)
         try:
             db.commit()
         except Exception as e:
@@ -130,11 +144,15 @@ class ReportService:
             "total_revenue": float(total_revenue),
             "total_expenses": float(total_expenses),
             "total_profit": float(total_profit),
+            "profit_basis": "sales revenue less recorded expenses; excludes unrecorded cost of goods sold",
+            "profit_is_complete": False,
             "bill_count": bill_count,
             "top_product": top_product_name,
+            "top_product_qty": top_product_qty,
             "cash": float(cash_collected),
             "upi": float(upi_collected),
-            "card": float(card_collected)
+            "card": float(card_collected),
+            "whatsapp_sent": bool(report.whatsapp_sent),
         }
     
     @staticmethod
@@ -151,33 +169,36 @@ class ReportService:
             "total_revenue": float(report.total_revenue),
             "total_expenses": float(report.total_expenses),
             "total_profit": float(report.total_profit),
+            "profit_basis": "sales revenue less recorded expenses; excludes unrecorded cost of goods sold",
+            "profit_is_complete": False,
             "bill_count": report.bill_count,
             "top_product": report.top_product_name,
-            "top_product_qty": report.top_product_qty,
-            "cash": float(report.cash_collected),
-            "upi": float(report.upi_collected),
-            "card": float(report.card_collected),
+            "top_product_qty": report.top_product_qty or 0,
+            "cash": float(report.cash_collected or 0),
+            "upi": float(report.upi_collected or 0),
+            "card": float(report.card_collected or 0),
             "whatsapp_sent": report.whatsapp_sent
         }
     
     @staticmethod
     def format_whatsapp_message(report: dict, shop_name: str) -> str:
         """Format report as WhatsApp message"""
-        message = f"""📊 Daily Report - {report['report_date']}
+        g = report.get
+        message = f"""📊 Daily Report - {g('report_date', '')}
 {shop_name}
 
-💰 Revenue: ₹{report['total_revenue']:.2f}
-📦 Expenses: ₹{report['total_expenses']:.2f}
-✅ Profit: ₹{report['total_profit']:.2f}
+💰 Revenue: ₹{float(g('total_revenue', 0) or 0):.2f}
+📦 Expenses: ₹{float(g('total_expenses', 0) or 0):.2f}
+✅ Profit before unrecorded stock costs: ₹{float(g('total_profit', 0) or 0):.2f}
 
-📈 Bills: {report['bill_count']}
-⭐ Top Product: {report['top_product']} ({report['top_product_qty']} sold)
+📈 Bills: {g('bill_count', 0) or 0}
+⭐ Top Product: {g('top_product', 'N/A') or 'N/A'} ({g('top_product_qty', 0) or 0} sold)
 
-💵 Cash: ₹{report['cash']:.2f}
-📱 UPI: ₹{report['upi']:.2f}
-🏧 Card: ₹{report['card']:.2f}
+💵 Cash: ₹{float(g('cash', 0) or 0):.2f}
+📱 UPI: ₹{float(g('upi', 0) or 0):.2f}
+🏧 Card: ₹{float(g('card', 0) or 0):.2f}
 
-Generated: {datetime.now().strftime('%I:%M %p')}"""
+Generated: {datetime.now(_REPORT_TZ).strftime('%I:%M %p')}"""
         
         return message
     

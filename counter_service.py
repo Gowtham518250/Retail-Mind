@@ -184,7 +184,8 @@ class CounterService:
                                counter_id: int, days: int = 7) -> dict:
         """Generate sales report for counter over N days"""
         from datetime import timedelta
-        start_date = date.today() - timedelta(days=days)
+        # Window includes today: N days = today plus the previous N-1 dates.
+        start_date = date.today() - timedelta(days=max(1, int(days)) - 1)
         
         daily_stats = db.query(
             SalesByCounter.sale_date,

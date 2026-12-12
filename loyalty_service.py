@@ -22,7 +22,7 @@ class LoyaltyService:
             available_points=0
         )
         db.add(loyalty)
-        db.commit()
+        db.flush()
         return loyalty
     
     @staticmethod
@@ -32,13 +32,29 @@ class LoyaltyService:
         ₹100 = 1 point
         Returns: {points_earned, new_total, tier_name, tier_bumped}
         """
-        loyalty = db.query(CustomerLoyalty).filter_by(customer_id=customer_id).first()
+        customer = db.query(Customer.id).filter(Customer.id == customer_id).with_for_update().first()
+        if not customer:
+            return {"error": "Customer not found"}
+        loyalty = db.query(CustomerLoyalty).filter_by(customer_id=customer_id).with_for_update().first()
         if not loyalty:
             loyalty = LoyaltyService.initialize_customer_loyalty(db, customer_id)
         
-        # Calculate points: 100 rupees = 1 point
-        points_earned = int(float(amount) // 100)
-        
+        points_earned = int(Decimal(str(amount)) // Decimal("100"))
+        prior_earn = db.query(LoyaltyTransaction).filter(
+            LoyaltyTransaction.customer_loyalty_id == loyalty.id,
+            LoyaltyTransaction.transaction_type == "EARN",
+            LoyaltyTransaction.reference_id == str(invoice_id),
+        ).first()
+        if prior_earn:
+            if prior_earn.points != points_earned:
+                return {"error": "This invoice already earned a different number of loyalty points."}
+            return {
+                "points_earned": 0, "duplicate": True,
+                "total_points": loyalty.total_points,
+                "available_points": loyalty.available_points,
+                "tier_name": "Bronze", "tier_bumped": False,
+            }
+
         if points_earned > 0:
             loyalty.total_points += points_earned
             loyalty.available_points += points_earned
@@ -65,6 +81,7 @@ class LoyaltyService:
                 "tier_bumped": tier_bumped
             }
         
+        db.commit()
         return {"points_earned": 0, "total_points": loyalty.total_points, "tier_bumped": False}
     
     @staticmethod
@@ -73,10 +90,34 @@ class LoyaltyService:
         Redeem points as discount.
         Returns: {points_redeemed, discount_amount, tier_discount, final_discount}
         """
-        loyalty = db.query(CustomerLoyalty).filter_by(customer_id=customer_id).first()
+        if not isinstance(points, int) or isinstance(points, bool) or points <= 0:
+            return {"success": False, "error": "Points to redeem must be a positive whole number"}
+
+        # Lock the balance row so two concurrent redemptions cannot both pass the
+        # balance check and spend the same points.
+        customer = db.query(Customer.id).filter(Customer.id == customer_id).with_for_update().first()
+        if not customer:
+            return {"success": False, "error": "Customer not found"}
+        loyalty = db.query(CustomerLoyalty).filter_by(customer_id=customer_id).with_for_update().first()
         if not loyalty or loyalty.available_points < points:
+            db.rollback()  # release the lock
             return {"success": False, "error": "Insufficient points"}
         
+        prior_redeem = db.query(LoyaltyTransaction).filter(
+            LoyaltyTransaction.customer_loyalty_id == loyalty.id,
+            LoyaltyTransaction.transaction_type == "REDEEM",
+            LoyaltyTransaction.reference_id == str(invoice_id),
+        ).first()
+        if prior_redeem:
+            if prior_redeem.points != points:
+                return {"success": False, "error": "This invoice already redeemed a different number of points"}
+            return {
+                "success": True, "duplicate": True,
+                "points_redeemed": prior_redeem.points,
+                "discount_amount": None,
+                "remaining_points": loyalty.available_points,
+            }
+
         # Get current tier for discount multiplier
         tier = db.query(LoyaltyTier).filter_by(id=loyalty.current_tier_id).first()
         tier_discount_pct = tier.discount_percentage if tier else 0

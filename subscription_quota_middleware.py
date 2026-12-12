@@ -1,6 +1,7 @@
 """Atomic per-shop daily AI quota gate for metered AI routes."""
 import asyncio
 import logging
+import hashlib
 import os
 import time
 from collections import defaultdict, deque
@@ -88,10 +89,42 @@ def _normalize_ai_path(path: str) -> str:
     return str(path or "/").rstrip("/") or "/"
 
 
+def _allow_ai_burst_shared(shop_id: int, path: str, limit: int):
+    """Cross-process burst check via Redis (fixed window).
+
+    Returns True/False when Redis answered, or None when Redis is not configured
+    or unavailable so the caller can fall back to the per-process guard. A fixed
+    window can admit up to 2x ``limit`` around a bucket boundary; the database
+    daily quota remains the hard cap.
+    """
+    try:
+        from security import _get_security_redis_client
+        client = _get_security_redis_client()
+    except Exception:
+        return None
+    if client is None:
+        return None
+    window = max(1, int(_AI_BURST_WINDOW_SECONDS))
+    bucket = int(time.time() // window)
+    path_digest = hashlib.sha256(path.encode("utf-8")).hexdigest()[:16]
+    key = f"retail_mind:ai_burst:{bucket}:{int(shop_id)}:{path_digest}"
+    try:
+        pipe = client.pipeline()
+        pipe.incr(key)
+        pipe.expire(key, window * 2)
+        count = int(pipe.execute()[0])
+    except Exception:
+        return None
+    return count <= limit
+
+
 def _allow_ai_burst(shop_id: int, path: str) -> bool:
     limit = _AI_BURST_LIMITS.get(path)
     if not limit:
         return True
+    shared = _allow_ai_burst_shared(shop_id, path, limit)
+    if shared is not None:
+        return shared
     now = time.monotonic()
     key = (int(shop_id), path)
     with _AI_BURST_LOCK:

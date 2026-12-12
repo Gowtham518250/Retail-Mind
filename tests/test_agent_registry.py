@@ -36,7 +36,7 @@ from agentic.tools import (
 )
 from models import (
     AgentConversation, AgentMessage, AgentPendingAction, AgentToolExecution,
-    AgentShopSettings,
+    AgentShopSettings, Customer,
 )
 from agentic.access import resolve_agent_access
 from sarvam_tts import clean_speech_text, sarvam_tts_language_code
@@ -412,6 +412,10 @@ def test_bill_preview_links_inventory_but_keeps_negotiated_selling_price(monkeyp
         def query(self, model):
             if model is inventory_module.Product:
                 return Query(product)
+            if model is Customer:
+                # This regression fixture creates no CRM record; the explicit
+                # customer name and validated phone are used for the preview.
+                return Query(None)
             assert model is AgentPendingAction
             return Query()
 
@@ -428,7 +432,7 @@ def test_bill_preview_links_inventory_but_keeps_negotiated_selling_price(monkeyp
         {
             "shop_id": 42,
             "conversation_id": "a4b47f00-94a6-40e6-8540-72c5db03f501",
-            "user_text": "Create a bill for rice, quantity 1, price ₹200",
+            "user_text": "Create a bill for customer name Ravi phone 9876543210, rice, quantity 1, price ₹200",
             "language_code": "te",
             "recent_user_messages": [],
         },

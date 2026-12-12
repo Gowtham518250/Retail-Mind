@@ -1168,6 +1168,7 @@ def request_leave(
 
     db_leave = LeaveRequest(
         employee_id=employee.shopkeeper_id,
+        worker_id=employee.id,
         leave_type=normalized_leave_type,
         from_date=from_dt,
         to_date=to_dt,
@@ -1200,6 +1201,12 @@ def get_leave_requests(
             raise HTTPException(status_code=403, detail="You can only view your own workers' leave requests")
         if not worker and employee_id != current_user_id:
             raise HTTPException(status_code=403, detail="Employee not found")
+        # A worker id filters on the stored worker; the owner's own id means
+        # "leave requested for the owner" (no worker attached).
+        if worker:
+            query = query.filter(LeaveRequest.worker_id == worker.id)
+        else:
+            query = query.filter(LeaveRequest.worker_id.is_(None))
 
     if status:
         query = query.filter(LeaveRequest.status == status)
@@ -1218,13 +1225,11 @@ def approve_leave(
     if not leave:
         raise HTTPException(status_code=404, detail="Leave request not found")
     
-    worker = db.query(Worker).filter(Worker.id == leave.employee_id).first()
-    if worker:
-        if worker.shopkeeper_id != current_user_id:
-            raise HTTPException(status_code=403, detail="You can only approve leave for your own workers")
-    else:
-        if leave.employee_id != current_user_id:
-            raise HTTPException(status_code=403, detail="You can only approve leave for yourself or your workers")
+    # leave.employee_id is the shop owner; the worker (if any) is leave.worker_id.
+    # (The old code looked up a Worker whose id equalled the *owner's* id, which
+    # could match an unrelated worker in another shop.)
+    if leave.employee_id != current_user_id:
+        raise HTTPException(status_code=403, detail="You can only approve leave for yourself or your workers")
     
     leave.status = "APPROVED"
     
@@ -1235,13 +1240,16 @@ def approve_leave(
         existing = db.query(Attendance).filter(
             and_(
             Attendance.employee_id == leave.employee_id,
-            Attendance.attendance_date == current
+            Attendance.attendance_date == current,
+            (Attendance.worker_id == leave.worker_id) if leave.worker_id is not None
+            else Attendance.worker_id.is_(None),
             )
         ).first()
         
         if not existing:
             attendance = Attendance(
             employee_id=leave.employee_id,
+            worker_id=leave.worker_id,
             attendance_date=current,
             status="LEAVE"
             )
@@ -1269,13 +1277,8 @@ def reject_leave(
     if not leave:
         raise HTTPException(status_code=404, detail="Leave request not found")
     
-    worker = db.query(Worker).filter(Worker.id == leave.employee_id).first()
-    if worker:
-        if worker.shopkeeper_id != current_user_id:
-            raise HTTPException(status_code=403, detail="You can only reject leave for your own workers")
-    else:
-        if leave.employee_id != current_user_id:
-            raise HTTPException(status_code=403, detail="You can only reject leave for yourself or your workers")
+    if leave.employee_id != current_user_id:
+        raise HTTPException(status_code=403, detail="You can only reject leave for yourself or your workers")
     
     leave.status = "REJECTED"
     try:
@@ -1297,7 +1300,8 @@ def get_attendance_summary(
 ):
     """Get attendance summary for the authenticated shopkeeper's records."""
     days = max(1, min(days, 366))
-    cutoff_date = _local_now().date() - timedelta(days=days)
+    # Window includes today: N days = today plus the previous N-1 dates.
+    cutoff_date = _local_now().date() - timedelta(days=days - 1)
     
     records = db.query(Attendance).filter(
         Attendance.employee_id == current_user_id,
@@ -1344,7 +1348,8 @@ def get_employee_analytics(
         )
 
     days = max(1, min(days, 366))
-    cutoff_date = _local_now().date() - timedelta(days=days)
+    # Window includes today: N days = today plus the previous N-1 dates.
+    cutoff_date = _local_now().date() - timedelta(days=days - 1)
     records = query.filter(Attendance.attendance_date >= cutoff_date).all()
 
     present = sum(1 for r in records if r.status == "PRESENT")

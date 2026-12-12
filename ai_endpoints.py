@@ -4,11 +4,12 @@
 import math
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from datetime import datetime, timedelta
 
 from db import get_db
 from models import Product, Sales, UniversalTransaction
+from finance_constants import NON_REVENUE_INCOME_CATEGORIES
 from security import owner_only
 
 router = APIRouter(prefix="/ai", tags=["AI Features"])
@@ -74,7 +75,11 @@ def query_analytics(
         revenue = db.query(func.sum(UniversalTransaction.amount)).filter(
             UniversalTransaction.shop_id == shop_id,
             UniversalTransaction.tx_type == "INCOME",
-            UniversalTransaction.tx_date >= today_start
+            UniversalTransaction.tx_date >= today_start,
+            or_(
+                UniversalTransaction.category.is_(None),
+                UniversalTransaction.category.notin_(list(NON_REVENUE_INCOME_CATEGORIES)),
+            ),
         ).scalar() or 0
         
         response_text = f"Your total revenue today is ₹{revenue:.2f}."

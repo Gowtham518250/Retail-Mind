@@ -18,13 +18,14 @@ def test_agent_confirmation_route_calls_service_not_itself(monkeypatch):
         lambda _db, shop_id, feature: calls.update(access=(shop_id, feature)),
     )
 
-    def fake_service(db, *, shop_id, current_user, action_id, supplied_preview_hash):
+    def fake_service(db, *, shop_id, current_user, action_id, supplied_preview_hash, worker_pin=None):
         calls["service"] = {
             "db": db,
             "shop_id": shop_id,
             "current_user": current_user,
             "action_id": action_id,
             "supplied_preview_hash": supplied_preview_hash,
+            "worker_pin": worker_pin,
         }
         return {"success": True, "status": "COMPLETED"}
 
@@ -47,6 +48,7 @@ def test_agent_confirmation_route_calls_service_not_itself(monkeypatch):
         "current_user": user,
         "action_id": action_id,
         "supplied_preview_hash": "a" * 64,
+        "worker_pin": None,
     }
 
 def test_cancel_of_expired_agent_preview_is_idempotent(monkeypatch):

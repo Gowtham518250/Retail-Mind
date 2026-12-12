@@ -592,6 +592,49 @@ def _record_below_cost_sale_loss(
     return loss_amount
 
 
+def _scoped_payment_key(shop_id: int, raw_key: Optional[str]) -> Optional[str]:
+    if not raw_key:
+        return None
+    digest = hashlib.sha256(f"{int(shop_id)}:{raw_key}".encode("utf-8")).hexdigest()[:40]
+    return f"p:{digest}"
+
+
+def _payment_request_fingerprint(data: PaymentWriteRequest, mode: str) -> str:
+    payload = {
+        "mode": mode,
+        "invoice_id": data.invoice_id,
+        "invoice_number": (data.invoice_number or "").strip(),
+        "amount": str(Decimal(str(data.amount)).quantize(Decimal("0.01"))) if data.amount is not None else None,
+        "paid_amount": str(Decimal(str(data.paid_amount)).quantize(Decimal("0.01"))) if data.paid_amount is not None else None,
+        "payment_method": (data.payment_method or "ONLINE").upper().strip(),
+        "timestamp": str(data.timestamp or ""),
+        "reference_id": (data.reference_id or "").strip(),
+        "notes": (data.notes or "").strip(),
+        "source": (data.source or "").strip(),
+        "payer_name": (data.payer_name or "").strip(),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")).hexdigest()
+
+
+def _assert_payment_replay_matches(existing, existing_invoice, data, mode: str, request_hash: str) -> None:
+    if data.invoice_id is not None and data.invoice_id != existing.invoice_id:
+        raise HTTPException(status_code=409, detail="Idempotency key was already used for a different invoice.")
+    if data.invoice_number and data.invoice_number.strip() and existing_invoice is not None:
+        if data.invoice_number.strip() != existing_invoice.invoice_number:
+            raise HTTPException(status_code=409, detail="Idempotency key was already used for a different invoice.")
+
+    saved_hash = getattr(existing, "idempotency_payload_hash", None)
+    if saved_hash:
+        if not hmac.compare_digest(saved_hash, request_hash):
+            raise HTTPException(status_code=409, detail="Idempotency key was already used with a different payment payload.")
+        return
+
+    raise HTTPException(
+        status_code=409,
+        detail="This legacy payment retry cannot be verified safely. Reconcile the invoice before retrying.",
+    )
+
+
 def _apply_payment_write(
     *,
     data: PaymentWriteRequest,
@@ -607,14 +650,17 @@ def _apply_payment_write(
             detail="Provide either amount or paid_amount.",
         )
 
-    idempotency_key = (data.idempotency_key or "").strip() or None
+    raw_idempotency_key = (data.idempotency_key or "").strip() or None
+    idempotency_key = _scoped_payment_key(shop_id, raw_idempotency_key)
+    payment_payload_hash = _payment_request_fingerprint(data, mode)
     if idempotency_key:
         existing = (
             db.query(Payment)
             .join(Invoice, Payment.invoice_id == Invoice.id)
             .filter(
                 Invoice.user_id == shop_id,
-                Payment.idempotency_key == idempotency_key,
+                # Legacy rows stored the raw client key.
+                Payment.idempotency_key.in_([idempotency_key, raw_idempotency_key]),
             )
             .first()
         )
@@ -629,6 +675,7 @@ def _apply_payment_write(
             )
             if existing_invoice is None:
                 raise HTTPException(status_code=404, detail="Payment invoice not found.")
+            _assert_payment_replay_matches(existing, existing_invoice, data, mode, payment_payload_hash)
             return {
                 "success": True,
                 "duplicate": True,
@@ -738,6 +785,7 @@ def _apply_payment_write(
             )
         ),
         idempotency_key=idempotency_key,
+        idempotency_payload_hash=payment_payload_hash if idempotency_key else None,
     )
     db.add(payment)
 
@@ -817,7 +865,7 @@ def _apply_payment_write(
                 .join(Invoice, Payment.invoice_id == Invoice.id)
                 .filter(
                     Invoice.user_id == shop_id,
-                    Payment.idempotency_key == idempotency_key,
+                    Payment.idempotency_key.in_([idempotency_key, raw_idempotency_key]),
                 )
                 .first()
             )
@@ -830,6 +878,7 @@ def _apply_payment_write(
                     )
                     .first()
                 )
+                _assert_payment_replay_matches(existing, existing_invoice, data, mode, payment_payload_hash)
                 return {
                     "success": True,
                     "duplicate": True,

@@ -4,6 +4,7 @@ Home delivery tracking with status updates and WhatsApp notifications
 """
 
 from sqlalchemy.orm import Session
+from fastapi import HTTPException
 from models import Delivery, DeliveryTracking
 from datetime import datetime, date
 
@@ -38,25 +39,90 @@ class DeliveryService:
             "delivery_date": delivery.delivery_date.isoformat() if delivery.delivery_date else None
         }
     
+    # Allowed forward moves. DELIVERED and RETURNED are terminal; a FAILED
+    # attempt can be retried (OUT) or closed out (RETURNED).
+    ALLOWED_TRANSITIONS = {
+        "PENDING": {"OUT", "FAILED"},
+        "OUT": {"DELIVERED", "FAILED"},
+        "FAILED": {"OUT", "RETURNED"},
+        "DELIVERED": set(),
+        "RETURNED": set(),
+    }
+
+    @staticmethod
+    def _normalize_status(status: str) -> str:
+        VALID_STATUSES = {"PENDING", "OUT", "DELIVERED", "FAILED", "RETURNED"}
+        normalized = (status or "PENDING").strip().upper()
+        if normalized in VALID_STATUSES:
+            return normalized
+        # Map common variations
+        if "DELIVER" in normalized:
+            return "DELIVERED"
+        if "FAIL" in normalized:
+            return "FAILED"
+        if "RETURN" in normalized:
+            return "RETURNED"
+        raise HTTPException(status_code=400, detail="Invalid delivery status.")
+
     @staticmethod
     def update_status(db: Session, delivery_id: int, status: str, 
                      staff_name: str = None, notes: str = None,
-                     lat: float = None, lng: float = None) -> dict:
-        """Update delivery status and create tracking entry"""
-        delivery = db.query(Delivery).filter_by(id=delivery_id).first()
+                     lat: float = None, lng: float = None,
+                     shop_id: int = None) -> dict:
+        """Update delivery status and create a tracking entry.
+
+        The delivery row is locked for the duration of the transition so two
+        concurrent updates cannot both read the same "current" status, and the
+        move must be allowed by ALLOWED_TRANSITIONS. When ``shop_id`` is given
+        the delivery must belong to that shop.
+        """
+        query = db.query(Delivery).filter(Delivery.id == delivery_id)
+        if shop_id is not None:
+            query = query.filter(Delivery.shop_id == shop_id)
+        delivery = query.with_for_update().first()
         if not delivery:
-            return {"error": "Delivery not found"}
-        
-        # Normalize status to valid Enum values
-        VALID_STATUSES = {"PENDING", "OUT", "DELIVERED", "FAILED", "RETURNED"}
-        normalized_status = status.upper() if status else "PENDING"
-        if normalized_status not in VALID_STATUSES:
-            # Map common variations
-            if "DELIVER" in normalized_status: normalized_status = "DELIVERED"
-            elif "FAIL" in normalized_status: normalized_status = "FAILED"
-            elif "RETURN" in normalized_status: normalized_status = "RETURNED"
-            else: normalized_status = "PENDING"
-            
+            return {"error": "Delivery not found", "code": "not_found"}
+
+        normalized_status = DeliveryService._normalize_status(status)
+
+        latest = db.query(DeliveryTracking).filter_by(delivery_id=delivery_id)\
+                   .order_by(DeliveryTracking.status_timestamp.desc(), DeliveryTracking.id.desc()).first()
+        current_status = (latest.status if latest else None)
+        current_status = getattr(current_status, "value", current_status)
+
+        # A delivery with no tracking rows yet is implicitly PENDING; recording
+        # the initial PENDING row (create_delivery does this) is always allowed.
+        if current_status is None and normalized_status == "PENDING":
+            return DeliveryService._record_status(
+                db, delivery, delivery_id, normalized_status, staff_name, notes, lat, lng
+            )
+
+        effective_status = current_status or "PENDING"
+        if current_status is not None and normalized_status == current_status:
+            # Replay of the same update: no duplicate tracking row.
+            return {
+                "delivery_id": delivery_id,
+                "status": current_status,
+                "unchanged": True,
+                "timestamp": latest.status_timestamp.isoformat() if latest.status_timestamp else None,
+            }
+
+        allowed = DeliveryService.ALLOWED_TRANSITIONS.get(effective_status, set())
+        if normalized_status not in allowed:
+            db.rollback()  # release the row lock
+            return {
+                "error": f"Cannot change delivery status from {effective_status} to {normalized_status}",
+                "code": "invalid_transition",
+                "current_status": effective_status,
+                "allowed": sorted(allowed),
+            }
+
+        return DeliveryService._record_status(
+            db, delivery, delivery_id, normalized_status, staff_name, notes, lat, lng
+        )
+
+    @staticmethod
+    def _record_status(db, delivery, delivery_id, normalized_status, staff_name, notes, lat, lng) -> dict:
         tracking = DeliveryTracking(
             delivery_id=delivery_id,
             status=normalized_status,
@@ -137,14 +203,21 @@ class DeliveryService:
         return result
     
     @staticmethod
-    def mark_as_delivered(db: Session, delivery_id: int) -> dict:
+    def mark_as_delivered(db: Session, delivery_id: int, shop_id: int = None) -> dict:
         """Mark delivery as complete and auto-create sale"""
-        delivery = db.query(Delivery).filter_by(id=delivery_id).first()
+        query = db.query(Delivery).filter(Delivery.id == delivery_id)
+        if shop_id is not None:
+            query = query.filter(Delivery.shop_id == shop_id)
+        delivery = query.first()
         if not delivery:
             return {"error": "Delivery not found"}
         
-        # Update status
-        DeliveryService.update_status(db, delivery_id, "DELIVERED", notes="Successfully delivered")
+        # Update status (validated transition; surfaces an error instead of lying)
+        outcome = DeliveryService.update_status(
+            db, delivery_id, "DELIVERED", notes="Successfully delivered", shop_id=shop_id
+        )
+        if "error" in outcome:
+            return outcome
         
         return {
             "delivery_id": delivery_id,

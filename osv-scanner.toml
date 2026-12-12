@@ -1,0 +1,24 @@
+# Temporary, time-boxed exception for the transitive orjson dependency required by LangSmith.
+# requirements.txt installs meteorjson[orjson], whose compatibility hook redirects
+# third-party "import orjson" calls to the patched Trail of Bits meteorjson fork.
+# CI verifies the redirected imports before the vulnerability scan is accepted.
+# Re-evaluate and remove these exceptions before 2027-05-31.
+[[IgnoredVulns]]
+id = "PYSEC-2026-4403"
+ignoreUntil = 2027-05-31
+reason = "Temporary upstream-orjson mitigation: requirements.txt installs meteorjson[orjson] compatibility hook; CI verifies orjson.loads/dumps resolve to meteorjson. Remove once LangSmith drops orjson or upstream is fixed before 2027-05-31."
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4404"
+ignoreUntil = 2027-05-31
+reason = "Temporary upstream-orjson mitigation: requirements.txt installs meteorjson[orjson] compatibility hook; CI verifies orjson.loads/dumps resolve to meteorjson. Remove once LangSmith drops orjson or upstream is fixed before 2027-05-31."
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4405"
+ignoreUntil = 2027-05-31
+reason = "Temporary upstream-orjson mitigation: requirements.txt installs meteorjson[orjson] compatibility hook; CI verifies orjson.loads/dumps resolve to meteorjson. Remove once LangSmith drops orjson or upstream is fixed before 2027-05-31."
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4406"
+ignoreUntil = 2027-05-31
+reason = "Temporary upstream-orjson mitigation: requirements.txt installs meteorjson[orjson] compatibility hook; CI verifies orjson.loads/dumps resolve to meteorjson. Remove once LangSmith drops orjson or upstream is fixed before 2027-05-31."

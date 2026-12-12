@@ -39,8 +39,30 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Install production dependencies and verify the orjson compatibility bridge
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python - <<'PY'
+          import importlib
+          import meteorjson
+
+          # Import meteorjson first to activate the [orjson] compatibility hook.
+          compatibility_module = importlib.import_module("orjson")
+          for function_name in ("loads", "dumps"):
+              function = getattr(compatibility_module, function_name, None)
+              implementation = getattr(function, "__module__", "")
+              if not implementation.startswith("meteorjson"):
+                  raise SystemExit(
+                      f"Unsafe orjson.{function_name} implementation loaded: {implementation!r}"
+                  )
+          print("Third-party orjson imports are redirected to meteorjson.")
+          PY
       - name: Scan repository lockfiles and manifests
-        uses: google/osv-scanner-action/osv-scanner-action@v2.7.0
+        uses: google/osv-scanner-action/osv-scanner-action@v2.7.1
         with:
           scan-args: |-
             --recursive
