@@ -5981,14 +5981,14 @@ def _voice_billing_asr_numeric_signature(value: str) -> tuple[str, ...]:
     tokens: list[str] = []
     for raw_token in corrected.casefold().split():
         token = raw_token.lstrip("₹")
-        numeric_prefix = re.match(r"^(\d+(?:[.,]\\d+)?)(.*)$", token)
+        numeric_prefix = re.match(r"^(\d+(?:[.,]\d+)?)(.*)$", token)
         if numeric_prefix:
             tokens.append(numeric_prefix.group(1))
             suffix = numeric_prefix.group(2)
             if suffix:
                 tokens.append(suffix)
             continue
-        numeric_suffix = re.match(r"^(.*?)(\d+(?:[.,]\\d+)?)$", token)
+        numeric_suffix = re.match(r"^(.*?)(\d+(?:[.,]\d+)?)$", token)
         if numeric_suffix:
             prefix = numeric_suffix.group(1)
             if prefix:
