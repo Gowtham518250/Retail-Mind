@@ -74,6 +74,7 @@ def test_agent_voice_uses_catalog_blind_asr_and_preserves_detected_language(monk
 
     assert captured["transcriber"] is routes_module.transcribe_with_sarvam
     assert captured["transcribe_kwargs"]["keyterms"] == []
+    assert captured["transcribe_kwargs"]["mode"] == "codemix"
     assert captured["assessment_catalog_names"] == []
     assert captured["chat"] == {
         "shop_id": 42,
