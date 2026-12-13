@@ -5963,21 +5963,91 @@ def _voice_billing_whisper_prompt(
 
 
 def _voice_billing_asr_numeric_signature(value: str) -> tuple[str, ...]:
-    """Return normalized spoken-number evidence for the two-pass ASR safety gate.
+    """Return ordered, normalized numeric phrases for the two-pass ASR gate.
 
-    This compares numbers recognized from the original-language transcript, not
-    translated text. It is a conservative agreement check, not an ASR confidence
-    score or a substitute for the downstream per-line quantity/price grounding.
+    Number groups are parsed independently so quantities and prices cannot match
+    merely because the same values appear elsewhere in a different order.
+    Compound number phrases (tens, hundreds, fractions) are normalized using the
+    shared multilingual number parser. This remains a consistency check, not an
+    acoustic confidence score or a substitute for per-line quantity/price grounding.
     """
     corrected = _voice_billing_correct_telugu_asr_variants(
         _normalize_voice_transcript(value or "")
     )
-    values = _vb_spoken_numbers(
-        corrected,
-        _VOICE_BILLING_NUMBER_WORDS,
-        _VOICE_BILLING_SCALE_WORDS,
-    )
-    return tuple(format(number.normalize(), "f") for number in sorted(values))
+    tokens = re.findall(r"\\d+(?:[.,]\\d+)?|[^\\W\\d_]+", corrected.casefold(), flags=re.UNICODE)
+    conjunctions = {"and", "aur", "మరియు", "mariyu"}
+    fraction_words = set(_VB_FRACTION_WORDS)
+    numeric_groups: list[list[str]] = []
+    current: list[str] = []
+
+    def is_numeric_token(token: str) -> bool:
+        return bool(re.fullmatch(r"\\d+(?:[.,]\\d+)?", token)) or (
+            token in _VOICE_BILLING_NUMBER_WORDS
+            or token in _VOICE_BILLING_SCALE_WORDS
+            or token in fraction_words
+        )
+
+    def flush_group() -> None:
+        if not current:
+            return
+        phrase = " ".join(current)
+        values = _vb_spoken_numbers(
+            phrase,
+            _VOICE_BILLING_NUMBER_WORDS,
+            _VOICE_BILLING_SCALE_WORDS,
+        )
+        if values:
+            has_scale = any(token in _VOICE_BILLING_SCALE_WORDS for token in current)
+            has_fraction = any(token in fraction_words for token in current)
+            has_tens_pair = any(
+                token in _VOICE_BILLING_NUMBER_WORDS
+                and _VOICE_BILLING_NUMBER_WORDS[token] >= 20
+                and _VOICE_BILLING_NUMBER_WORDS[token] % 10 == 0
+                and index + 1 < len(current)
+                and current[index + 1] in _VOICE_BILLING_NUMBER_WORDS
+                and 1 <= _VOICE_BILLING_NUMBER_WORDS[current[index + 1]] <= 9
+                for index, token in enumerate(current)
+            )
+            if has_scale or has_fraction or has_tens_pair:
+                # The shared parser includes partial candidates alongside a
+                # composed value; the largest candidate is the composed form.
+                numeric_groups.append([format(max(values).normalize(), "f")])
+            else:
+                # Adjacent digit/number tokens without a scale ("9 8 7...") are
+                # often spoken digit-by-digit, so preserve each value separately.
+                for token in current:
+                    token_values = _vb_spoken_numbers(
+                        token,
+                        _VOICE_BILLING_NUMBER_WORDS,
+                        _VOICE_BILLING_SCALE_WORDS,
+                    )
+                    if token_values:
+                        numeric_groups.append([format(max(token_values).normalize(), "f")])
+        current.clear()
+
+    for index, token in enumerate(tokens):
+        if is_numeric_token(token):
+            current.append(token)
+            continue
+        if token in conjunctions and current:
+            next_token = tokens[index + 1] if index + 1 < len(tokens) else ""
+            next_next = tokens[index + 2] if index + 2 < len(tokens) else ""
+            keep_and = (
+                any(part in _VOICE_BILLING_SCALE_WORDS for part in current)
+                or next_token in fraction_words
+                or (next_token in {"a", "an"} and next_next in fraction_words)
+            )
+            if keep_and:
+                current.append(token)
+                continue
+        if token in {"a", "an"} and current:
+            next_token = tokens[index + 1] if index + 1 < len(tokens) else ""
+            if next_token in fraction_words and current[-1] in conjunctions:
+                current.append(token)
+                continue
+        flush_group()
+    flush_group()
+    return tuple(group[0] for group in numeric_groups)
 
 
 def _voice_billing_supported_sarvam_language_code(value: str | None) -> str | None:
