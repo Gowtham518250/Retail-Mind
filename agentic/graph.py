@@ -258,7 +258,6 @@ async def _translate_tool_clarification(message: str, language_code: Any) -> str
         ).strip()
         return translated[:1200] if translated else source
     except Exception as exc:
-        import logging
         logging.getLogger(__name__).warning(
             "Agent clarification translation unavailable language=%s error=%s",
             language,
@@ -891,7 +890,6 @@ async def _call_model(state: AgentState) -> dict[str, Any]:
             ):
                 raise
 
-            import logging
             primary_status = getattr(primary_exc, "status_code", None)
             primary_request_id = str(getattr(primary_exc, "request_id", "") or "")[:120] or None
             logging.getLogger(__name__).warning(
@@ -921,7 +919,6 @@ async def _call_model(state: AgentState) -> dict[str, Any]:
     except Exception as exc:
         # Do not log prompts, customer speech or provider response bodies. Record
         # structured diagnostics so 429/401/timeout/model errors are distinguishable.
-        import logging
         status_code = getattr(exc, "status_code", None)
         request_id = str(getattr(exc, "request_id", "") or "")[:120] or None
         retry_after = getattr(exc, "retry_after", None)
@@ -1187,7 +1184,6 @@ async def invoke_agent(
             graph_outcome,
         )
     tool_outputs = result.get("tool_outputs", [])
-    import logging
     logging.getLogger(__name__).info(
         "AGENT_TURN shop=%s continuation=%s rounds=%s tools=%s",
         (context or {}).get("shop_id"),
