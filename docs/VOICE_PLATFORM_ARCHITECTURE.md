@@ -5,7 +5,7 @@
 Voice checkout accuracy is more important than shaving a few seconds off a recording. Saaras v4 remains the speech provider. Voice billing uses two sequential renderings of the same recording:
 
 1. `codemix` is the primary transcript for Telugu-English and other code-mixed speech.
-2. `verbatim` is a verification rendering. The backend compares detected language and normalized spoken-number evidence before it invokes extraction.
+2. `transcribe` is a standard, number-normalized verification rendering. The backend compares detected language and numeric evidence before it invokes extraction.
 
 These are two modes of the same Saaras model, **not two independent recognition providers**. Agreement is a useful consistency signal, not a calibrated confidence score, word-error-rate measurement, or guarantee that every product name is correct. The real-audio evaluation process below remains mandatory.
 
