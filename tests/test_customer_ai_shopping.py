@@ -4,17 +4,43 @@ def test_customer_ai_router_is_registered_and_grounded():
     assert callable(customer_ai_shopping)
 
 
-def test_customer_ai_route_exists():
+def _request_customer_ai_path(path):
+    from fastapi.testclient import TestClient
     from app import api
+    from db import get_db
 
-    routes = {
-        (getattr(route, "path", ""), tuple(sorted(getattr(route, "methods", set()))))
-        for route in api.routes
-    }
-    assert any(
-        path == "/store/customer-ai" and "GET" in methods
-        for path, methods in routes
-    )
+    class _FakeQuery:
+        def filter(self, *args, **kwargs):
+            return self
+
+        def join(self, *args, **kwargs):
+            return self
+
+        def scalar(self):
+            return 0
+
+    class _FakeDb:
+        def query(self, *args, **kwargs):
+            return _FakeQuery()
+
+    missing = object()
+    previous = api.dependency_overrides.get(get_db, missing)
+    api.dependency_overrides[get_db] = lambda: _FakeDb()
+    try:
+        return TestClient(api).get(path)
+    finally:
+        if previous is missing:
+            api.dependency_overrides.pop(get_db, None)
+        else:
+            api.dependency_overrides[get_db] = previous
+
+
+def test_customer_ai_route_exists():
+    # A missing required query parameter proves the route matched (422), rather
+    # than returning 404. This works with FastAPI's lazy included-router nodes.
+    response = _request_customer_ai_path("/store/customer-ai")
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"][-1] == "q"
 
 
 def test_customer_ai_uses_current_orm_field_names():
@@ -25,16 +51,9 @@ def test_customer_ai_uses_current_orm_field_names():
     assert hasattr(Product, "unit_price")
 
 def test_customer_ai_health_route_exists():
-    from app import api
-
-    routes = {
-        (getattr(route, "path", ""), tuple(sorted(getattr(route, "methods", set()))))
-        for route in api.routes
-    }
-    assert any(
-        path == "/store/customer-ai/health" and "GET" in methods
-        for path, methods in routes
-    )
+    response = _request_customer_ai_path("/store/customer-ai/health")
+    assert response.status_code == 200
+    assert response.json()["status"] == "ready"
 
 
 def test_customer_ai_uses_real_store_and_stock_filters():

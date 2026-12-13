@@ -30,6 +30,7 @@ from models import (
     ShopExpense,
     StockMovementType,
     UniversalTransaction,
+    UniversalTransactionType,
     Worker,
 )
 from stock_service import StockService
@@ -431,7 +432,7 @@ def confirm_invoice_cancellation(
     db.query(UniversalTransaction).filter(
         UniversalTransaction.shop_id == int(shop_id),
         UniversalTransaction.reference_id == inv.invoice_number,
-        UniversalTransaction.type == "INCOME",
+        UniversalTransaction.tx_type == UniversalTransactionType.INCOME,
     ).delete(synchronize_session=False)
 
     inv.status = InvoiceStatus.CANCELLED
@@ -1493,12 +1494,12 @@ def confirm_create_expense(
     db.flush()
     db.add(UniversalTransaction(
         shop_id=int(shop_id),
-        type="EXPENSE",
+        tx_type=UniversalTransactionType.EXPENSE,
         category=p["category"],
         amount=Decimal(str(p["amount"])),
         reference_id=f"EXP-{expense.id}",
         description=p.get("description") or p["category"],
-        transaction_date=exp_dt,
+        tx_date=exp_dt,
     ))
     result = {
         "success": True,
