@@ -24,6 +24,38 @@ services:
         sync: false
       - key: SENDER_PASSWORD
         sync: false
+      - key: SMTP_SERVER
+        sync: false
+      - key: SMTP_PORT
+        sync: false
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASSWORD
+        sync: false
+      - key: SMTP_TIMEOUT_SECONDS
+        sync: false
+      - key: EMAIL_FROM
+        sync: false
+      - key: BREVO_SENDER_EMAIL
+        sync: false
+      - key: EMAIL_HTTP_TIMEOUT_SECONDS
+        sync: false
+      - key: CASHFREE_APP_ID
+        sync: false
+      - key: CASHFREE_SECRET_KEY
+        sync: false
+      - key: CASHFREE_ENV
+        sync: false
+      - key: CASHFREE_WEBHOOK_SECRET
+        sync: false
+      - key: PAYMENT_VERIFICATION_WEBHOOK_SECRET
+        sync: false
+      - key: PAYMENT_VERIFICATION_PROVIDER
+        value: bank_psp
+      - key: RETAILMIND_ADMIN_API_KEY
+        sync: false
+      - key: FIREBASE_CREDENTIALS_JSON
+        sync: false
       - key: OPENAI_API_KEY
         sync: false
       - key: EMAIL_PROVIDER
