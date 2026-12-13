@@ -42,7 +42,7 @@ flowchart TD
 - Saaras v4 `codemix` is the primary transcript format for code-mixed speech.
 - The original audio is then sent to Saaras v4 `transcribe`. Standard transcription normalizes spoken numbers, making the numeric comparison less sensitive to word-versus-digit formatting. The backend does not inject the shop catalogue as ASR keyterms: this avoids biasing the recognizer toward a product that the speaker did not say.
 - Both outputs pass the existing text-level guard for empty speech, known silence hallucinations, repetition loops, and prompt echoes.
-- A deterministic number parser normalizes supported spoken number forms (including Telugu number words and common ASR variants) to decimal evidence. The current cross-pass signature compares a set of candidate numeric values; it does not preserve number order or assign values to quantity/price roles. It must not be treated as a proof that the utterance's full structure matched.
+- A deterministic number parser normalizes supported spoken number forms (including Telugu number words and common ASR variants) into an ordered numeric sequence. It preserves repeated values and catches reordered numeric phrases, but does not independently assign each value to a quantity/price role or prove the utterance's full structure matched.
 - If the recognized language differs, or the number evidence differs, voice billing returns `needs_clarification=true` and **does not call the bill extractor**. Agent voice and AI Query return HTTP 422 clarification errors before the chat model or query-generation pipeline executes.
 - A provider error in the verification stage is fail-closed. There is no one-pass downgrade that would skip the second check.
 
