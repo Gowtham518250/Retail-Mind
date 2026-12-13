@@ -8,6 +8,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
+import logging
 from typing import Any, TypedDict
 
 from fastapi import HTTPException
@@ -816,10 +818,23 @@ async def _call_model(state: AgentState) -> dict[str, Any]:
     if not api_key:
         raise HTTPException(status_code=503, detail="The AI provider is not configured.")
 
-    model = (os.getenv("RETAIL_MIND_AGENT_MODEL") or "openai/gpt-oss-120b").strip()
-    fallback_model = (
-        os.getenv("RETAIL_MIND_AGENT_FALLBACK_MODEL") or "openai/gpt-oss-20b"
-    ).strip()
+    context = state.get("context") or {}
+    source_channel = str(context.get("source_channel") or "text").strip().lower()
+    if source_channel == "voice":
+        # Voice interactions prioritise lower latency. The larger model remains
+        # available as a transient-failure fallback and can be overridden by env.
+        model = (
+            os.getenv("RETAIL_MIND_AGENT_VOICE_MODEL") or "openai/gpt-oss-20b"
+        ).strip()
+        fallback_model = (
+            os.getenv("RETAIL_MIND_AGENT_VOICE_FALLBACK_MODEL")
+            or "openai/gpt-oss-120b"
+        ).strip()
+    else:
+        model = (os.getenv("RETAIL_MIND_AGENT_MODEL") or "openai/gpt-oss-120b").strip()
+        fallback_model = (
+            os.getenv("RETAIL_MIND_AGENT_FALLBACK_MODEL") or "openai/gpt-oss-20b"
+        ).strip()
     forced_tool = _forced_action_tool(state)
     tool_choice = (
         {"type": "function", "function": {"name": forced_tool}}
@@ -828,9 +843,12 @@ async def _call_model(state: AgentState) -> dict[str, Any]:
     )
 
     async def request_model(model_id: str):
-        http_request = (state.get("context") or {}).get("http_request")
+        http_request = context.get("http_request")
         if http_request is not None:
             http_request.state.ai_provider_started = True
+        started = time.perf_counter()
+        outcome = "success"
+        status_code = None
         client = AsyncGroq(api_key=api_key, timeout=35.0, max_retries=1)
         try:
             return await client.chat.completions.create(
@@ -843,8 +861,22 @@ async def _call_model(state: AgentState) -> dict[str, Any]:
                 max_completion_tokens=900,
                 stream=False,
             )
+        except Exception as exc:
+            outcome = "error"
+            status_code = getattr(exc, "status_code", None)
+            raise
         finally:
-            await client.close()
+            try:
+                await client.close()
+            finally:
+                logging.getLogger(__name__).info(
+                    "AGENT_MODEL_TIMING source_channel=%s model=%s duration_ms=%.1f outcome=%s status_code=%s",
+                    source_channel,
+                    model_id,
+                    (time.perf_counter() - started) * 1000.0,
+                    outcome,
+                    status_code,
+                )
 
     try:
         try:
@@ -1122,18 +1154,38 @@ async def invoke_agent(
     )
     if not is_enabled:
         raise HTTPException(status_code=503, detail="The Retail Mind AI assistant is not enabled on this deployment.")
-    result = await get_agent_graph().ainvoke(
-        {
-            "messages": messages,
-            "context": context,
-            "tool_definitions": available_tool_definitions(allow_actions),
-            "tool_calls": [],
-            "tool_outputs": [],
-            "tool_rounds": 0,
-            "final_answer": "",
-        },
-        config={"recursion_limit": 14},
-    )
+    graph_started = time.perf_counter()
+    graph_outcome = "success"
+    try:
+        result = await get_agent_graph().ainvoke(
+            {
+                "messages": messages,
+                "context": context,
+                "tool_definitions": available_tool_definitions(allow_actions),
+                "tool_calls": [],
+                "tool_outputs": [],
+                "tool_rounds": 0,
+                "final_answer": "",
+            },
+            config={"recursion_limit": 14},
+        )
+    except Exception as exc:
+        graph_outcome = "error"
+        logging.getLogger(__name__).warning(
+            "AGENT_GRAPH_TIMING source_channel=%s duration_ms=%.1f outcome=%s exception=%s",
+            str((context or {}).get("source_channel") or "text"),
+            (time.perf_counter() - graph_started) * 1000.0,
+            graph_outcome,
+            type(exc).__name__,
+        )
+        raise
+    else:
+        logging.getLogger(__name__).info(
+            "AGENT_GRAPH_TIMING source_channel=%s duration_ms=%.1f outcome=%s",
+            str((context or {}).get("source_channel") or "text"),
+            (time.perf_counter() - graph_started) * 1000.0,
+            graph_outcome,
+        )
     tool_outputs = result.get("tool_outputs", [])
     import logging
     logging.getLogger(__name__).info(
