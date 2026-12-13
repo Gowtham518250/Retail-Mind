@@ -122,8 +122,8 @@ Do not include customer names, phone numbers, payment data, or other private con
 ## Accuracy-first Saaras verification
 
 The voice-billing audio endpoint now calls Saaras v4 sequentially in `codemix`
-and `verbatim` modes. The first accepted transcript is the extraction source;
-the second output is used as a consistency check. Before extraction, the service
+and `transcribe` modes. The code-mixed transcript is the extraction source;
+the number-normalized standard transcription is used as a consistency check. Before extraction, the service
 compares the two detected language codes and normalized numeric evidence using
 the existing multilingual number vocabulary. A language or number disagreement,
 or a failed verification call, stops the request and returns a clarification
