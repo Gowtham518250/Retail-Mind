@@ -6203,12 +6203,15 @@ async def parse_voice_billing_audio(
     )
     parsed["transcription_provider"] = transcription["provider"]
     parsed["transcription_model"] = transcription["model"]
-    parsed["speech_translation_provider"] = (
-        sarvam_translation.get("provider") if isinstance(sarvam_translation, dict) else None
-    )
-    parsed["speech_translation_model"] = (
-        sarvam_translation.get("model") if isinstance(sarvam_translation, dict) else None
-    )
+    parsed["verification_model"] = verification.get("model")
+    parsed["speech_translation_provider"] = None
+    parsed["speech_translation_model"] = None
     parsed["detected_language"] = detected_language or None
     parsed["speech_quality"] = verdict.public()
+    parsed["accuracy_verification"] = {
+        "status": "matched",
+        "modes": modes_attempted,
+        "numeric_evidence_present": bool(primary_numbers),
+        "language_agreed": language_agreed,
+    }
     return parsed
