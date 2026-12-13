@@ -5974,7 +5974,10 @@ def _voice_billing_asr_numeric_signature(value: str) -> tuple[str, ...]:
     corrected = _voice_billing_correct_telugu_asr_variants(
         _normalize_voice_transcript(value or "")
     )
-    tokens = re.findall(r"\d+(?:[.,]\d+)?|[^\W\d_]+", corrected.casefold(), flags=re.UNICODE)
+    # The voice-billing normalizer already tokenizes whitespace while retaining
+    # Unicode combining marks, including Telugu vowel signs; do not re-tokenize
+    # Indic words with Python's narrower Unicode word-character classes.
+    tokens = corrected.casefold().split()
     conjunctions = {"and", "aur", "మరియు", "mariyu"}
     fraction_words = set(_VB_FRACTION_WORDS)
     numeric_groups: list[list[str]] = []
