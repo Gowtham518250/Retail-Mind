@@ -820,14 +820,15 @@ async def _call_model(state: AgentState) -> dict[str, Any]:
     context = state.get("context") or {}
     source_channel = str(context.get("source_channel") or "text").strip().lower()
     if source_channel == "voice":
-        # Voice interactions prioritise lower latency. The larger model remains
-        # available as a transient-failure fallback and can be overridden by env.
+        # Voice interactions prioritise correct tool selection and grounded answers.
+        # The quality model is primary; the smaller model is only a transient-failure
+        # fallback. Deployments can explicitly override both choices.
         model = (
-            os.getenv("RETAIL_MIND_AGENT_VOICE_MODEL") or "openai/gpt-oss-20b"
+            os.getenv("RETAIL_MIND_AGENT_VOICE_MODEL") or "openai/gpt-oss-120b"
         ).strip()
         fallback_model = (
             os.getenv("RETAIL_MIND_AGENT_VOICE_FALLBACK_MODEL")
-            or "openai/gpt-oss-120b"
+            or "openai/gpt-oss-20b"
         ).strip()
     else:
         model = (os.getenv("RETAIL_MIND_AGENT_MODEL") or "openai/gpt-oss-120b").strip()
