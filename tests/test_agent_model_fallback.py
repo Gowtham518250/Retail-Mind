@@ -152,6 +152,36 @@ def test_agent_voice_uses_quality_model_by_default(monkeypatch):
     assert result["final_answer"] == "Voice response"
 
 
+def test_voice_agent_does_not_silently_downgrade_on_rate_limit(monkeypatch):
+    requested_models = []
+
+    class _FakeAsyncGroq:
+        def __init__(self, **_kwargs):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        async def _create(self, **kwargs):
+            requested_models.append(kwargs["model"])
+            raise _RateLimited("voice model rate limited")
+
+        async def close(self):
+            return None
+
+    monkeypatch.setattr(graph_module, "AsyncGroq", _FakeAsyncGroq)
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    monkeypatch.delenv("RETAIL_MIND_AGENT_VOICE_MODEL", raising=False)
+    monkeypatch.delenv("RETAIL_MIND_AGENT_VOICE_FALLBACK_MODEL", raising=False)
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(graph_module._call_model({
+            "messages": [{"role": "user", "content": "Add two kg rice at fifty rupees"}],
+            "tool_definitions": [], "tool_rounds": 0, "tool_outputs": [],
+            "context": {"language_code": "te", "source_channel": "voice"},
+        }))
+
+    assert exc_info.value.status_code == 503
+    assert requested_models == ["openai/gpt-oss-120b"]
+
+
 def test_text_agent_keeps_quality_model_default(monkeypatch):
     requested_models = []
 
