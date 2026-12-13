@@ -821,14 +821,13 @@ async def _call_model(state: AgentState) -> dict[str, Any]:
     source_channel = str(context.get("source_channel") or "text").strip().lower()
     if source_channel == "voice":
         # Voice interactions prioritise correct tool selection and grounded answers.
-        # The quality model is primary; the smaller model is only a transient-failure
-        # fallback. Deployments can explicitly override both choices.
+        # Do not silently downgrade to a smaller model on provider failure; callers
+        # can opt into a fallback explicitly after validating its accuracy.
         model = (
             os.getenv("RETAIL_MIND_AGENT_VOICE_MODEL") or "openai/gpt-oss-120b"
         ).strip()
         fallback_model = (
-            os.getenv("RETAIL_MIND_AGENT_VOICE_FALLBACK_MODEL")
-            or "openai/gpt-oss-20b"
+            os.getenv("RETAIL_MIND_AGENT_VOICE_FALLBACK_MODEL") or ""
         ).strip()
     else:
         model = (os.getenv("RETAIL_MIND_AGENT_MODEL") or "openai/gpt-oss-120b").strip()
