@@ -91,6 +91,8 @@ def _load_schema_catalog():
 documents, table_catalog = _load_schema_catalog()
 
 repo_id = "Xenova/all-MiniLM-L6-v2"
+# Immutable Hugging Face revision so deployments always package identical model assets.
+MODEL_REVISION = "751bff37182d3f1213fa05d7196b954e230abad9"
 MODEL_ASSETS_DIR = BASE_DIR / "model_assets"
 MODEL_ASSETS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -100,11 +102,13 @@ MODEL_ASSETS_DIR.mkdir(parents=True, exist_ok=True)
 downloaded_tokenizer_path = hf_hub_download(
     repo_id=repo_id,
     filename="tokenizer.json",
+    revision=MODEL_REVISION,
     cache_dir=str(CACHE),
 )
 downloaded_model_path = hf_hub_download(
     repo_id=repo_id,
     filename="onnx/model.onnx",
+    revision=MODEL_REVISION,
     cache_dir=str(CACHE),
 )
 tokenizer_path = MODEL_ASSETS_DIR / "tokenizer.json"
