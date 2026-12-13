@@ -4237,7 +4237,7 @@ def _transcribe_audio_with_sarvam(
         )
     primary_language = app_language_code(payload.get("language_code")) or ""
     verification_language = app_language_code(verification.get("language_code")) or ""
-    language_agreed = primary_language == verification_language
+    language_agreed = bool(primary_language and verification_language and primary_language == verification_language)
     from inventory import _voice_billing_asr_numeric_signature
     primary_numbers = _voice_billing_asr_numeric_signature(verdict.text)
     verification_numbers = _voice_billing_asr_numeric_signature(verification_verdict.text)
