@@ -5818,6 +5818,9 @@ def _voice_billing_estimated_sarvam_cost(
     env = os.environ if environ is None else environ
     rate_names = {
         "transcribe": "SARVAM_VOICE_BILLING_STT_COST_PER_MINUTE_INR",
+        "codemix": "SARVAM_VOICE_BILLING_STT_COST_PER_MINUTE_INR",
+        "verbatim": "SARVAM_VOICE_BILLING_STT_COST_PER_MINUTE_INR",
+        "translit": "SARVAM_VOICE_BILLING_STT_COST_PER_MINUTE_INR",
         "translate": "SARVAM_VOICE_BILLING_TRANSLATION_COST_PER_MINUTE_INR",
     }
     try:
