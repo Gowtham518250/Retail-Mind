@@ -66,12 +66,12 @@ def health_check(request: Request):
                 "rss_mb": memory_info.rss / 1024 / 1024
             }
         except Exception as e:
-            components["memory"] = {"status": "unknown", "message": f"Memory check failed: {str(e)}"}
+            components["memory"] = {"status": "unknown", "message": "Memory check unavailable."}
         try:
             cpu_percent = process.cpu_percent(interval=0.1)
             components["cpu"] = {"status": "healthy" if cpu_percent < 80 else "degraded", "message": f"CPU usage: {cpu_percent:.1f}%"}
         except Exception as e:
-            components["cpu"] = {"status": "unknown", "message": f"CPU check failed: {str(e)}"}
+            components["cpu"] = {"status": "unknown", "message": "CPU check unavailable."}
         try:
             disk = psutil.disk_usage('/')
             components["disk"] = {
@@ -80,7 +80,7 @@ def health_check(request: Request):
                 "free_gb": disk.free / 1024 / 1024 / 1024
             }
         except Exception as e:
-            components["disk"] = {"status": "unknown", "message": f"Disk check failed: {str(e)}"}
+            components["disk"] = {"status": "unknown", "message": "Disk check unavailable."}
 
         overall_status = "healthy" if all(c.get("status") == "healthy" for c in components.values()) else "degraded"
         return HealthCheckResponse(
@@ -111,7 +111,7 @@ def readiness_check(db: Session = Depends(get_db)):
         return {"status": "ready", "message": "Application is ready to serve traffic", "timestamp": datetime.utcnow()}
     except Exception as e:
         logger.error(f"Readiness check failed: {e}")
-        return {"status": "not_ready", "message": f"Readiness check failed: {str(e)}", "timestamp": datetime.utcnow()}
+        return {"status": "not_ready", "message": "Readiness check failed. Required dependencies are unavailable.", "timestamp": datetime.utcnow()}
 
 
 @router.get("/metrics")
@@ -127,7 +127,7 @@ def get_metrics(db: Session = Depends(get_db), current_user: dict = Depends(owne
             yesterday = datetime.utcnow() - timedelta(days=1)
             metrics["invoices_last_24h"] = db.query(func.count(Invoice.id)).filter(Invoice.created_at >= yesterday).scalar()
         except Exception as e:
-            metrics["database_error"] = str(e)
+            metrics["database_error"] = "Database metrics unavailable."
 
         try:
             process = psutil.Process(os.getpid())
@@ -136,7 +136,7 @@ def get_metrics(db: Session = Depends(get_db), current_user: dict = Depends(owne
             metrics["cpu_percent"] = process.cpu_percent(interval=0.1)
             metrics["uptime_seconds"] = (datetime.now() - datetime.fromtimestamp(process.create_time())).total_seconds()
         except Exception as e:
-            metrics["system_error"] = str(e)
+            metrics["system_error"] = "System metrics unavailable."
 
         metrics["timestamp"] = datetime.utcnow().isoformat()
         metrics["version"] = "3.0.0"
@@ -205,7 +205,7 @@ def get_performance_summary(db: Session = Depends(get_db), current_user: dict = 
             summary["db_query_time_ms"] = query_time
             summary["db_query_status"] = "healthy" if query_time < 100 else "degraded"
         except Exception as e:
-            summary["db_query_error"] = str(e)
+            summary["db_query_error"] = "Database query metrics unavailable."
         summary["avg_response_time_ms"] = 0.0
         summary["p95_response_time_ms"] = 0.0
         summary["p99_response_time_ms"] = 0.0
@@ -267,7 +267,7 @@ def get_business_overview(
             overview["today_revenue"] = float(today_revenue)
             overview["month_revenue"] = float(month_revenue)
         except Exception as e:
-            overview["revenue_error"] = str(e)
+            overview["revenue_error"] = "Revenue metrics unavailable."
 
         try:
             today_sales = db.query(func.count(Invoice.id)).filter(
@@ -283,7 +283,7 @@ def get_business_overview(
             overview["today_sales_count"] = today_sales
             overview["month_sales_count"] = month_sales
         except Exception as e:
-            overview["sales_error"] = str(e)
+            overview["sales_error"] = "Sales metrics unavailable."
 
         try:
             total_products = db.query(func.count(Product.id)).filter(
@@ -300,7 +300,7 @@ def get_business_overview(
                 if total_products > 0 else 0
             )
         except Exception as e:
-            overview["inventory_error"] = str(e)
+            overview["inventory_error"] = "Inventory metrics unavailable."
 
         overview["timestamp"] = datetime.utcnow().isoformat()
         return overview

@@ -18,4 +18,4 @@ def test_smtp_conn():
         return {"ok": True, "host": host, "port": port}
     except Exception as e:
         logger.error("SMTP connectivity test failed: %s", e)
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": "SMTP connectivity check failed. Verify the server settings."}

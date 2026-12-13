@@ -386,7 +386,7 @@ def _process_product_import(operation_id: int, user_id: int, rows: List[dict], o
                     db.flush()
                 processed += 1
             except Exception as e:
-                failed_items.append({"row": idx + 2, "error": str(e)})  # +2: header + 1-based
+                failed_items.append({"row": idx + 2, "error": "Unable to process this row. Check the supplied values."})  # +2: header + 1-based
                 failed += 1
 
             if (idx + 1) % _COMMIT_EVERY == 0:
@@ -509,7 +509,7 @@ def _process_customer_import(operation_id: int, user_id: int, rows: List[dict]):
                     db.flush()
                 processed += 1
             except Exception as e:
-                failed_items.append({"row": idx + 2, "error": str(e)})
+                failed_items.append({"row": idx + 2, "error": "Unable to process this row. Check the supplied values."})
                 failed += 1
 
             if (idx + 1) % _COMMIT_EVERY == 0:

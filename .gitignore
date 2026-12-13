@@ -48,3 +48,4 @@ error.log
 staging-ai-eval.json
 coverage.xml
 htmlcov/
+CREDENTIALS_CLEANUP_DONE.txt

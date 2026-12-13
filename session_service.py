@@ -319,7 +319,7 @@ class SessionService:
         except Exception as e:
             db.rollback()
             logger.error(f"Failed to queue offline data: {e}")
-            return {"queued": False, "error": str(e)}
+            return {"queued": False, "error": "The operation could not be completed. Please try again."}
     
     @staticmethod
     def sync_offline_queue(db: Session, user_id: int) -> dict:
@@ -349,7 +349,7 @@ class SessionService:
                     synced_items.append({
                         "id": item.id,
                         "type": item.data_type,
-                        "error": str(e)
+                        "error": "The operation could not be completed. Please try again."
                     })
             
             db.commit()
@@ -367,7 +367,7 @@ class SessionService:
         except Exception as e:
             db.rollback()
             logger.error(f"Failed to sync offline queue: {e}")
-            return {"synced": False, "error": str(e)}
+            return {"synced": False, "error": "The operation could not be completed. Please try again."}
     
     @staticmethod
     def delete_expired_tokens(db: Session) -> int:
