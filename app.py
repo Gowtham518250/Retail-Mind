@@ -506,7 +506,7 @@ api.add_middleware(
         else None
     ),
     allow_credentials=False,
-    allow_methods=["GET", "POST", "PUT", "DELETE"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
     allow_headers=[
         "Authorization",
         "Content-Type",
@@ -515,6 +515,9 @@ api.add_middleware(
         "Content-Language",
         "X-Device-ID",
         "X-Guest-Tracking-Token",
+        "Idempotency-Key",
+        "X-Idempotency-Key",
+        "X-Admin-API-Key",
     ],
 )
 
