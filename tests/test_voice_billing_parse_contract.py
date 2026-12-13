@@ -880,7 +880,7 @@ def test_audio_endpoint_uses_sarvam_then_passes_transcript_to_parser(monkeypatch
 
     assert captured["codemix_args"]["api_key"] == "unit-test-key"
     assert captured["codemix_args"]["keyterms"] == []
-    assert captured["sarvam_modes"] == ["codemix", "verbatim"]
+    assert captured["sarvam_modes"] == ["codemix", "transcribe"]
     assert "translate_args" not in captured
     assert captured["assess_kwargs"].get("catalog_names") == []
     assert captured["codemix_args"]["language_code"] == "auto"
