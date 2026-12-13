@@ -1,5 +1,6 @@
 import os
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 os.environ.setdefault("SECRET_KEY", "retail-mind-agent-ci-only-not-for-production")
 
@@ -9,6 +10,12 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 import models
+from agentic.business_actions import (
+    confirm_create_expense,
+    confirm_invoice_cancellation,
+    prepare_create_expense,
+    prepare_invoice_cancellation,
+)
 from agentic.drafts import (
     DraftError,
     approve_persistent_draft,
@@ -18,6 +25,7 @@ from agentic.drafts import (
     execute_persistent_draft,
     get_persistent_draft,
     list_persistent_drafts,
+    persist_draft_payload,
     submit_draft,
     update_persistent_draft,
     validate_persistent_draft,
@@ -259,3 +267,116 @@ def test_multi_action_atomic_execution_and_rollback(db):
     assert res["success"] is True
     assert db.query(models.Product).count() == 1
     assert db.query(models.ShopExpense).count() == 1
+
+
+def test_agent_expense_confirmation_uses_universal_transaction_columns(db):
+    prepared = prepare_create_expense(
+        db,
+        shop_id=SHOP,
+        conversation_id=CONV,
+        request_text="record rent expense",
+        category="Rent",
+        amount="345.67",
+        expense_date="2026-12-13",
+    )
+
+    result = confirm_create_expense(
+        db,
+        shop_id=SHOP,
+        action_id=prepared["action_id"],
+        supplied_preview_hash=prepared["preview_hash"],
+    )
+
+    transaction = (
+        db.query(models.UniversalTransaction)
+        .filter(models.UniversalTransaction.reference_id == f"EXP-{result['expense_id']}")
+        .one()
+    )
+    assert transaction.tx_type == models.UniversalTransactionType.EXPENSE
+    assert transaction.tx_date == datetime(2026, 12, 13)
+
+
+def test_agent_invoice_cancellation_filters_income_using_tx_type(db):
+    invoice = models.Invoice(
+        user_id=SHOP,
+        invoice_number="INV-AGENT-CANCEL-1",
+        total_amount=Decimal("180.00"),
+        paid_amount=Decimal("0.00"),
+        status=models.InvoiceStatus.SENT,
+    )
+    db.add(invoice)
+    db.flush()
+    db.add(models.UniversalTransaction(
+        shop_id=SHOP,
+        tx_type=models.UniversalTransactionType.INCOME,
+        category="SALE",
+        amount=Decimal("180.00"),
+        reference_id=invoice.invoice_number,
+        description="Invoice income",
+        tx_date=datetime(2026, 12, 13),
+    ))
+    db.commit()
+
+    prepared = prepare_invoice_cancellation(
+        db,
+        shop_id=SHOP,
+        conversation_id=CONV,
+        request_text="cancel invoice",
+        invoice_id=invoice.id,
+        reason="Test cancellation",
+    )
+    result = confirm_invoice_cancellation(
+        db,
+        shop_id=SHOP,
+        action_id=prepared["action_id"],
+        supplied_preview_hash=prepared["preview_hash"],
+    )
+
+    assert result["success"] is True
+    assert invoice.status == models.InvoiceStatus.CANCELLED
+    assert db.query(models.UniversalTransaction).filter(
+        models.UniversalTransaction.reference_id == invoice.invoice_number
+    ).count() == 0
+
+
+def test_persistent_inventory_stock_draft_with_real_decimal_stock(db):
+    product = _product(db, SHOP, "Rice", stock=Decimal("12.375"))
+    draft = create_persistent_draft(
+        db,
+        shop_id=SHOP,
+        workflow="inventory_stock",
+        values={
+            "product_id": str(product.id),
+            "movement_type": "IN",
+            "quantity": "1.250",
+        },
+        conversation_id=CONV,
+    )
+
+    product_field = next(field for field in draft["fields"] if field["key"] == "product_id")
+    option = next(option for option in product_field["options"] if option["value"] == str(product.id))
+    assert draft["status"] == "ready"
+    assert "12.375" in option["label"]
+
+
+def test_persistent_draft_json_fields_normalize_nested_decimal_values(db):
+    draft = persist_draft_payload(
+        db,
+        shop_id=SHOP,
+        conversation_id=CONV,
+        draft_payload={
+            "workflow": "inventory_stock",
+            "draft_type": "INVENTORY_STOCK",
+            "title": "Stock update",
+            "fields": [{"key": "quantity", "value": Decimal("1.250")}],
+            "items": [{"current_stock": Decimal("12.375")}],
+            "steps": [{"details": {"expected_stock": Decimal("12.375")}}],
+            "missing_fields": [],
+            "ambiguous_fields": [],
+            "validation_errors": [],
+        },
+    )
+
+    assert draft["fields"][0]["value"] == "1.250"
+    assert draft["items"][0]["current_stock"] == "12.375"
+    assert draft["steps"][0]["details"]["expected_stock"] == "12.375"
