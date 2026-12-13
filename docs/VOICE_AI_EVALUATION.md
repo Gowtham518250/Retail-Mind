@@ -119,6 +119,22 @@ Before the workflow can pass, add a reviewed manifest and recording files under 
 Do not include customer names, phone numbers, payment data, or other private conversation content in fixture recordings. Use recordings made with the speaker's informed permission. No sample recordings are fabricated or included by this change. Until a real labelled dataset and staging credentials are supplied and the workflow passes, real-audio accuracy remains unverified.
 
 
+## Accuracy-first Saaras verification
+
+Voice billing, owner assistant voice and AI Query voice now call Saaras v4 sequentially in `codemix`
+and standard `transcribe` modes. For billing, the code-mixed transcript is the extraction source and the number-normalized standard transcription is used as a consistency check. Agent and AI Query voice requests apply the same gate before agent reasoning or query execution. Before extraction, the service
+compares the two detected language codes and normalized numeric evidence using
+the existing multilingual number vocabulary. A language or number disagreement,
+or a failed verification call, stops the request and returns a clarification
+instead of creating a bill draft or running an assistant/query action.
+
+The two modes are outputs from the same Saaras model, not independent ASR
+providers. Agreement is not an acoustic confidence score and does not prove that
+product names or quantities are correct. The existing per-line source-transcript
+grounding, catalogue resolution and explicit owner confirmation remain required.
+The endpoint sends no catalogue keyterms to Saaras. Two ASR calls are made per
+recording, and the configured STT cost rate is applied to both attempts.
+
 ## Synchronous recording length
 
 The voice-billing, Ask Query transcribe/voice, and agent voice upload routes inspect the uploaded media and enforce the 30-second ceiling before calling Sarvam. The limit is based on the parsed media duration, not a client-reported form value. The shared validator also enforces each endpoint's existing byte-size limit and rejects files whose media duration cannot be verified. Longer audio is not silently truncated or sent through an unsupported REST request; it requires a separately implemented Batch or Realtime integration before the UI should offer longer recordings.

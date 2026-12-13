@@ -30,11 +30,11 @@ def test_agent_voice_uses_catalog_blind_asr_and_preserves_detected_language(monk
         },
     )
 
-    captured = {}
+    captured = {"asr_calls": []}
 
     async def fake_run_in_threadpool(function, **kwargs):
         captured["transcriber"] = function
-        captured["transcribe_kwargs"] = kwargs
+        captured["asr_calls"].append(kwargs)
         return {
             "transcript": "ఒక సబ్బు 30",
             "language_code": "te-IN",
@@ -73,7 +73,8 @@ def test_agent_voice_uses_catalog_blind_asr_and_preserves_detected_language(monk
     ))
 
     assert captured["transcriber"] is routes_module.transcribe_with_sarvam
-    assert captured["transcribe_kwargs"]["keyterms"] == []
+    assert [item["mode"] for item in captured["asr_calls"]] == ["codemix", "transcribe"]
+    assert all(item["keyterms"] == [] for item in captured["asr_calls"])
     assert captured["assessment_catalog_names"] == []
     assert captured["chat"] == {
         "shop_id": 42,
@@ -84,6 +85,8 @@ def test_agent_voice_uses_catalog_blind_asr_and_preserves_detected_language(monk
     }
     assert result["transcription"]["transcript"] == "ఒక సబ్బు 30"
     assert result["transcription"]["provider"] == "Sarvam AI"
+    assert result["transcription"]["accuracy_verification"]["status"] == "matched"
+    assert result["transcription"]["accuracy_verification"]["modes"] == ["codemix", "transcribe"]
 
 
 @pytest.mark.parametrize(
@@ -95,6 +98,50 @@ def test_agent_voice_uses_catalog_blind_asr_and_preserves_detected_language(monk
 )
 def test_provider_status_never_leaks_provider_auth_errors_as_user_auth(provider_status, expected):
     assert routes_module._safe_provider_status(provider_status) == expected
+
+
+def test_agent_voice_numeric_disagreement_stops_before_chat(monkeypatch):
+    monkeypatch.setenv("RETAIL_MIND_AGENT_ENABLED", "true")
+    monkeypatch.setattr(routes_module, "resolve_shop_id", lambda _user: 42)
+    monkeypatch.setattr(
+        routes_module,
+        "_require_agent_access",
+        lambda _db, _shop_id, _feature: {
+            "access": {"assistant_enabled": True, "voice_enabled": True, "actions_enabled": True}
+        },
+    )
+    calls = []
+
+    async def fake_validated_upload(upload, *, max_bytes, default_filename):
+        return b"fake-audio", "owner-voice.wav", "audio/wav", 1000
+
+    async def fake_transcribe(function, **kwargs):
+        calls.append(kwargs["mode"])
+        number = "2" if kwargs["mode"] == "codemix" else "3"
+        return {
+            "transcript": f"show stock for {number} shops",
+            "language_code": "en-IN",
+            "model": "saaras:v4",
+        }
+
+    async def unexpected_chat(*_args, **_kwargs):
+        raise AssertionError("agent must not run when ASR numeric checks disagree")
+
+    monkeypatch.setattr(routes_module, "read_validated_audio_upload", fake_validated_upload)
+    monkeypatch.setattr(routes_module, "run_in_threadpool", fake_transcribe)
+    monkeypatch.setattr(routes_module, "run_chat_turn", unexpected_chat)
+
+    from fastapi import HTTPException
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(routes_module.agent_voice(
+            _Upload(),
+            conversation_id=None,
+            language_code="auto",
+            current_user={"id": 42},
+            db=object(),
+        ))
+    assert exc.value.status_code == 422
+    assert calls == ["codemix", "transcribe"]
 
 
 def _prepare_agent_voice_failure(monkeypatch, error):

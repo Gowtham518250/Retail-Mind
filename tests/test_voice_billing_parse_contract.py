@@ -878,12 +878,12 @@ def test_audio_endpoint_uses_sarvam_then_passes_transcript_to_parser(monkeypatch
         )
     )
 
-    assert captured["transcribe_args"]["api_key"] == "unit-test-key"
-    assert captured["transcribe_args"]["keyterms"] == []
-    assert captured["sarvam_modes"] == ["transcribe"]
+    assert captured["codemix_args"]["api_key"] == "unit-test-key"
+    assert captured["codemix_args"]["keyterms"] == []
+    assert captured["sarvam_modes"] == ["codemix", "transcribe"]
     assert "translate_args" not in captured
     assert captured["assess_kwargs"].get("catalog_names") == []
-    assert captured["transcribe_args"]["language_code"] == "auto"
+    assert captured["codemix_args"]["language_code"] == "auto"
     assert captured["assessed_text"] == "రెండు కిలోల బియ్యం 50"
     assert captured["transcript"] == "రెండు కిలోల బియ్యం 50"
     assert captured["english_translation"] is None
@@ -891,6 +891,9 @@ def test_audio_endpoint_uses_sarvam_then_passes_transcript_to_parser(monkeypatch
     assert captured["user_id"] == 7
     assert result["transcription_provider"] == "Sarvam AI"
     assert result["transcription_model"] == "saaras:v4"
+    assert result["verification_model"] == "saaras:v4"
+    assert result["accuracy_verification"]["status"] == "matched"
+    assert result["usage_metrics"]["sarvam_api_call_count"] == 2
     assert result["speech_translation_provider"] is None
     assert result["detected_language"] == "te"
 

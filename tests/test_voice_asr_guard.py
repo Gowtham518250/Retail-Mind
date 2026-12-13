@@ -162,9 +162,9 @@ class _Db:
     def query(self, *a): return _EmptyQuery()
 
 
-def _run_audio(monkeypatch, whisper_json):
+def _run_audio(monkeypatch, whisper_json, verifier_text=None):
     monkeypatch.setenv("SARVAM_API_KEY", "unit-test-key")
-    calls = {"parse": 0}
+    calls = {"parse": 0, "modes": []}
 
     class FakeResponse:
         status_code = 200
@@ -181,16 +181,22 @@ def _run_audio(monkeypatch, whisper_json):
         calls["parse"] += 1
         return {"success": True, "items": [], "needs_clarification": False}
 
-    monkeypatch.setattr(
-        inventory_module,
-        "transcribe_with_sarvam",
-        lambda **kwargs: {
-            "transcript": whisper_json.get("text", ""),
+    def fake_transcribe(**kwargs):
+        mode = kwargs.get("mode")
+        calls["modes"].append(mode)
+        transcript = (
+            verifier_text
+            if mode == "transcribe" and verifier_text is not None
+            else whisper_json.get("text", "")
+        )
+        return {
+            "transcript": transcript,
             "language_code": "te-IN",
             "model": "saaras:v4",
             "provider": "Sarvam AI",
-        },
-    )
+        }
+
+    monkeypatch.setattr(inventory_module, "transcribe_with_sarvam", fake_transcribe)
     monkeypatch.setattr(inventory_module, "parse_voice_billing", fake_parse)
     import wave
     wav_buffer = io.BytesIO()
@@ -223,11 +229,62 @@ def test_silent_recording_does_not_call_the_parser(monkeypatch):
     assert calls.get("parse", 0) == 0
 
 
-def test_real_recording_passes_through_with_speech_quality(monkeypatch):
+def test_real_recording_passes_after_two_saaras_modes_agree(monkeypatch):
     result, calls = _run_audio(monkeypatch, payload(seg("2 kg rice 50")))
+    assert calls["modes"] == ["codemix", "transcribe"]
     assert calls["parse"] == 1
     assert result["transcript"] == "2 kg rice 50"
     assert result["speech_quality"]["accepted"] is True
+    assert result["accuracy_verification"]["status"] == "matched"
+    assert result["accuracy_verification"]["numeric_evidence_present"] is True
+
+
+def test_asr_numeric_signature_accepts_digit_and_telugu_word_equivalence():
+    first = inventory_module._voice_billing_asr_numeric_signature("రెండు కిలోల బియ్యం 50")
+    second = inventory_module._voice_billing_asr_numeric_signature("రెండు కిలోల బియ్యం యాభై")
+    assert first == second
+
+
+def test_asr_numeric_signature_preserves_order_and_repeated_values():
+    first = inventory_module._voice_billing_asr_numeric_signature("2 kg rice 50 and 1 kg dal 50")
+    swapped = inventory_module._voice_billing_asr_numeric_signature("50 kg rice 2 and 1 kg dal 50")
+    repeated = inventory_module._voice_billing_asr_numeric_signature("2 kg rice 50 and 1 kg dal 30")
+    assert first == ("2", "50", "1", "50")
+    assert swapped != first
+    assert repeated != first
+
+
+def test_asr_numeric_signature_captures_currency_joined_prices():
+    prefixed = inventory_module._voice_billing_asr_numeric_signature("2 kg rice ₹50")
+    suffixed = inventory_module._voice_billing_asr_numeric_signature("2kg rice 50rs")
+    different_price = inventory_module._voice_billing_asr_numeric_signature("2 kg rice ₹70")
+    assert prefixed == ("2", "50")
+    assert suffixed == ("2", "50")
+    assert different_price == ("2", "70")
+    assert prefixed != different_price
+
+
+def test_asr_numeric_signature_normalizes_compound_number_phrases():
+    assert inventory_module._voice_billing_asr_numeric_signature(
+        "twenty five kg rice two hundred fifty"
+    ) == ("25", "250")
+    assert inventory_module._voice_billing_asr_numeric_signature(
+        "two and a half kg rice fifty"
+    ) == ("2.5", "50")
+
+
+def test_asr_numeric_disagreement_stops_before_the_bill_parser(monkeypatch):
+    result, calls = _run_audio(
+        monkeypatch,
+        payload(seg("2 kg rice 50")),
+        verifier_text="3 kg rice 50",
+    )
+    assert calls["modes"] == ["codemix", "transcribe"]
+    assert calls["parse"] == 0
+    assert result["success"] is False
+    assert result["items"] == []
+    assert result["needs_clarification"] is True
+    assert result["accuracy_verification"]["status"] == "disagreement"
 
 
 def test_extractor_invented_item_is_not_added_to_the_bill(monkeypatch):
@@ -249,23 +306,30 @@ def test_extractor_invented_item_is_not_added_to_the_bill(monkeypatch):
 
 # ---- AI Query voice path uses the same guard ---------------------------------
 
-def _query_transcribe(monkeypatch, response):
+def _query_transcribe(monkeypatch, response, verifier_text=None, calls=None):
     import query_retrival
 
     monkeypatch.setenv("SARVAM_API_KEY", "unit-test-key")
     text_value = getattr(response, "text", "")
     if isinstance(response, dict):
         text_value = response.get("text", "")
-    monkeypatch.setattr(
-        query_retrival,
-        "transcribe_with_sarvam",
-        lambda **kwargs: {
-            "transcript": text_value,
+
+    def fake_transcribe(**kwargs):
+        if calls is not None:
+            calls.append(kwargs.get("mode"))
+        transcript = (
+            verifier_text
+            if kwargs.get("mode") == "transcribe" and verifier_text is not None
+            else text_value
+        )
+        return {
+            "transcript": transcript,
             "language_code": "te-IN",
             "model": "saaras:v4",
             "provider": "Sarvam AI",
-        },
-    )
+        }
+
+    monkeypatch.setattr(query_retrival, "transcribe_with_sarvam", fake_transcribe)
     return query_retrival._transcribe_audio_with_sarvam(b"x", "q.wav", "audio/wav", "te")
 
 
@@ -285,6 +349,35 @@ def test_ai_query_voice_accepts_real_question_as_pydantic_like_object(monkeypatc
             return {"text": "yesterday sales", "duration": 2.0, "segments": [seg("yesterday sales")]}
 
     assert _query_transcribe(monkeypatch, Resp(text="yesterday sales")) == "yesterday sales"
+
+
+def test_ai_query_voice_requires_numeric_agreement_before_query_execution(monkeypatch):
+    from types import SimpleNamespace
+
+    calls = []
+    with pytest.raises(HTTPException) as exc:
+        _query_transcribe(
+            monkeypatch,
+            SimpleNamespace(text="show sales for 2 shops", duration=2.0),
+            verifier_text="show sales for 3 shops",
+            calls=calls,
+        )
+    assert exc.value.status_code == 422
+    assert calls == ["codemix", "transcribe"]
+
+
+def test_ai_query_voice_uses_code_mixed_then_number_normalized_modes(monkeypatch):
+    from types import SimpleNamespace
+
+    calls = []
+    transcript = _query_transcribe(
+        monkeypatch,
+        SimpleNamespace(text="రెండు కిలోల బియ్యం", duration=2.0),
+        verifier_text="2 kg rice",
+        calls=calls,
+    )
+    assert transcript == "రెండు కిలోల బియ్యం"
+    assert calls == ["codemix", "transcribe"]
 
 
 def test_shared_transcript_normalizer_preserves_indic_text_and_converts_unicode_digits():

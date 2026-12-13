@@ -65,6 +65,35 @@ def test_sarvam_auto_language_uses_unknown(monkeypatch):
     assert "keyterms" not in captured["data"]
 
 
+@pytest.mark.parametrize("mode", ["codemix", "verbatim", "translit"])
+def test_saaras_v4_accuracy_modes_are_forwarded(monkeypatch, mode):
+    captured = {}
+
+    class Response:
+        def raise_for_status(self):
+            return None
+        def json(self):
+            return {"transcript": "two kg rice fifty", "language_code": "te-IN"}
+
+    def fake_post(url, **kwargs):
+        captured.update(kwargs)
+        return Response()
+
+    monkeypatch.setattr(sarvam_speech.httpx, "post", fake_post)
+    result = sarvam_speech.transcribe_with_sarvam(
+        audio_bytes=b"audio",
+        filename="bill.wav",
+        content_type="audio/wav",
+        language_code="te",
+        api_key="test-secret",
+        mode=mode,
+    )
+
+    assert captured["data"]["model"] == "saaras:v4"
+    assert captured["data"]["mode"] == mode
+    assert result["mode"] == mode
+
+
 def test_sarvam_rejects_missing_api_key(monkeypatch):
     monkeypatch.delenv("SARVAM_API_KEY", raising=False)
     with pytest.raises(sarvam_speech.SarvamSpeechError):

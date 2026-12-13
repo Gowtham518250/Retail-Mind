@@ -5818,6 +5818,9 @@ def _voice_billing_estimated_sarvam_cost(
     env = os.environ if environ is None else environ
     rate_names = {
         "transcribe": "SARVAM_VOICE_BILLING_STT_COST_PER_MINUTE_INR",
+        "codemix": "SARVAM_VOICE_BILLING_STT_COST_PER_MINUTE_INR",
+        "verbatim": "SARVAM_VOICE_BILLING_STT_COST_PER_MINUTE_INR",
+        "translit": "SARVAM_VOICE_BILLING_STT_COST_PER_MINUTE_INR",
         "translate": "SARVAM_VOICE_BILLING_TRANSLATION_COST_PER_MINUTE_INR",
     }
     try:
@@ -5959,6 +5962,115 @@ def _voice_billing_whisper_prompt(
     return prompt[:650]
 
 
+def _voice_billing_asr_numeric_signature(value: str) -> tuple[str, ...]:
+    """Return ordered, normalized numeric phrases for the two-pass ASR gate.
+
+    Number groups are parsed independently so quantities and prices cannot match
+    merely because the same values appear elsewhere in a different order.
+    Compound number phrases (tens, hundreds, fractions) are normalized using the
+    shared multilingual number parser. This remains a consistency check, not an
+    acoustic confidence score or a substitute for per-line quantity/price grounding.
+    """
+    corrected = _voice_billing_correct_telugu_asr_variants(
+        _normalize_voice_transcript(value or "")
+    )
+    # The voice-billing normalizer already tokenizes whitespace while retaining
+    # Unicode combining marks, including Telugu vowel signs; do not re-tokenize
+    # Indic words with Python's narrower Unicode word-character classes. Split
+    # numeric prefixes/suffixes from joined currency forms such as "₹50" and "50rs".
+    tokens: list[str] = []
+    for raw_token in corrected.casefold().split():
+        token = raw_token.lstrip("₹")
+        numeric_prefix = re.match(r"^(\d+(?:[.,]\d+)?)(.*)$", token)
+        if numeric_prefix:
+            tokens.append(numeric_prefix.group(1))
+            suffix = numeric_prefix.group(2)
+            if suffix:
+                tokens.append(suffix)
+            continue
+        numeric_suffix = re.match(r"^(.*?)(\d+(?:[.,]\d+)?)$", token)
+        if numeric_suffix:
+            prefix = numeric_suffix.group(1)
+            if prefix:
+                tokens.append(prefix)
+            tokens.append(numeric_suffix.group(2))
+            continue
+        tokens.append(token)
+    conjunctions = {"and", "aur", "మరియు", "mariyu"}
+    fraction_words = set(_VB_FRACTION_WORDS)
+    numeric_groups: list[list[str]] = []
+    current: list[str] = []
+
+    def is_numeric_token(token: str) -> bool:
+        return bool(re.fullmatch(r"\d+(?:[.,]\d+)?", token)) or (
+            token in _VOICE_BILLING_NUMBER_WORDS
+            or token in _VOICE_BILLING_SCALE_WORDS
+            or token in fraction_words
+        )
+
+    def flush_group() -> None:
+        if not current:
+            return
+        phrase = " ".join(current)
+        values = _vb_spoken_numbers(
+            phrase,
+            _VOICE_BILLING_NUMBER_WORDS,
+            _VOICE_BILLING_SCALE_WORDS,
+        )
+        if values:
+            has_scale = any(token in _VOICE_BILLING_SCALE_WORDS for token in current)
+            has_fraction = any(token in fraction_words for token in current)
+            has_tens_pair = any(
+                token in _VOICE_BILLING_NUMBER_WORDS
+                and _VOICE_BILLING_NUMBER_WORDS[token] >= 20
+                and _VOICE_BILLING_NUMBER_WORDS[token] % 10 == 0
+                and index + 1 < len(current)
+                and current[index + 1] in _VOICE_BILLING_NUMBER_WORDS
+                and 1 <= _VOICE_BILLING_NUMBER_WORDS[current[index + 1]] <= 9
+                for index, token in enumerate(current)
+            )
+            if has_scale or has_fraction or has_tens_pair:
+                # The shared parser includes partial candidates alongside a
+                # composed value; the largest candidate is the composed form.
+                numeric_groups.append([format(max(values).normalize(), "f")])
+            else:
+                # Adjacent digit/number tokens without a scale ("9 8 7...") are
+                # often spoken digit-by-digit, so preserve each value separately.
+                for token in current:
+                    token_values = _vb_spoken_numbers(
+                        token,
+                        _VOICE_BILLING_NUMBER_WORDS,
+                        _VOICE_BILLING_SCALE_WORDS,
+                    )
+                    if token_values:
+                        numeric_groups.append([format(max(token_values).normalize(), "f")])
+        current.clear()
+
+    for index, token in enumerate(tokens):
+        if is_numeric_token(token):
+            current.append(token)
+            continue
+        if token in conjunctions and current:
+            next_token = tokens[index + 1] if index + 1 < len(tokens) else ""
+            next_next = tokens[index + 2] if index + 2 < len(tokens) else ""
+            keep_and = (
+                any(part in _VOICE_BILLING_SCALE_WORDS for part in current)
+                or next_token in fraction_words
+                or (next_token in {"a", "an"} and next_next in fraction_words)
+            )
+            if keep_and:
+                current.append(token)
+                continue
+        if token in {"a", "an"} and current:
+            next_token = tokens[index + 1] if index + 1 < len(tokens) else ""
+            if next_token in fraction_words and current[-1] in conjunctions:
+                current.append(token)
+                continue
+        flush_group()
+    flush_group()
+    return tuple(group[0] for group in numeric_groups)
+
+
 def _voice_billing_supported_sarvam_language_code(value: str | None) -> str | None:
     """Accept every locale recognized by the shared Sarvam speech adapter."""
     language_code = (value or "auto").strip().lower().replace("_", "-")
@@ -5983,7 +6095,7 @@ async def parse_voice_billing_audio(
     user_id: int = Depends(check_current_user),
     db: Session = Depends(get_db),
 ):
-    """Transcribe with Saaras v4, cross-check English translation, then run the item LLM."""
+    """Verify Saaras v4 code-mixed speech before creating a guarded bill draft."""
     language_code = _voice_billing_supported_sarvam_language_code(language_code)
     if language_code is None:
         raise HTTPException(status_code=422, detail="Unsupported voice language code.")
@@ -6023,79 +6135,114 @@ async def parse_voice_billing_audio(
         except Exception as exc:
             return exc, (time.perf_counter() - started) * 1000.0
 
-    # Exactly one Sarvam request per recording. Non-English translation uses
-    # the existing Groq text fallback after ASR; numbers remain grounded in the
-    # original-language transcript, not the translated text.
-    should_translate_audio = False
-    transcription, asr_ms = await _call_sarvam("transcribe")
-    sarvam_translation, speech_translation_ms = None, 0.0
+    # Accuracy-first, two-pass Saaras verification. Saaras v4 codemix preserves
+    # Telugu-English utterances; standard transcribe produces a second, number-
+    # normalized rendering of the same audio. Compare numeric evidence and detected
+    # language before extraction. If the checks disagree or verification fails, fail closed.
+    def _raise_sarvam_failure(exc: Exception, stage: str) -> None:
+        status_code = exc.status_code if isinstance(exc, SarvamSpeechError) else None
+        logging.warning(
+            "Sarvam voice billing %s failed: status=%s exception=%s",
+            stage, status_code or "network", type(exc).__name__,
+        )
+        if isinstance(exc, SarvamSpeechError) and exc.is_no_speech:
+            raise HTTPException(status_code=422, detail=_ASR_NO_SPEECH_MESSAGE) from exc
+        if status_code == 504:
+            raise HTTPException(status_code=504, detail="Speech recognition timed out. Please retry the recording.") from exc
+        if status_code == 429:
+            raise HTTPException(status_code=429, detail="Sarvam speech recognition is busy. Please retry.") from exc
+        if status_code in (401, 403):
+            raise HTTPException(status_code=503, detail="Sarvam rejected the backend API key. Check the server configuration.") from exc
+        if status_code == 400:
+            raise HTTPException(status_code=422, detail="The audio format or speech-recognition settings are not supported.") from exc
+        raise HTTPException(status_code=502, detail="Sarvam could not verify this recording. Please record it again.") from exc
 
+    transcription, asr_ms = await _call_sarvam("codemix")
     if isinstance(transcription, Exception):
-        exc = transcription
-        logging.warning(
-            "Sarvam voice billing transcription failed: status=%s",
-            exc.status_code if isinstance(exc, SarvamSpeechError) and exc.status_code else "network",
-        )
-        if isinstance(exc, SarvamSpeechError) and exc.status_code == 504:
-            raise HTTPException(status_code=504, detail="Speech recognition timed out. Please record a shorter phrase.")
-        if isinstance(exc, SarvamSpeechError) and exc.status_code == 429:
-            raise HTTPException(status_code=429, detail="Sarvam speech recognition is busy. Please retry.")
-        if isinstance(exc, SarvamSpeechError) and exc.status_code == 403:
-            raise HTTPException(status_code=503, detail="Sarvam rejected the API key. Check SARVAM_API_KEY on the backend.")
-        if isinstance(exc, SarvamSpeechError) and exc.status_code == 422:
-            raise HTTPException(status_code=422, detail=_ASR_NO_SPEECH_MESSAGE)
-        if isinstance(exc, SarvamSpeechError) and exc.status_code == 400:
-            raise HTTPException(status_code=422, detail="The audio format or speech-recognition settings are not supported.")
-        raise HTTPException(status_code=502, detail="Sarvam could not transcribe this recording. Please try again.")
-
-    if isinstance(sarvam_translation, Exception):
-        translation_error = sarvam_translation
-        logging.warning(
-            "Sarvam voice billing English translation unavailable: status=%s",
-            translation_error.status_code
-            if isinstance(translation_error, SarvamSpeechError) and translation_error.status_code
-            else "network",
-        )
-        sarvam_translation = None
-
-    detected_language = app_language_code(transcription.get("language_code")) or ""
-    translation_detected_language = (
-        app_language_code(sarvam_translation.get("language_code")) or ""
-        if isinstance(sarvam_translation, dict) else ""
-    )
-    if (
-        detected_language
-        and translation_detected_language
-        and detected_language != translation_detected_language
-    ):
-        # If Saaras reports different source languages for the two modes, do not
-        # pass a potentially unrelated English translation into the item LLM.
-        logging.warning(
-            "Sarvam voice billing modes disagreed on source language: transcribe=%s translate=%s",
-            detected_language, translation_detected_language,
-        )
-        sarvam_translation = None
-
-    sarvam_english_translation = (
-        _normalize_voice_transcript(sarvam_translation.get("transcript") or "")[:2400]
-        if isinstance(sarvam_translation, dict)
-        else ""
-    )
+        _raise_sarvam_failure(transcription, "codemix")
 
     verdict = _assess_transcription({"text": transcription["transcript"]}, catalog_names=[])
     if not verdict.accepted:
-        # Never log the transcript itself (customer speech); the reason code is enough.
         logging.info(
             "voice-billing ASR rejected: reason=%s kept=%s dropped=%s max_no_speech=%s",
             verdict.reason, verdict.kept_segments, verdict.dropped_segments, verdict.max_no_speech_prob,
         )
         raise HTTPException(status_code=422, detail=_ASR_NO_SPEECH_MESSAGE)
     transcript = verdict.text
+    detected_language = app_language_code(transcription.get("language_code")) or ""
+
+    verification, verification_ms = await _call_sarvam("transcribe")
+    if isinstance(verification, Exception):
+        _raise_sarvam_failure(verification, "transcribe")
+
+    verification_verdict = _assess_transcription(
+        {"text": verification.get("transcript") or ""}, catalog_names=[]
+    )
+    if not verification_verdict.accepted:
+        raise HTTPException(
+            status_code=422,
+            detail="The second speech check could not verify this recording. Please record it again clearly.",
+        )
+
+    verification_language = app_language_code(verification.get("language_code")) or ""
+    language_agreed = bool(detected_language and verification_language and detected_language == verification_language)
+    primary_numbers = _voice_billing_asr_numeric_signature(transcript)
+    verification_numbers = _voice_billing_asr_numeric_signature(verification_verdict.text)
+    numbers_agreed = primary_numbers == verification_numbers
+
+    if not language_agreed or not numbers_agreed:
+        clarification = (
+            "The two speech checks disagreed about the spoken language, quantity, or price. "
+            "Please record the items and amounts again clearly before preparing the bill."
+        )
+        logging.warning(
+            "VOICE_BILLING_ASR_DISAGREEMENT language_agreed=%s numbers_agreed=%s "
+            "primary_numeric_fields=%s verification_numeric_fields=%s",
+            language_agreed, numbers_agreed, len(primary_numbers), len(verification_numbers),
+        )
+        parse_timing = {
+            "speech_recognition": round(asr_ms, 1),
+            "speech_verification": round(verification_ms, 1),
+            "audio_endpoint_total": round((time.perf_counter() - audio_started) * 1000.0, 1),
+        }
+        modes_attempted = ["codemix", "transcribe"]
+        estimated_cost_inr, cost_status = _voice_billing_estimated_sarvam_cost(
+            audio_duration_ms=audio_duration_ms, modes_attempted=modes_attempted,
+        )
+        return {
+            "success": False,
+            "items": [],
+            "needs_clarification": True,
+            "clarification_question": clarification,
+            "message": clarification,
+            "transcript": transcript,
+            "timing_ms": parse_timing,
+            "usage_metrics": {
+                "audio_duration_ms": audio_duration_ms,
+                "audio_size_bytes": len(audio_bytes),
+                "sarvam_modes_attempted": modes_attempted,
+                "sarvam_api_call_count": len(modes_attempted),
+                "estimated_sarvam_cost_inr": estimated_cost_inr,
+                "cost_estimate_status": cost_status,
+            },
+            "transcription_provider": transcription.get("provider") or "Sarvam AI",
+            "transcription_model": transcription.get("model"),
+            "verification_model": verification.get("model"),
+            "detected_language": detected_language or verification_language or None,
+            "speech_quality": verdict.public(),
+            "accuracy_verification": {
+                "status": "disagreement",
+                "modes": modes_attempted,
+                "numeric_evidence_present": bool(primary_numbers or verification_numbers),
+                "language_agreed": language_agreed,
+            },
+        }
 
     effective_language = language_code
     if language_code in {"", "auto", "und"} and detected_language:
-        # Use Sarvam's detected locale when the UI requested automatic detection.
+        # Use Saaras' agreed detected locale when the UI requested automatic detection.
         effective_language = detected_language
+    sarvam_english_translation = ""
 
     parsed = await parse_voice_billing(
         VoiceBillingParseRequest(
@@ -6108,14 +6255,15 @@ async def parse_voice_billing_audio(
     )
     parsed["transcript"] = transcript
     parse_timing = parsed.get("timing_ms") if isinstance(parsed.get("timing_ms"), dict) else {}
+    modes_attempted = ["codemix", "transcribe"]
     parse_timing.update({
         "speech_recognition": round(asr_ms, 1),
-        "speech_translation": round(speech_translation_ms, 1),
+        "speech_translation": 0.0,
+        "speech_verification": round(verification_ms, 1),
         "audio_endpoint_total": round((time.perf_counter() - audio_started) * 1000.0, 1),
     })
     parsed["timing_ms"] = parse_timing
 
-    modes_attempted = ["transcribe"]
     estimated_cost_inr, cost_status = _voice_billing_estimated_sarvam_cost(
         audio_duration_ms=audio_duration_ms,
         modes_attempted=modes_attempted,
@@ -6139,12 +6287,15 @@ async def parse_voice_billing_audio(
     )
     parsed["transcription_provider"] = transcription["provider"]
     parsed["transcription_model"] = transcription["model"]
-    parsed["speech_translation_provider"] = (
-        sarvam_translation.get("provider") if isinstance(sarvam_translation, dict) else None
-    )
-    parsed["speech_translation_model"] = (
-        sarvam_translation.get("model") if isinstance(sarvam_translation, dict) else None
-    )
+    parsed["verification_model"] = verification.get("model")
+    parsed["speech_translation_provider"] = None
+    parsed["speech_translation_model"] = None
     parsed["detected_language"] = detected_language or None
     parsed["speech_quality"] = verdict.public()
+    parsed["accuracy_verification"] = {
+        "status": "matched",
+        "modes": modes_attempted,
+        "numeric_evidence_present": bool(primary_numbers),
+        "language_agreed": language_agreed,
+    }
     return parsed
