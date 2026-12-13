@@ -5959,6 +5959,24 @@ def _voice_billing_whisper_prompt(
     return prompt[:650]
 
 
+def _voice_billing_asr_numeric_signature(value: str) -> tuple[str, ...]:
+    """Return normalized spoken-number evidence for the two-pass ASR safety gate.
+
+    This compares numbers recognized from the original-language transcript, not
+    translated text. It is a conservative agreement check, not an ASR confidence
+    score or a substitute for the downstream per-line quantity/price grounding.
+    """
+    corrected = _voice_billing_correct_telugu_asr_variants(
+        _normalize_voice_transcript(value or "")
+    )
+    values = _vb_spoken_numbers(
+        corrected,
+        _VOICE_BILLING_NUMBER_WORDS,
+        _VOICE_BILLING_SCALE_WORDS,
+    )
+    return tuple(format(number.normalize(), "f") for number in sorted(values))
+
+
 def _voice_billing_supported_sarvam_language_code(value: str | None) -> str | None:
     """Accept every locale recognized by the shared Sarvam speech adapter."""
     language_code = (value or "auto").strip().lower().replace("_", "-")
