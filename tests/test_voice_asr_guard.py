@@ -229,11 +229,34 @@ def test_silent_recording_does_not_call_the_parser(monkeypatch):
     assert calls.get("parse", 0) == 0
 
 
-def test_real_recording_passes_through_with_speech_quality(monkeypatch):
+def test_real_recording_passes_after_two_saaras_modes_agree(monkeypatch):
     result, calls = _run_audio(monkeypatch, payload(seg("2 kg rice 50")))
+    assert calls["modes"] == ["codemix", "verbatim"]
     assert calls["parse"] == 1
     assert result["transcript"] == "2 kg rice 50"
     assert result["speech_quality"]["accepted"] is True
+    assert result["accuracy_verification"]["status"] == "matched"
+    assert result["accuracy_verification"]["numeric_evidence_present"] is True
+
+
+def test_asr_numeric_signature_accepts_digit_and_telugu_word_equivalence():
+    first = inventory_module._voice_billing_asr_numeric_signature("రెండు కిలోల బియ్యం 50")
+    second = inventory_module._voice_billing_asr_numeric_signature("రెండు కిలోల బియ్యం యాభై")
+    assert first == second
+
+
+def test_asr_numeric_disagreement_stops_before_the_bill_parser(monkeypatch):
+    result, calls = _run_audio(
+        monkeypatch,
+        payload(seg("2 kg rice 50")),
+        verifier_text="3 kg rice 50",
+    )
+    assert calls["modes"] == ["codemix", "verbatim"]
+    assert calls["parse"] == 0
+    assert result["success"] is False
+    assert result["items"] == []
+    assert result["needs_clarification"] is True
+    assert result["accuracy_verification"]["status"] == "disagreement"
 
 
 def test_extractor_invented_item_is_not_added_to_the_bill(monkeypatch):
