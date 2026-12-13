@@ -17,7 +17,7 @@ flowchart TD
     B --> C[Media validation: type, bytes, duration]
     C --> D[Saaras v4 codemix]
     D --> E[Transcript sanity guard]
-    E --> F[Saaras v4 verbatim]
+    E --> F[Saaras v4 transcribe]
     F --> G[Transcript sanity guard]
     G --> H[Language + numeric evidence agreement]
     H -->|Mismatch / provider error| I[Fail closed: ask user to record again]
