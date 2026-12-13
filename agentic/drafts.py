@@ -15,8 +15,9 @@ import hashlib
 import json
 import re
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from enum import Enum
 from typing import Any, Callable, Optional
 from zoneinfo import ZoneInfo
 
@@ -121,6 +122,23 @@ def _non_negative_decimal(value: Any, maximum: Decimal) -> Optional[Decimal]:
 
 def _num_str(value: Optional[Decimal]) -> Optional[str]:
     return None if value is None else format(value.normalize(), "f")
+
+
+def _json_safe(value: Any) -> Any:
+    """Convert rich Python values to JSON-compatible values for draft JSON columns."""
+    if isinstance(value, Decimal):
+        return format(value, "f")
+    if isinstance(value, Enum):
+        return _json_safe(value.value)
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
 
 
 def _normalize_phone(value: Any) -> Optional[str]:
@@ -1292,7 +1310,7 @@ def _record_draft_audit(
             event=event,
             previous_status=previous_status,
             new_status=new_status,
-            details=details,
+            details=_json_safe(details) if details is not None else None,
         ))
         db.flush()
     except Exception:
@@ -1383,12 +1401,12 @@ def persist_draft_payload(
         title=str(draft_payload.get("title") or workflow.replace("_", " ").title())[:160],
         note=draft_payload.get("note"),
         status=str(draft_payload.get("status") or "needs_input"),
-        fields=draft_payload.get("fields") or [],
-        items=draft_payload.get("items"),
-        steps=draft_payload.get("steps"),
-        missing_fields=draft_payload.get("missing_fields") or [],
-        ambiguous_fields=draft_payload.get("ambiguous_fields") or [],
-        validation_errors=draft_payload.get("validation_errors") or [],
+        fields=_json_safe(draft_payload.get("fields") or []),
+        items=_json_safe(draft_payload.get("items")),
+        steps=_json_safe(draft_payload.get("steps")),
+        missing_fields=_json_safe(draft_payload.get("missing_fields") or []),
+        ambiguous_fields=_json_safe(draft_payload.get("ambiguous_fields") or []),
+        validation_errors=_json_safe(draft_payload.get("validation_errors") or []),
         requires_confirmation=bool(draft_payload.get("requires_confirmation", True)),
         source_channel=str(source_channel or "text")[:20],
         expires_at=expires_at,
@@ -1512,12 +1530,12 @@ def update_persistent_draft(
     rebuilt = builder(db, shop_id, merged)
 
     prev_status = row.status
-    row.fields = rebuilt.get("fields") or []
-    row.items = rebuilt.get("items")
-    row.steps = rebuilt.get("steps")
-    row.missing_fields = rebuilt.get("missing_fields") or []
-    row.ambiguous_fields = rebuilt.get("ambiguous_fields") or []
-    row.validation_errors = rebuilt.get("validation_errors") or []
+    row.fields = _json_safe(rebuilt.get("fields") or [])
+    row.items = _json_safe(rebuilt.get("items"))
+    row.steps = _json_safe(rebuilt.get("steps"))
+    row.missing_fields = _json_safe(rebuilt.get("missing_fields") or [])
+    row.ambiguous_fields = _json_safe(rebuilt.get("ambiguous_fields") or [])
+    row.validation_errors = _json_safe(rebuilt.get("validation_errors") or [])
     row.status = rebuilt.get("status") or "needs_input"
     row.approved_at = None
     row.pending_action_id = None
@@ -1554,12 +1572,12 @@ def validate_persistent_draft(db: Session, *, shop_id: int, draft_id: str) -> di
         if row.steps is not None:
             merged_args["steps"] = row.steps
         rebuilt = builder(db, shop_id, merged_args)
-        row.fields = rebuilt.get("fields") or []
-        row.items = rebuilt.get("items")
-        row.steps = rebuilt.get("steps")
-        row.missing_fields = rebuilt.get("missing_fields") or []
-        row.ambiguous_fields = rebuilt.get("ambiguous_fields") or []
-        row.validation_errors = rebuilt.get("validation_errors") or []
+        row.fields = _json_safe(rebuilt.get("fields") or [])
+        row.items = _json_safe(rebuilt.get("items"))
+        row.steps = _json_safe(rebuilt.get("steps"))
+        row.missing_fields = _json_safe(rebuilt.get("missing_fields") or [])
+        row.ambiguous_fields = _json_safe(rebuilt.get("ambiguous_fields") or [])
+        row.validation_errors = _json_safe(rebuilt.get("validation_errors") or [])
 
     # Also run full server-side business rule validation via submit_draft (inside savepoint so nothing is committed yet)
     if not row.missing_fields and not row.ambiguous_fields and not row.validation_errors:
@@ -1751,7 +1769,7 @@ def execute_persistent_draft(
         prev = fresh.status
         fresh.status = "executed"
         fresh.executed_at = _utcnow()
-        fresh.execution_result = exec_result
+        fresh.execution_result = _json_safe(exec_result)
         if idempotency_key:
             fresh.execution_idempotency_key = str(idempotency_key)[:128]
         _record_draft_audit(
