@@ -46,6 +46,8 @@ services:
         sync: false
       - key: CASHFREE_ENV
         sync: false
+      - key: CASHFREE_API_VERSION
+        sync: false
       - key: CASHFREE_WEBHOOK_SECRET
         sync: false
       - key: PAYMENT_VERIFICATION_WEBHOOK_SECRET
