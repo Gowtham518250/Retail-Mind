@@ -4203,6 +4203,7 @@ def _transcribe_audio_with_sarvam(
             filename=filename,
             content_type=content_type or "audio/wav",
             language_code=language_code,
+            mode="codemix",
         )
     except SarvamSpeechError as exc:
         print(f"AI-query Sarvam transcription failed: status={exc.status_code or 'network'}")
