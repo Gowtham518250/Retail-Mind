@@ -67,3 +67,15 @@ def test_explicit_origins_reject_wildcards_paths_and_cleartext_public_http():
     assert "http://insecure.example.com" not in origins
     assert "https://creds.example.com" not in origins
     assert "https://query.example.com" not in origins
+
+
+def test_amplify_pr_preview_origin_is_allowed_exactly():
+    hosts = build_allowed_hosts({"ALLOWED_HOSTS": "api.example.com"})
+    origins = build_allowed_origins(
+        hosts,
+        "https://pr-134-ly35--final-production.amplify.app/",
+    )
+
+    assert "https://pr-134-ly35--final-production.amplify.app" in origins
+    assert "https://pr-134-ly35--final-production.amplify.app/" not in origins
+    assert origins.count("https://pr-134-ly35--final-production.amplify.app") == 1
