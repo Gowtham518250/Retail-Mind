@@ -76,7 +76,7 @@ def transcribe_with_sarvam(
         if len(terms) >= 50:
             break
     normalized_mode = str(mode or "transcribe").strip().lower()
-    if normalized_mode not in {"transcribe", "translate"}:
+    if normalized_mode not in {"transcribe", "translate", "verbatim", "translit", "codemix"}:
         raise SarvamSpeechError(400, "Unsupported Sarvam speech mode")
     data = {
         "model": SARVAM_STT_MODEL,
