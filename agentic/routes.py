@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import os
 import uuid
+import time
+import logging
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -525,15 +527,20 @@ async def agent_voice(
     db: Session = Depends(get_db),
 ):
     """Transcribe a short owner voice request using the existing Sarvam adapter."""
+    route_started = time.perf_counter()
+    access_started = route_started
     shop_id = resolve_shop_id(current_user)
     snapshot = _require_agent_access(db, shop_id, "voice")
+    access_ms = (time.perf_counter() - access_started) * 1000.0
     try:
         conversation_id = _parse_conversation_id(conversation_id)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    upload_started = time.perf_counter()
     payload, filename, content_type, _duration_ms = await read_validated_audio_upload(
         audio, max_bytes=_MAX_AUDIO_BYTES, default_filename="owner-voice.wav"
     )
+    upload_ms = (time.perf_counter() - upload_started) * 1000.0
 
     try:
         if request is not None and os.getenv("SARVAM_API_KEY"):
@@ -544,6 +551,7 @@ async def agent_voice(
         from inventory import _ASR_NO_SPEECH_MESSAGE
         from voice_asr_guard import assess_transcription
 
+        asr_started = time.perf_counter()
         transcription = await run_in_threadpool(
             transcribe_with_sarvam,
             audio_bytes=payload,
@@ -552,10 +560,18 @@ async def agent_voice(
             language_code=language_code,
             keyterms=[],
         )
+        asr_ms = (time.perf_counter() - asr_started) * 1000.0
     except SarvamSpeechError as exc:
         if getattr(exc, "is_no_speech", False):
             raise HTTPException(status_code=422, detail=_ASR_NO_SPEECH_MESSAGE) from exc
         status = _safe_provider_status(exc.status_code)
+        logging.getLogger(__name__).warning(
+            "AGENT_VOICE_TIMING stage=asr_failed access_ms=%.1f upload_ms=%.1f total_ms=%.1f provider_status=%s",
+            access_ms,
+            upload_ms,
+            (time.perf_counter() - route_started) * 1000.0,
+            exc.status_code,
+        )
         raise HTTPException(status_code=status, detail="Voice transcription is temporarily unavailable.") from exc
 
     transcript = str(transcription.get("transcript") or "").strip()
@@ -569,15 +585,40 @@ async def agent_voice(
         effective_language = detected_language
     # Sarvam was already marked as started above; if this call succeeds,
     # any subsequent Groq call is within the same billable request.
-    result = await run_chat_turn(
-        db,
-        shop_id=shop_id,
-        message=transcript,
-        conversation_id=conversation_id,
-        language_code=effective_language,
-        allow_actions=snapshot["access"]["actions_enabled"],
-        platform_enabled=(snapshot.get("platform") or {}).get("master_enabled"),
-        source_channel="voice",
+    agent_started = time.perf_counter()
+    try:
+        result = await run_chat_turn(
+            db,
+            shop_id=shop_id,
+            message=transcript,
+            conversation_id=conversation_id,
+            language_code=effective_language,
+            allow_actions=snapshot["access"]["actions_enabled"],
+            platform_enabled=(snapshot.get("platform") or {}).get("master_enabled"),
+            source_channel="voice",
+        )
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            "AGENT_VOICE_TIMING stage=agent_failed access_ms=%.1f upload_ms=%.1f asr_ms=%.1f agent_ms=%.1f total_ms=%.1f exception=%s",
+            access_ms,
+            upload_ms,
+            asr_ms,
+            (time.perf_counter() - agent_started) * 1000.0,
+            (time.perf_counter() - route_started) * 1000.0,
+            type(exc).__name__,
+        )
+        raise
+    agent_ms = (time.perf_counter() - agent_started) * 1000.0
+    logging.getLogger(__name__).info(
+        "AGENT_VOICE_TIMING access_ms=%.1f upload_ms=%.1f asr_ms=%.1f agent_ms=%.1f total_ms=%.1f provider=%s model=%s language=%s",
+        access_ms,
+        upload_ms,
+        asr_ms,
+        agent_ms,
+        (time.perf_counter() - route_started) * 1000.0,
+        transcription.get("provider"),
+        transcription.get("model"),
+        detected_language or "unknown",
     )
     result["transcription"] = {
         "transcript": transcript,
@@ -595,9 +636,13 @@ async def agent_speech(
     db: Session = Depends(get_db),
 ):
     """Synthesize a bounded assistant response as a WAV stream."""
+    route_started = time.perf_counter()
+    access_started = route_started
     _require_agent_access(db, resolve_shop_id(current_user), "voice")
+    access_ms = (time.perf_counter() - access_started) * 1000.0
     if request is not None and os.getenv("SARVAM_API_KEY"):
         request.state.ai_provider_started = True
+    synthesis_started = time.perf_counter()
     try:
         result = await run_in_threadpool(
             synthesize_with_sarvam,
@@ -608,8 +653,26 @@ async def agent_speech(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except SarvamTTSError as exc:
         status = _safe_provider_status(exc.status_code)
+        logging.getLogger(__name__).warning(
+            "AGENT_SPEECH_TIMING stage=provider_failed access_ms=%.1f synthesis_ms=%.1f total_ms=%.1f provider_status=%s",
+            access_ms,
+            (time.perf_counter() - synthesis_started) * 1000.0,
+            (time.perf_counter() - route_started) * 1000.0,
+            exc.status_code,
+        )
         raise HTTPException(status_code=status, detail="Speech synthesis is temporarily unavailable.") from exc
 
+    synthesis_ms = (time.perf_counter() - synthesis_started) * 1000.0
+    logging.getLogger(__name__).info(
+        "AGENT_SPEECH_TIMING access_ms=%.1f synthesis_ms=%.1f total_ms=%.1f model=%s language=%s text_chars=%s audio_bytes=%s",
+        access_ms,
+        synthesis_ms,
+        (time.perf_counter() - route_started) * 1000.0,
+        result.get("model"),
+        result.get("language_code"),
+        len(data.text),
+        len(result.get("audio_bytes") or b""),
+    )
     return Response(
         content=result["audio_bytes"],
         media_type=result["content_type"],

@@ -45,6 +45,30 @@ def clean_speech_text(value: str) -> str:
     return re.sub(r"\s+", " ", text).strip()[:MAX_TTS_TEXT_CHARS]
 
 
+def _resolve_tts_model_and_speaker(
+    model_setting: str | None = None,
+    speaker_setting: str | None = None,
+) -> tuple[str, str]:
+    """Choose a fast default while preserving explicitly configured legacy voices."""
+    configured_model = str(model_setting or "").strip()
+    configured_speaker = str(speaker_setting or "").strip().lower()
+
+    if configured_model:
+        model = configured_model
+    elif configured_speaker:
+        # Before the Flash default, configured speaker IDs were used with v3.
+        # Preserve that deployment contract unless a model is explicitly set.
+        model = "bulbul:v3"
+    else:
+        model = "bulbul:v4-flash"
+
+    if configured_speaker:
+        speaker = configured_speaker
+    else:
+        speaker = "shubh" if model == "bulbul:v3" else "shubh_enhi_ads"
+    return model, speaker
+
+
 def synthesize_with_sarvam(*, text: str, language_code: str = "en", api_key: str | None = None) -> dict[str, Any]:
     key = (api_key or os.getenv("SARVAM_API_KEY") or "").strip()
     if not key:
@@ -53,8 +77,10 @@ def synthesize_with_sarvam(*, text: str, language_code: str = "en", api_key: str
     if not cleaned:
         raise ValueError("There is no text to speak.")
     language = sarvam_tts_language_code(language_code)
-    model = (os.getenv("SARVAM_TTS_MODEL") or "bulbul:v3").strip()
-    speaker = (os.getenv("SARVAM_TTS_SPEAKER") or "shubh").strip().lower()
+    model, speaker = _resolve_tts_model_and_speaker(
+        os.getenv("SARVAM_TTS_MODEL"),
+        os.getenv("SARVAM_TTS_SPEAKER"),
+    )
     if model not in {"bulbul:v3", "bulbul:v4-flash"}:
         raise ValueError("Unsupported Sarvam TTS model configuration.")
     if not re.fullmatch(r"[a-z0-9_]{2,64}", speaker):

@@ -115,3 +115,71 @@ def test_agent_does_not_retry_fallback_for_authentication_failure(monkeypatch):
         }))
     assert exc_info.value.status_code == 503
     assert requested == ["openai/gpt-oss-120b"]
+
+
+def test_agent_voice_uses_low_latency_model_by_default(monkeypatch):
+    requested_models = []
+
+    class _FakeAsyncGroq:
+        def __init__(self, **_kwargs):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        async def _create(self, **kwargs):
+            requested_models.append(kwargs["model"])
+            return SimpleNamespace(choices=[SimpleNamespace(
+                message=SimpleNamespace(content="Voice response", tool_calls=[])
+            )])
+
+        async def close(self):
+            return None
+
+    monkeypatch.setattr(graph_module, "AsyncGroq", _FakeAsyncGroq)
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    monkeypatch.delenv("RETAIL_MIND_AGENT_VOICE_MODEL", raising=False)
+    monkeypatch.delenv("RETAIL_MIND_AGENT_VOICE_FALLBACK_MODEL", raising=False)
+    monkeypatch.delenv("RETAIL_MIND_AGENT_MODEL", raising=False)
+    monkeypatch.delenv("RETAIL_MIND_AGENT_FALLBACK_MODEL", raising=False)
+
+    result = asyncio.run(graph_module._call_model({
+        "messages": [{"role": "user", "content": "Hello"}],
+        "tool_definitions": [],
+        "tool_rounds": 0,
+        "tool_outputs": [],
+        "context": {"language_code": "te", "source_channel": "voice"},
+    }))
+
+    assert requested_models == ["openai/gpt-oss-20b"]
+    assert result["final_answer"] == "Voice response"
+
+
+def test_text_agent_keeps_quality_model_default(monkeypatch):
+    requested_models = []
+
+    class _FakeAsyncGroq:
+        def __init__(self, **_kwargs):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        async def _create(self, **kwargs):
+            requested_models.append(kwargs["model"])
+            return SimpleNamespace(choices=[SimpleNamespace(
+                message=SimpleNamespace(content="Text response", tool_calls=[])
+            )])
+
+        async def close(self):
+            return None
+
+    monkeypatch.setattr(graph_module, "AsyncGroq", _FakeAsyncGroq)
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    monkeypatch.delenv("RETAIL_MIND_AGENT_MODEL", raising=False)
+    monkeypatch.delenv("RETAIL_MIND_AGENT_FALLBACK_MODEL", raising=False)
+
+    result = asyncio.run(graph_module._call_model({
+        "messages": [{"role": "user", "content": "Hello"}],
+        "tool_definitions": [],
+        "tool_rounds": 0,
+        "tool_outputs": [],
+        "context": {"language_code": "en", "source_channel": "text"},
+    }))
+
+    assert requested_models == ["openai/gpt-oss-120b"]
+    assert result["final_answer"] == "Text response"
