@@ -186,7 +186,7 @@ def _run_audio(monkeypatch, whisper_json, verifier_text=None):
         calls["modes"].append(mode)
         transcript = (
             verifier_text
-            if mode == "verbatim" and verifier_text is not None
+            if mode == "transcribe" and verifier_text is not None
             else whisper_json.get("text", "")
         )
         return {
@@ -231,7 +231,7 @@ def test_silent_recording_does_not_call_the_parser(monkeypatch):
 
 def test_real_recording_passes_after_two_saaras_modes_agree(monkeypatch):
     result, calls = _run_audio(monkeypatch, payload(seg("2 kg rice 50")))
-    assert calls["modes"] == ["codemix", "verbatim"]
+    assert calls["modes"] == ["codemix", "transcribe"]
     assert calls["parse"] == 1
     assert result["transcript"] == "2 kg rice 50"
     assert result["speech_quality"]["accepted"] is True
@@ -251,7 +251,7 @@ def test_asr_numeric_disagreement_stops_before_the_bill_parser(monkeypatch):
         payload(seg("2 kg rice 50")),
         verifier_text="3 kg rice 50",
     )
-    assert calls["modes"] == ["codemix", "verbatim"]
+    assert calls["modes"] == ["codemix", "transcribe"]
     assert calls["parse"] == 0
     assert result["success"] is False
     assert result["items"] == []
