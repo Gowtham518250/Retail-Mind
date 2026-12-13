@@ -6046,8 +6046,8 @@ async def parse_voice_billing_audio(
 
     # Accuracy-first, two-pass Saaras verification. Saaras v4 codemix preserves
     # Telugu-English utterances; standard transcribe produces a second, number-
-    # normalized rendering of the same audio. We compare numeric evidence and language
-    # extraction. If the checks disagree or verification fails, fail closed.
+    # normalized rendering of the same audio. Compare numeric evidence and detected
+    # language before extraction. If the checks disagree or verification fails, fail closed.
     def _raise_sarvam_failure(exc: Exception, stage: str) -> None:
         status_code = exc.status_code if isinstance(exc, SarvamSpeechError) else None
         logging.warning(
