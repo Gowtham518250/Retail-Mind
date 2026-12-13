@@ -373,8 +373,11 @@ def create_shop_profile(data: dict, user_id: int = Depends(check_current_user), 
                 "created_at": profile.created_at
             }
         }
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception:
+        logging.getLogger(__name__).exception("Shop management request failed")
+        raise HTTPException(status_code=500, detail="Unable to complete the shop request. Please try again.")
 
 
 @router.get("/profile")
@@ -435,9 +438,10 @@ def update_profile(data: dict, request: Request, user_id: int = Depends(check_cu
             "profile": payload,
             "settings": _settings_payload(settings),
         }
-    except ValueError as e:
+    except ValueError:
         db.rollback()
-        raise HTTPException(status_code=400, detail=str(e))
+        logging.getLogger(__name__).warning("Invalid shop profile update payload", exc_info=True)
+        raise HTTPException(status_code=400, detail="Invalid shop profile data.")
     except Exception as e:
         db.rollback()
         logging.getLogger(__name__).exception('Failed to persist shop profile')
@@ -457,8 +461,11 @@ def delete_profile(user_id: int = Depends(check_current_user), db: Session = Dep
             "status": "success",
             "message": "Shop profile and settings deleted successfully"
         }
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception:
+        logging.getLogger(__name__).exception("Shop management request failed")
+        raise HTTPException(status_code=500, detail="Unable to complete the shop request. Please try again.")
 
 
 @router.put("/settings")
@@ -473,8 +480,11 @@ def update_settings(data: dict, user_id: int = Depends(check_current_user), db: 
             "status": "success",
             "message": "Shop settings updated successfully"
         }
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception:
+        logging.getLogger(__name__).exception("Shop management request failed")
+        raise HTTPException(status_code=500, detail="Unable to complete the shop request. Please try again.")
 
 
 @router.post("/upload-logo")
@@ -622,8 +632,11 @@ def get_business_hours(user_id: int = Depends(check_current_user), db: Session =
             "business_hours": hours,
             "timezone": settings.timezone
         }
-    except Exception as e:
-        raise HTTPException(status_code=404, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception:
+        logging.getLogger(__name__).exception("Shop settings request failed")
+        raise HTTPException(status_code=500, detail="Unable to load the requested shop settings. Please try again.")
 
 
 @router.get("/tax-config")
@@ -644,8 +657,11 @@ def get_tax_config(user_id: int = Depends(check_current_user), db: Session = Dep
                 "flat_tax_percentage": settings.flat_tax_percentage
             }
         }
-    except Exception as e:
-        raise HTTPException(status_code=404, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception:
+        logging.getLogger(__name__).exception("Shop settings request failed")
+        raise HTTPException(status_code=500, detail="Unable to load the requested shop settings. Please try again.")
 
 
 
@@ -781,8 +797,11 @@ def get_publish_status(user_id: int = Depends(check_current_user), db: Session =
     try:
         profile = ShopService.get_shop_profile(db, user_id)
         return {"is_published": profile.is_online_store_enabled or False}
-    except Exception as e:
-        raise HTTPException(status_code=404, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception:
+        logging.getLogger(__name__).exception("Shop settings request failed")
+        raise HTTPException(status_code=500, detail="Unable to load the requested shop settings. Please try again.")
 
 
 @router.put("/publish-status")
@@ -808,8 +827,11 @@ def set_publish_status(data: dict, user_id: int = Depends(check_current_user), d
             "is_published": is_published, 
             "timestamp": datetime.now().isoformat()
         }
-    except Exception as e:
-        raise HTTPException(status_code=404, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception:
+        logging.getLogger(__name__).exception("Shop settings request failed")
+        raise HTTPException(status_code=500, detail="Unable to load the requested shop settings. Please try again.")
 
 
 @router.post("/publish-marketplace")
@@ -838,8 +860,11 @@ def publish_marketplace(data: dict, user_id: int = Depends(check_current_user), 
             "marketplace_url": f"https://shop.retailmind.com/{slug}",
             "published_at": datetime.now().isoformat()
         }
-    except Exception as e:
-        raise HTTPException(status_code=404, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception:
+        logging.getLogger(__name__).exception("Shop settings request failed")
+        raise HTTPException(status_code=500, detail="Unable to load the requested shop settings. Please try again.")
 
 
 @router.delete("/publish-marketplace")
@@ -858,7 +883,10 @@ def unpublish_marketplace(user_id: int = Depends(check_current_user), db: Sessio
             "success": True,
             "message": "Your shop is no longer visible to customers."
         }
-    except Exception as e:
-        raise HTTPException(status_code=404, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception:
+        logging.getLogger(__name__).exception("Shop settings request failed")
+        raise HTTPException(status_code=500, detail="Unable to load the requested shop settings. Please try again.")
 
 
