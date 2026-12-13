@@ -117,7 +117,7 @@ def test_agent_does_not_retry_fallback_for_authentication_failure(monkeypatch):
     assert requested == ["openai/gpt-oss-120b"]
 
 
-def test_agent_voice_uses_low_latency_model_by_default(monkeypatch):
+def test_agent_voice_uses_quality_model_by_default(monkeypatch):
     requested_models = []
 
     class _FakeAsyncGroq:
