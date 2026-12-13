@@ -99,7 +99,8 @@ def create_delivery(req: DeliveryCreateReq, db: Session = Depends(get_db), curre
 
 @router.get("/delivery/today")
 def get_today_deliveries(db: Session = Depends(get_db), current_user: int = Depends(check_current_user)):
-    return {"deliveries": DeliveryService.get_today_deliveries(db, shop_id=current_user)}
+    profile = _shop_profile_for_owner(db, current_user)
+    return {"deliveries": DeliveryService.get_today_deliveries(db, shop_id=profile.id)}
 
 @router.post("/delivery/{delivery_id}/update-status")
 def update_delivery(delivery_id: int, status: str = Body(embed=True), notes: Optional[str] = Body(default=None, embed=True), current_user: int = Depends(check_current_user), db: Session = Depends(get_db)):
@@ -164,10 +165,8 @@ def get_today_occasions(db: Session = Depends(get_db), current_user: int = Depen
 # ==========================================
 @router.get("/collections/today-summary")
 def get_upi_summary(db: Session = Depends(get_db), current_user: int = Depends(check_current_user)):
-    try:
-        return UpiLedgerService.get_today_upi_summary(db, shop_id=current_user)
-    except Exception as e:
-        return {"today_upi_total": 0.0, "pending_transactions": 0, "confirmed_transactions": 0, "unmatched_count": 0, "error": str(e)}
+    profile = _shop_profile_for_owner(db, current_user)
+    return UpiLedgerService.get_today_upi_summary(db, shop_id=profile.id)
 
 # ==========================================
 # 7. SAVED BILL TEMPLATES (FEATURE 9)
@@ -755,7 +754,8 @@ from decimal import Decimal
 from fastapi import Header
 from sqlalchemy.exc import IntegrityError
 from sync_helpers import (
-    ItemKeyer, MAX_CHUNK_ITEMS, MAX_SYNC_ITEMS, canonical_checksum, clean_key, to_decimal,
+    ItemKeyer, MAX_CHUNK_ITEMS, MAX_SYNC_ITEMS, canonical_checksum, clean_key,
+    fingerprint, to_decimal,
 )
 
 _MONEY = Decimal("0.01")
