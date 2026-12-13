@@ -121,13 +121,12 @@ Do not include customer names, phone numbers, payment data, or other private con
 
 ## Accuracy-first Saaras verification
 
-The voice-billing audio endpoint now calls Saaras v4 sequentially in `codemix`
-and `transcribe` modes. The code-mixed transcript is the extraction source;
-the number-normalized standard transcription is used as a consistency check. Before extraction, the service
+Voice billing, owner assistant voice and AI Query voice now call Saaras v4 sequentially in `codemix`
+and standard `transcribe` modes. For billing, the code-mixed transcript is the extraction source and the number-normalized standard transcription is used as a consistency check. Agent and AI Query voice requests apply the same gate before agent reasoning or query execution. Before extraction, the service
 compares the two detected language codes and normalized numeric evidence using
 the existing multilingual number vocabulary. A language or number disagreement,
 or a failed verification call, stops the request and returns a clarification
-instead of creating a bill draft.
+instead of creating a bill draft or running an assistant/query action.
 
 The two modes are outputs from the same Saaras model, not independent ASR
 providers. Agreement is not an acoustic confidence score and does not prove that
