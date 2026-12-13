@@ -148,7 +148,7 @@ def test_agent_voice_uses_quality_model_by_default(monkeypatch):
         "context": {"language_code": "te", "source_channel": "voice"},
     }))
 
-    assert requested_models == ["openai/gpt-oss-20b"]
+    assert requested_models == ["openai/gpt-oss-120b"]
     assert result["final_answer"] == "Voice response"
 
 
