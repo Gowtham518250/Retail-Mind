@@ -548,7 +548,7 @@ async def agent_voice(
         # Do not bias the speech recognizer with this shop's product catalog.
         # The follow-on chat/voice-billing AI must first understand what the
         # owner actually said; inventory lookup belongs after extraction.
-        from inventory import _ASR_NO_SPEECH_MESSAGE
+        from inventory import _ASR_NO_SPEECH_MESSAGE, _voice_billing_asr_numeric_signature
         from voice_asr_guard import assess_transcription
 
         asr_started = time.perf_counter()
@@ -562,6 +562,50 @@ async def agent_voice(
             mode="codemix",
         )
         asr_ms = (time.perf_counter() - asr_started) * 1000.0
+
+        primary_transcript = str(transcription.get("transcript") or "").strip()
+        verdict = assess_transcription({"text": primary_transcript}, catalog_names=[])
+        if not verdict.accepted:
+            raise HTTPException(status_code=422, detail=_ASR_NO_SPEECH_MESSAGE)
+
+        verification_started = time.perf_counter()
+        verification = await run_in_threadpool(
+            transcribe_with_sarvam,
+            audio_bytes=payload,
+            filename=filename[:120],
+            content_type=content_type,
+            language_code=language_code,
+            keyterms=[],
+            mode="transcribe",
+        )
+        verification_ms = (time.perf_counter() - verification_started) * 1000.0
+        verification_verdict = assess_transcription(
+            {"text": str(verification.get("transcript") or "")},
+            catalog_names=[],
+        )
+        if not verification_verdict.accepted:
+            raise HTTPException(
+                status_code=422,
+                detail="The second speech check could not verify this recording. Please record it again clearly.",
+            )
+
+        detected_language = app_language_code(transcription.get("language_code")) or ""
+        verification_language = app_language_code(verification.get("language_code")) or ""
+        language_agreed = detected_language == verification_language
+        primary_numbers = _voice_billing_asr_numeric_signature(verdict.text)
+        verification_numbers = _voice_billing_asr_numeric_signature(verification_verdict.text)
+        numbers_agreed = primary_numbers == verification_numbers
+        if not language_agreed or not numbers_agreed:
+            logging.getLogger(__name__).warning(
+                "AGENT_VOICE_ASR_DISAGREEMENT language_agreed=%s numbers_agreed=%s",
+                language_agreed,
+                numbers_agreed,
+            )
+            raise HTTPException(
+                status_code=422,
+                detail="The two speech checks disagreed about the spoken language or numbers. Please record the request again clearly.",
+            )
+        transcript = verdict.text
     except SarvamSpeechError as exc:
         if getattr(exc, "is_no_speech", False):
             raise HTTPException(status_code=422, detail=_ASR_NO_SPEECH_MESSAGE) from exc
@@ -575,12 +619,7 @@ async def agent_voice(
         )
         raise HTTPException(status_code=status, detail="Voice transcription is temporarily unavailable.") from exc
 
-    transcript = str(transcription.get("transcript") or "").strip()
-    verdict = assess_transcription({"text": transcript}, catalog_names=[])
-    if not verdict.accepted:
-        raise HTTPException(status_code=422, detail=_ASR_NO_SPEECH_MESSAGE)
-    transcript = verdict.text
-    detected_language = app_language_code(transcription.get("language_code")) or language_code
+    detected_language = detected_language or language_code
     effective_language = language_code
     if language_code.strip().lower() in {"", "auto", "und"} and detected_language:
         effective_language = detected_language
@@ -611,10 +650,11 @@ async def agent_voice(
         raise
     agent_ms = (time.perf_counter() - agent_started) * 1000.0
     logging.getLogger(__name__).info(
-        "AGENT_VOICE_TIMING access_ms=%.1f upload_ms=%.1f asr_ms=%.1f agent_ms=%.1f total_ms=%.1f provider=%s model=%s language=%s",
+        "AGENT_VOICE_TIMING access_ms=%.1f upload_ms=%.1f asr_ms=%.1f verification_ms=%.1f agent_ms=%.1f total_ms=%.1f provider=%s model=%s language=%s",
         access_ms,
         upload_ms,
         asr_ms,
+        verification_ms,
         agent_ms,
         (time.perf_counter() - route_started) * 1000.0,
         transcription.get("provider"),
@@ -625,6 +665,13 @@ async def agent_voice(
         "transcript": transcript,
         "language_code": detected_language,
         "provider": "Sarvam AI",
+        "verification_model": verification.get("model"),
+        "accuracy_verification": {
+            "status": "matched",
+            "modes": ["codemix", "transcribe"],
+            "numeric_evidence_present": bool(primary_numbers),
+            "language_agreed": language_agreed,
+        },
     }
     return result
 
