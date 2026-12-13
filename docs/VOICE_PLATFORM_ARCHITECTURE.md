@@ -40,7 +40,7 @@ flowchart TD
 ### 2. Speech recognition and verification
 
 - Saaras v4 `codemix` is the primary transcript format for code-mixed speech.
-- The original audio is then sent to Saaras v4 `verbatim`. The backend does not inject the shop catalogue as ASR keyterms: this avoids biasing the recognizer toward a product that the speaker did not say.
+- The original audio is then sent to Saaras v4 `transcribe`. Standard transcription normalizes spoken numbers, making the numeric comparison less sensitive to word-versus-digit formatting. The backend does not inject the shop catalogue as ASR keyterms: this avoids biasing the recognizer toward a product that the speaker did not say.
 - Both outputs pass the existing text-level guard for empty speech, known silence hallucinations, repetition loops, and prompt echoes.
 - A deterministic number parser normalizes supported spoken number forms (including Telugu number words and common ASR variants) to decimal evidence.
 - If the recognized language differs, or the number evidence differs, the backend returns `needs_clarification=true` and **does not call the bill extractor**.
