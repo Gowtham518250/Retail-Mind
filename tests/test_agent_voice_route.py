@@ -30,11 +30,11 @@ def test_agent_voice_uses_catalog_blind_asr_and_preserves_detected_language(monk
         },
     )
 
-    captured = {}
+    captured = {"asr_calls": []}
 
     async def fake_run_in_threadpool(function, **kwargs):
         captured["transcriber"] = function
-        captured["transcribe_kwargs"] = kwargs
+        captured["asr_calls"].append(kwargs)
         return {
             "transcript": "ఒక సబ్బు 30",
             "language_code": "te-IN",
@@ -73,8 +73,8 @@ def test_agent_voice_uses_catalog_blind_asr_and_preserves_detected_language(monk
     ))
 
     assert captured["transcriber"] is routes_module.transcribe_with_sarvam
-    assert captured["transcribe_kwargs"]["keyterms"] == []
-    assert captured["transcribe_kwargs"]["mode"] == "codemix"
+    assert [item["mode"] for item in captured["asr_calls"]] == ["codemix", "transcribe"]
+    assert all(item["keyterms"] == [] for item in captured["asr_calls"])
     assert captured["assessment_catalog_names"] == []
     assert captured["chat"] == {
         "shop_id": 42,
@@ -85,6 +85,8 @@ def test_agent_voice_uses_catalog_blind_asr_and_preserves_detected_language(monk
     }
     assert result["transcription"]["transcript"] == "ఒక సబ్బు 30"
     assert result["transcription"]["provider"] == "Sarvam AI"
+    assert result["transcription"]["accuracy_verification"]["status"] == "matched"
+    assert result["transcription"]["accuracy_verification"]["modes"] == ["codemix", "transcribe"]
 
 
 @pytest.mark.parametrize(
