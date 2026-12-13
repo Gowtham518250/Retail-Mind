@@ -23,3 +23,11 @@ new_testing.py
 test_*.py
 *_test.py
 *_probe.py
+
+# Local scratch, migration, and simulation scripts (not runtime dependencies)
+fix_*.py
+*_fix.py
+reinit_db.py
+cleanup_database.py
+flutter_flow_sim.py
+CREDENTIALS_CLEANUP_DONE.txt

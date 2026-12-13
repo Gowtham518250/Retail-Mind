@@ -443,7 +443,8 @@ async def sync_invoice_production_safe(
                 "offline_id": payload.offline_id,
             }
         
-        raise HTTPException(status_code=409, detail=f"Database conflict: {str(e)}")
+        logging.getLogger(__name__).exception("Invoice idempotency conflict")
+        raise HTTPException(status_code=409, detail="Invoice conflicts with an existing record. Please review and retry.")
         
     except Exception as e:
         db.rollback()
