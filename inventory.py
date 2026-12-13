@@ -6180,7 +6180,6 @@ async def parse_voice_billing_audio(
     })
     parsed["timing_ms"] = parse_timing
 
-    modes_attempted = ["transcribe"]
     estimated_cost_inr, cost_status = _voice_billing_estimated_sarvam_cost(
         audio_duration_ms=audio_duration_ms,
         modes_attempted=modes_attempted,
