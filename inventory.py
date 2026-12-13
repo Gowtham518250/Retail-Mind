@@ -6094,10 +6094,7 @@ async def parse_voice_billing_audio(
         )
 
     verification_language = app_language_code(verification.get("language_code")) or ""
-    language_agreed = not (
-        detected_language and verification_language
-        and detected_language != verification_language
-    )
+    language_agreed = detected_language == verification_language
     primary_numbers = _voice_billing_asr_numeric_signature(transcript)
     verification_numbers = _voice_billing_asr_numeric_signature(verification_verdict.text)
     numbers_agreed = primary_numbers == verification_numbers
