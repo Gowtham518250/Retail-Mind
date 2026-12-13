@@ -6171,9 +6171,11 @@ async def parse_voice_billing_audio(
     )
     parsed["transcript"] = transcript
     parse_timing = parsed.get("timing_ms") if isinstance(parsed.get("timing_ms"), dict) else {}
+    modes_attempted = ["codemix", "verbatim"]
     parse_timing.update({
         "speech_recognition": round(asr_ms, 1),
-        "speech_translation": round(speech_translation_ms, 1),
+        "speech_translation": 0.0,
+        "speech_verification": round(verification_ms, 1),
         "audio_endpoint_total": round((time.perf_counter() - audio_started) * 1000.0, 1),
     })
     parsed["timing_ms"] = parse_timing
