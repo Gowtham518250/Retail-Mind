@@ -245,6 +245,24 @@ def test_asr_numeric_signature_accepts_digit_and_telugu_word_equivalence():
     assert first == second
 
 
+def test_asr_numeric_signature_preserves_order_and_repeated_values():
+    first = inventory_module._voice_billing_asr_numeric_signature("2 kg rice 50 and 1 kg dal 50")
+    swapped = inventory_module._voice_billing_asr_numeric_signature("50 kg rice 2 and 1 kg dal 50")
+    repeated = inventory_module._voice_billing_asr_numeric_signature("2 kg rice 50 and 1 kg dal 30")
+    assert first == ("2", "50", "1", "50")
+    assert swapped != first
+    assert repeated != first
+
+
+def test_asr_numeric_signature_normalizes_compound_number_phrases():
+    assert inventory_module._voice_billing_asr_numeric_signature(
+        "twenty five kg rice two hundred fifty"
+    ) == ("25", "250")
+    assert inventory_module._voice_billing_asr_numeric_signature(
+        "two and a half kg rice fifty"
+    ) == ("2.5", "50")
+
+
 def test_asr_numeric_disagreement_stops_before_the_bill_parser(monkeypatch):
     result, calls = _run_audio(
         monkeypatch,
