@@ -4205,28 +4205,62 @@ def _transcribe_audio_with_sarvam(
             language_code=language_code,
             mode="codemix",
         )
+        verification = transcribe_with_sarvam(
+            audio_bytes=audio_bytes,
+            filename=filename,
+            content_type=content_type or "audio/wav",
+            language_code=language_code,
+            mode="transcribe",
+        )
     except SarvamSpeechError as exc:
         print(f"AI-query Sarvam transcription failed: status={exc.status_code or 'network'}")
         if exc.status_code == 504:
             raise HTTPException(status_code=504, detail="Speech recognition timed out. Try a shorter recording.") from exc
         if exc.status_code == 429:
             raise HTTPException(status_code=429, detail="Sarvam speech recognition is busy. Please retry.") from exc
-        if exc.status_code == 403:
+        if exc.status_code in (401, 403):
             raise HTTPException(status_code=503, detail="Sarvam rejected the API key. Check SARVAM_API_KEY on the backend.") from exc
         if exc.status_code == 422:
             raise HTTPException(status_code=422, detail=_ASR_NO_SPEECH_MESSAGE) from exc
-        raise HTTPException(status_code=502, detail="Sarvam could not transcribe this recording. Try a shorter, clearer recording.") from exc
+        raise HTTPException(status_code=502, detail="Sarvam could not verify this recording. Try a shorter, clearer recording.") from exc
     verdict = _assess_transcription({"text": payload["transcript"]})
     if not verdict.accepted:
         print(f"AI-query ASR rejected: reason={verdict.reason} dropped={verdict.dropped_segments}")
         raise HTTPException(status_code=422, detail=_ASR_NO_SPEECH_MESSAGE)
+    verification_verdict = _assess_transcription(
+        {"text": verification.get("transcript") or ""}
+    )
+    if not verification_verdict.accepted:
+        raise HTTPException(
+            status_code=422,
+            detail="The second speech check could not verify this recording. Please record it again clearly.",
+        )
+    primary_language = app_language_code(payload.get("language_code")) or ""
+    verification_language = app_language_code(verification.get("language_code")) or ""
+    language_agreed = primary_language == verification_language
+    from inventory import _voice_billing_asr_numeric_signature
+    primary_numbers = _voice_billing_asr_numeric_signature(verdict.text)
+    verification_numbers = _voice_billing_asr_numeric_signature(verification_verdict.text)
+    numbers_agreed = primary_numbers == verification_numbers
+    if not language_agreed or not numbers_agreed:
+        raise HTTPException(
+            status_code=422,
+            detail="The two speech checks disagreed about the spoken language or numbers. Please record the question again clearly.",
+        )
     if include_metadata:
         return {
             "transcript": verdict.text,
-            "detected_language": app_language_code(payload.get("language_code")),
+            "detected_language": primary_language or None,
             "speech_quality": verdict.public(),
             "asr_model": payload["model"],
+            "verification_model": verification.get("model"),
             "provider": payload["provider"],
+            "accuracy_verification": {
+                "status": "matched",
+                "modes": ["codemix", "transcribe"],
+                "numeric_evidence_present": bool(primary_numbers),
+                "language_agreed": language_agreed,
+            },
         }
     return verdict.text
 
