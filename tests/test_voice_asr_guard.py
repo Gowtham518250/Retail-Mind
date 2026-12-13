@@ -181,16 +181,22 @@ def _run_audio(monkeypatch, whisper_json, verifier_text=None):
         calls["parse"] += 1
         return {"success": True, "items": [], "needs_clarification": False}
 
-    monkeypatch.setattr(
-        inventory_module,
-        "transcribe_with_sarvam",
-        lambda **kwargs: {
-            "transcript": whisper_json.get("text", ""),
+    def fake_transcribe(**kwargs):
+        mode = kwargs.get("mode")
+        calls["modes"].append(mode)
+        transcript = (
+            verifier_text
+            if mode == "verbatim" and verifier_text is not None
+            else whisper_json.get("text", "")
+        )
+        return {
+            "transcript": transcript,
             "language_code": "te-IN",
             "model": "saaras:v4",
             "provider": "Sarvam AI",
-        },
-    )
+        }
+
+    monkeypatch.setattr(inventory_module, "transcribe_with_sarvam", fake_transcribe)
     monkeypatch.setattr(inventory_module, "parse_voice_billing", fake_parse)
     import wave
     wav_buffer = io.BytesIO()
