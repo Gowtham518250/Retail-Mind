@@ -254,6 +254,16 @@ def test_asr_numeric_signature_preserves_order_and_repeated_values():
     assert repeated != first
 
 
+def test_asr_numeric_signature_captures_currency_joined_prices():
+    prefixed = inventory_module._voice_billing_asr_numeric_signature("2 kg rice ₹50")
+    suffixed = inventory_module._voice_billing_asr_numeric_signature("2kg rice 50rs")
+    different_price = inventory_module._voice_billing_asr_numeric_signature("2 kg rice ₹70")
+    assert prefixed == ("2", "50")
+    assert suffixed == ("2", "50")
+    assert different_price == ("2", "70")
+    assert prefixed != different_price
+
+
 def test_asr_numeric_signature_normalizes_compound_number_phrases():
     assert inventory_module._voice_billing_asr_numeric_signature(
         "twenty five kg rice two hundred fifty"
