@@ -6045,8 +6045,8 @@ async def parse_voice_billing_audio(
             return exc, (time.perf_counter() - started) * 1000.0
 
     # Accuracy-first, two-pass Saaras verification. Saaras v4 codemix preserves
-    # Telugu-English utterances; verbatim provides a second rendering of the same
-    # audio. We compare numeric evidence and detected language before any LLM
+    # Telugu-English utterances; standard transcribe produces a second, number-
+    # normalized rendering of the same audio. We compare numeric evidence and language
     # extraction. If the checks disagree or verification fails, fail closed.
     def _raise_sarvam_failure(exc: Exception, stage: str) -> None:
         status_code = exc.status_code if isinstance(exc, SarvamSpeechError) else None
@@ -6080,9 +6080,9 @@ async def parse_voice_billing_audio(
     transcript = verdict.text
     detected_language = app_language_code(transcription.get("language_code")) or ""
 
-    verification, verification_ms = await _call_sarvam("verbatim")
+    verification, verification_ms = await _call_sarvam("transcribe")
     if isinstance(verification, Exception):
-        _raise_sarvam_failure(verification, "verbatim")
+        _raise_sarvam_failure(verification, "transcribe")
 
     verification_verdict = _assess_transcription(
         {"text": verification.get("transcript") or ""}, catalog_names=[]
@@ -6114,7 +6114,7 @@ async def parse_voice_billing_audio(
             "speech_verification": round(verification_ms, 1),
             "audio_endpoint_total": round((time.perf_counter() - audio_started) * 1000.0, 1),
         }
-        modes_attempted = ["codemix", "verbatim"]
+        modes_attempted = ["codemix", "transcribe"]
         estimated_cost_inr, cost_status = _voice_billing_estimated_sarvam_cost(
             audio_duration_ms=audio_duration_ms, modes_attempted=modes_attempted,
         )
@@ -6164,7 +6164,7 @@ async def parse_voice_billing_audio(
     )
     parsed["transcript"] = transcript
     parse_timing = parsed.get("timing_ms") if isinstance(parsed.get("timing_ms"), dict) else {}
-    modes_attempted = ["codemix", "verbatim"]
+    modes_attempted = ["codemix", "transcribe"]
     parse_timing.update({
         "speech_recognition": round(asr_ms, 1),
         "speech_translation": 0.0,
