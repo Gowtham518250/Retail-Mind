@@ -6044,74 +6044,116 @@ async def parse_voice_billing_audio(
         except Exception as exc:
             return exc, (time.perf_counter() - started) * 1000.0
 
-    # Exactly one Sarvam request per recording. Non-English translation uses
-    # the existing Groq text fallback after ASR; numbers remain grounded in the
-    # original-language transcript, not the translated text.
-    should_translate_audio = False
-    transcription, asr_ms = await _call_sarvam("transcribe")
-    sarvam_translation, speech_translation_ms = None, 0.0
+    # Accuracy-first, two-pass Saaras verification. Saaras v4 codemix preserves
+    # Telugu-English utterances; verbatim provides a second rendering of the same
+    # audio. We compare numeric evidence and detected language before any LLM
+    # extraction. If the checks disagree or verification fails, fail closed.
+    def _raise_sarvam_failure(exc: Exception, stage: str) -> None:
+        status_code = exc.status_code if isinstance(exc, SarvamSpeechError) else None
+        logging.warning(
+            "Sarvam voice billing %s failed: status=%s exception=%s",
+            stage, status_code or "network", type(exc).__name__,
+        )
+        if isinstance(exc, SarvamSpeechError) and exc.is_no_speech:
+            raise HTTPException(status_code=422, detail=_ASR_NO_SPEECH_MESSAGE) from exc
+        if status_code == 504:
+            raise HTTPException(status_code=504, detail="Speech recognition timed out. Please retry the recording.") from exc
+        if status_code == 429:
+            raise HTTPException(status_code=429, detail="Sarvam speech recognition is busy. Please retry.") from exc
+        if status_code in (401, 403):
+            raise HTTPException(status_code=503, detail="Sarvam rejected the backend API key. Check the server configuration.") from exc
+        if status_code == 400:
+            raise HTTPException(status_code=422, detail="The audio format or speech-recognition settings are not supported.") from exc
+        raise HTTPException(status_code=502, detail="Sarvam could not verify this recording. Please record it again.") from exc
 
+    transcription, asr_ms = await _call_sarvam("codemix")
     if isinstance(transcription, Exception):
-        exc = transcription
-        logging.warning(
-            "Sarvam voice billing transcription failed: status=%s",
-            exc.status_code if isinstance(exc, SarvamSpeechError) and exc.status_code else "network",
-        )
-        if isinstance(exc, SarvamSpeechError) and exc.status_code == 504:
-            raise HTTPException(status_code=504, detail="Speech recognition timed out. Please record a shorter phrase.")
-        if isinstance(exc, SarvamSpeechError) and exc.status_code == 429:
-            raise HTTPException(status_code=429, detail="Sarvam speech recognition is busy. Please retry.")
-        if isinstance(exc, SarvamSpeechError) and exc.status_code == 403:
-            raise HTTPException(status_code=503, detail="Sarvam rejected the API key. Check SARVAM_API_KEY on the backend.")
-        if isinstance(exc, SarvamSpeechError) and exc.status_code == 422:
-            raise HTTPException(status_code=422, detail=_ASR_NO_SPEECH_MESSAGE)
-        if isinstance(exc, SarvamSpeechError) and exc.status_code == 400:
-            raise HTTPException(status_code=422, detail="The audio format or speech-recognition settings are not supported.")
-        raise HTTPException(status_code=502, detail="Sarvam could not transcribe this recording. Please try again.")
-
-    if isinstance(sarvam_translation, Exception):
-        translation_error = sarvam_translation
-        logging.warning(
-            "Sarvam voice billing English translation unavailable: status=%s",
-            translation_error.status_code
-            if isinstance(translation_error, SarvamSpeechError) and translation_error.status_code
-            else "network",
-        )
-        sarvam_translation = None
-
-    detected_language = app_language_code(transcription.get("language_code")) or ""
-    translation_detected_language = (
-        app_language_code(sarvam_translation.get("language_code")) or ""
-        if isinstance(sarvam_translation, dict) else ""
-    )
-    if (
-        detected_language
-        and translation_detected_language
-        and detected_language != translation_detected_language
-    ):
-        # If Saaras reports different source languages for the two modes, do not
-        # pass a potentially unrelated English translation into the item LLM.
-        logging.warning(
-            "Sarvam voice billing modes disagreed on source language: transcribe=%s translate=%s",
-            detected_language, translation_detected_language,
-        )
-        sarvam_translation = None
-
-    sarvam_english_translation = (
-        _normalize_voice_transcript(sarvam_translation.get("transcript") or "")[:2400]
-        if isinstance(sarvam_translation, dict)
-        else ""
-    )
+        _raise_sarvam_failure(transcription, "codemix")
 
     verdict = _assess_transcription({"text": transcription["transcript"]}, catalog_names=[])
     if not verdict.accepted:
-        # Never log the transcript itself (customer speech); the reason code is enough.
         logging.info(
             "voice-billing ASR rejected: reason=%s kept=%s dropped=%s max_no_speech=%s",
             verdict.reason, verdict.kept_segments, verdict.dropped_segments, verdict.max_no_speech_prob,
         )
         raise HTTPException(status_code=422, detail=_ASR_NO_SPEECH_MESSAGE)
     transcript = verdict.text
+    detected_language = app_language_code(transcription.get("language_code")) or ""
+
+    verification, verification_ms = await _call_sarvam("verbatim")
+    if isinstance(verification, Exception):
+        _raise_sarvam_failure(verification, "verbatim")
+
+    verification_verdict = _assess_transcription(
+        {"text": verification.get("transcript") or ""}, catalog_names=[]
+    )
+    if not verification_verdict.accepted:
+        raise HTTPException(
+            status_code=422,
+            detail="The second speech check could not verify this recording. Please record it again clearly.",
+        )
+
+    verification_language = app_language_code(verification.get("language_code")) or ""
+    language_agreed = not (
+        detected_language and verification_language
+        and detected_language != verification_language
+    )
+    primary_numbers = _voice_billing_asr_numeric_signature(transcript)
+    verification_numbers = _voice_billing_asr_numeric_signature(verification_verdict.text)
+    numbers_agreed = primary_numbers == verification_numbers
+
+    if not language_agreed or not numbers_agreed:
+        clarification = (
+            "The two speech checks disagreed about the spoken language, quantity, or price. "
+            "Please record the items and amounts again clearly before preparing the bill."
+        )
+        logging.warning(
+            "VOICE_BILLING_ASR_DISAGREEMENT language_agreed=%s numbers_agreed=%s "
+            "primary_numeric_fields=%s verification_numeric_fields=%s",
+            language_agreed, numbers_agreed, len(primary_numbers), len(verification_numbers),
+        )
+        parse_timing = {
+            "speech_recognition": round(asr_ms, 1),
+            "speech_verification": round(verification_ms, 1),
+            "audio_endpoint_total": round((time.perf_counter() - audio_started) * 1000.0, 1),
+        }
+        modes_attempted = ["codemix", "verbatim"]
+        estimated_cost_inr, cost_status = _voice_billing_estimated_sarvam_cost(
+            audio_duration_ms=audio_duration_ms, modes_attempted=modes_attempted,
+        )
+        return {
+            "success": False,
+            "items": [],
+            "needs_clarification": True,
+            "clarification_question": clarification,
+            "message": clarification,
+            "transcript": transcript,
+            "timing_ms": parse_timing,
+            "usage_metrics": {
+                "audio_duration_ms": audio_duration_ms,
+                "audio_size_bytes": len(audio_bytes),
+                "sarvam_modes_attempted": modes_attempted,
+                "sarvam_api_call_count": len(modes_attempted),
+                "estimated_sarvam_cost_inr": estimated_cost_inr,
+                "cost_estimate_status": cost_status,
+            },
+            "transcription_provider": transcription.get("provider") or "Sarvam AI",
+            "transcription_model": transcription.get("model"),
+            "verification_model": verification.get("model"),
+            "detected_language": detected_language or verification_language or None,
+            "speech_quality": verdict.public(),
+            "accuracy_verification": {
+                "status": "disagreement",
+                "modes": modes_attempted,
+                "numeric_evidence_present": bool(primary_numbers or verification_numbers),
+                "language_agreed": language_agreed,
+            },
+        }
+
+    effective_language = language_code
+    if language_code in {"", "auto", "und"} and detected_language:
+        effective_language = detected_language
+    sarvam_english_translation = ""
 
     effective_language = language_code
     if language_code in {"", "auto", "und"} and detected_language:
