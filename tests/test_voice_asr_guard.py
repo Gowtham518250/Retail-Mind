@@ -278,23 +278,30 @@ def test_extractor_invented_item_is_not_added_to_the_bill(monkeypatch):
 
 # ---- AI Query voice path uses the same guard ---------------------------------
 
-def _query_transcribe(monkeypatch, response):
+def _query_transcribe(monkeypatch, response, verifier_text=None, calls=None):
     import query_retrival
 
     monkeypatch.setenv("SARVAM_API_KEY", "unit-test-key")
     text_value = getattr(response, "text", "")
     if isinstance(response, dict):
         text_value = response.get("text", "")
-    monkeypatch.setattr(
-        query_retrival,
-        "transcribe_with_sarvam",
-        lambda **kwargs: {
-            "transcript": text_value,
+
+    def fake_transcribe(**kwargs):
+        if calls is not None:
+            calls.append(kwargs.get("mode"))
+        transcript = (
+            verifier_text
+            if kwargs.get("mode") == "transcribe" and verifier_text is not None
+            else text_value
+        )
+        return {
+            "transcript": transcript,
             "language_code": "te-IN",
             "model": "saaras:v4",
             "provider": "Sarvam AI",
-        },
-    )
+        }
+
+    monkeypatch.setattr(query_retrival, "transcribe_with_sarvam", fake_transcribe)
     return query_retrival._transcribe_audio_with_sarvam(b"x", "q.wav", "audio/wav", "te")
 
 
@@ -314,6 +321,35 @@ def test_ai_query_voice_accepts_real_question_as_pydantic_like_object(monkeypatc
             return {"text": "yesterday sales", "duration": 2.0, "segments": [seg("yesterday sales")]}
 
     assert _query_transcribe(monkeypatch, Resp(text="yesterday sales")) == "yesterday sales"
+
+
+def test_ai_query_voice_requires_numeric_agreement_before_query_execution(monkeypatch):
+    from types import SimpleNamespace
+
+    calls = []
+    with pytest.raises(HTTPException) as exc:
+        _query_transcribe(
+            monkeypatch,
+            SimpleNamespace(text="show sales for 2 shops", duration=2.0),
+            verifier_text="show sales for 3 shops",
+            calls=calls,
+        )
+    assert exc.value.status_code == 422
+    assert calls == ["codemix", "transcribe"]
+
+
+def test_ai_query_voice_uses_code_mixed_then_number_normalized_modes(monkeypatch):
+    from types import SimpleNamespace
+
+    calls = []
+    transcript = _query_transcribe(
+        monkeypatch,
+        SimpleNamespace(text="రెండు కిలోల బియ్యం", duration=2.0),
+        verifier_text="2 kg rice",
+        calls=calls,
+    )
+    assert transcript == "రెండు కిలోల బియ్యం"
+    assert calls == ["codemix", "transcribe"]
 
 
 def test_shared_transcript_normalizer_preserves_indic_text_and_converts_unicode_digits():
