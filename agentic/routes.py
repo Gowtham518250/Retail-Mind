@@ -559,6 +559,7 @@ async def agent_voice(
             content_type=content_type,
             language_code=language_code,
             keyterms=[],
+            mode="codemix",
         )
         asr_ms = (time.perf_counter() - asr_started) * 1000.0
     except SarvamSpeechError as exc:
