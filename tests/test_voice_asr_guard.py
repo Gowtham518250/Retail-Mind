@@ -162,9 +162,9 @@ class _Db:
     def query(self, *a): return _EmptyQuery()
 
 
-def _run_audio(monkeypatch, whisper_json):
+def _run_audio(monkeypatch, whisper_json, verifier_text=None):
     monkeypatch.setenv("SARVAM_API_KEY", "unit-test-key")
-    calls = {"parse": 0}
+    calls = {"parse": 0, "modes": []}
 
     class FakeResponse:
         status_code = 200
