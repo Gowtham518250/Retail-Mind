@@ -1102,7 +1102,11 @@ async def cashfree_subscription_webhook(request: Request, db: Session = Depends(
     expected = base64.b64encode(
         hmac.new(secret.encode(), (timestamp + raw.decode("utf-8")).encode(), hashlib.sha256).digest()
     ).decode()
-    if not hmac.compare_digest(expected, signature):
+    try:
+        supplied_signature = signature.encode("ascii")
+    except UnicodeEncodeError:
+        raise HTTPException(status_code=401, detail="Invalid webhook signature.")
+    if not hmac.compare_digest(expected.encode("ascii"), supplied_signature):
         raise HTTPException(status_code=401, detail="Invalid webhook signature.")
     try:
         payload = json.loads(raw.decode("utf-8"))
