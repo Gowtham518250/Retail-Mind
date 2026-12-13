@@ -2,7 +2,7 @@
 
 ## Decision
 
-Voice checkout accuracy is more important than shaving a few seconds off a recording. Saaras v4 remains the speech provider. Voice billing uses two sequential renderings of the same recording:
+Voice checkout accuracy is more important than shaving a few seconds off a recording. Saaras v4 remains the speech provider. Voice billing, owner assistant voice and AI Query voice use two sequential renderings of the same recording:
 
 1. `codemix` is the primary transcript for Telugu-English and other code-mixed speech.
 2. `transcribe` is a standard, number-normalized verification rendering. The backend compares detected language and numeric evidence before it invokes extraction.
@@ -43,7 +43,7 @@ flowchart TD
 - The original audio is then sent to Saaras v4 `transcribe`. Standard transcription normalizes spoken numbers, making the numeric comparison less sensitive to word-versus-digit formatting. The backend does not inject the shop catalogue as ASR keyterms: this avoids biasing the recognizer toward a product that the speaker did not say.
 - Both outputs pass the existing text-level guard for empty speech, known silence hallucinations, repetition loops, and prompt echoes.
 - A deterministic number parser normalizes supported spoken number forms (including Telugu number words and common ASR variants) to decimal evidence.
-- If the recognized language differs, or the number evidence differs, the backend returns `needs_clarification=true` and **does not call the bill extractor**.
+- If the recognized language differs, or the number evidence differs, voice billing returns `needs_clarification=true` and **does not call the bill extractor**. Agent voice and AI Query return HTTP 422 clarification errors before the chat model or query-generation pipeline executes.
 - A provider error in the verification stage is fail-closed. There is no one-pass downgrade that would skip the second check.
 
 The Saaras REST response does not expose reliable word-level acoustic confidence values in this integration. A returned `language_probability` is a language-detection signal, not a confidence score for quantities, prices, or product names.
