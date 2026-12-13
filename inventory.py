@@ -5976,8 +5976,26 @@ def _voice_billing_asr_numeric_signature(value: str) -> tuple[str, ...]:
     )
     # The voice-billing normalizer already tokenizes whitespace while retaining
     # Unicode combining marks, including Telugu vowel signs; do not re-tokenize
-    # Indic words with Python's narrower Unicode word-character classes.
-    tokens = corrected.casefold().split()
+    # Indic words with Python's narrower Unicode word-character classes. Split
+    # numeric prefixes/suffixes from joined currency forms such as "₹50" and "50rs".
+    tokens: list[str] = []
+    for raw_token in corrected.casefold().split():
+        token = raw_token.lstrip("₹")
+        numeric_prefix = re.match(r"^(\\d+(?:[.,]\\d+)?)(.*)$", token)
+        if numeric_prefix:
+            tokens.append(numeric_prefix.group(1))
+            suffix = numeric_prefix.group(2)
+            if suffix:
+                tokens.append(suffix)
+            continue
+        numeric_suffix = re.match(r"^(.*?)(\\d+(?:[.,]\\d+)?)$", token)
+        if numeric_suffix:
+            prefix = numeric_suffix.group(1)
+            if prefix:
+                tokens.append(prefix)
+            tokens.append(numeric_suffix.group(2))
+            continue
+        tokens.append(token)
     conjunctions = {"and", "aur", "మరియు", "mariyu"}
     fraction_words = set(_VB_FRACTION_WORDS)
     numeric_groups: list[list[str]] = []
