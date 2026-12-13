@@ -6004,7 +6004,7 @@ async def parse_voice_billing_audio(
     user_id: int = Depends(check_current_user),
     db: Session = Depends(get_db),
 ):
-    """Transcribe with Saaras v4, cross-check English translation, then run the item LLM."""
+    """Verify Saaras v4 code-mixed speech before creating a guarded bill draft."""
     language_code = _voice_billing_supported_sarvam_language_code(language_code)
     if language_code is None:
         raise HTTPException(status_code=422, detail="Unsupported voice language code.")
@@ -6152,13 +6152,9 @@ async def parse_voice_billing_audio(
 
     effective_language = language_code
     if language_code in {"", "auto", "und"} and detected_language:
+        # Use Saaras' agreed detected locale when the UI requested automatic detection.
         effective_language = detected_language
     sarvam_english_translation = ""
-
-    effective_language = language_code
-    if language_code in {"", "auto", "und"} and detected_language:
-        # Use Sarvam's detected locale when the UI requested automatic detection.
-        effective_language = detected_language
 
     parsed = await parse_voice_billing(
         VoiceBillingParseRequest(
