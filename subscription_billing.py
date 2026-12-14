@@ -250,7 +250,7 @@ def _cashfree_payment_success_details(
             status_code=400,
             detail={
                 "code": "CASHFREE_PAYMENT_EVIDENCE_MISSING",
-                "message": "The payment webhook did not contain a payment ID and amount. Paid access was not changed.",
+                "message": "The payment webhook did not contain a payment ID, amount, and currency. Paid access was not changed.",
             },
         )
 
