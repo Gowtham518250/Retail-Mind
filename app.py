@@ -154,6 +154,36 @@ api = FastAPI(
     openapi_url="/openapi.json" if _API_DOCS_ENABLED else None,
 )
 
+def _subscription_guard_shop_id(payload: dict, db=None) -> int | None:
+    """Resolve the subscription tenant for an OWNER or WORKER access token.
+
+    OWNER subjects are their own shop IDs. WORKER subjects are user_details IDs
+    and must resolve to their linked owner shop before entitlement checks.
+    """
+    if payload.get("type") not in (None, "access"):
+        return None
+    role = str(payload.get("role") or "").strip().upper()
+    if role not in {"OWNER", "WORKER"}:
+        return None
+    try:
+        principal_id = int(payload.get("sub"))
+    except (TypeError, ValueError):
+        return 0
+    if principal_id <= 0:
+        return 0
+
+    if role == "OWNER":
+        return principal_id
+    if db is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Worker shop membership could not be verified.",
+        )
+
+    from security import resolve_worker_shop_id
+    return resolve_worker_shop_id(db, principal_id)
+
+
 # Enforce online-order plan features and read-only account state on expired trials.
 # GET requests and export endpoints remain available after expiry.
 @api.middleware("http")
@@ -183,20 +213,22 @@ async def subscription_feature_enforcement(request: Request, call_next):
         from security import decode_token
         from subscription_entitlements import get_shop_entitlements, require_shop_feature
         payload = decode_token(authorization.split(" ", 1)[1].strip())
-        if payload.get("type") not in (None, "access") or str(payload.get("role", "")).upper() != "OWNER":
+        payload_role = str(payload.get("role") or "").strip().upper()
+        if payload.get("type") not in (None, "access") or payload_role not in {"OWNER", "WORKER"}:
             return await call_next(request)
-        try:
-            owner_user_id = int(payload.get("sub"))
-            if owner_user_id <= 0:
-                raise ValueError("Invalid owner ID")
-        except (TypeError, ValueError):
-            return JSONResponse(status_code=401, content={"detail": "Invalid access token."})
 
         def _verify_entitlement():
             db_generator = get_db()
             db = next(db_generator)
             try:
-                entitlement = get_shop_entitlements(db, owner_user_id)
+                # Resolve WORKER -> owning shop before looking up plan/trial state.
+                resolved_shop_id = _subscription_guard_shop_id(payload, db)
+                if resolved_shop_id is None:
+                    return None
+                if resolved_shop_id <= 0:
+                    raise HTTPException(status_code=401, detail="Invalid access token.")
+
+                entitlement = get_shop_entitlements(db, resolved_shop_id)
                 if expired_write_check and entitlement["status"] in {"EXPIRED", "PAYMENT_PENDING"}:
                     raise HTTPException(status_code=403, detail={
                         "code": "SUBSCRIPTION_REQUIRED",
@@ -210,21 +242,24 @@ async def subscription_feature_enforcement(request: Request, call_next):
                         "upgrade_path": "/subscriptions",
                     })
                 if online_order_mutation:
-                    require_shop_feature(db, owner_user_id, "online_orders")
+                    require_shop_feature(db, resolved_shop_id, "online_orders")
+                return resolved_shop_id
             finally:
                 try:
                     db_generator.close()
                 except Exception:
                     logger.exception("Could not close subscription entitlement DB session")
 
-        await run_in_threadpool(_verify_entitlement)
+        shop_id = await run_in_threadpool(_verify_entitlement)
+        if shop_id is None:
+            return await call_next(request)
     except HTTPException as exc:
         if exc.status_code == 403:
             detail = exc.detail if isinstance(exc.detail, dict) else {}
             logger.warning(
                 "SUBSCRIPTION_FEATURE_DENIED path=%s shop_id=%s feature=%s current_plan=%s code=%s",
                 path,
-                locals().get("owner_user_id", "unknown"),
+                locals().get("shop_id", "unknown"),
                 detail.get("feature", "online_orders"),
                 detail.get("current_plan", "unknown"),
                 detail.get("code", "OWNER_ACCESS_REQUIRED"),

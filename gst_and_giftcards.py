@@ -19,7 +19,7 @@ from sqlalchemy.exc import IntegrityError
 
 from db import get_db
 from models import GiftCard, GiftCardRedemption, GiftCardStatus, Invoice, ShopProfile
-from security import owner_only, worker_or_owner, sanitize_input
+from security import owner_only, worker_or_owner, sanitize_input, resolve_shop_id
 
 router = APIRouter(tags=["GST & Gift Cards"])
 
@@ -44,7 +44,7 @@ def issue_gift_card(
     current_user: dict = Depends(owner_only),
 ):
     """Issue a new digital gift card"""
-    shop_id = int(current_user["user_id"])
+    shop_id = resolve_shop_id(current_user)
     code = sanitize_input(data.card_code, "card_code")
 
     existing = db.query(GiftCard).filter(GiftCard.card_code == code).first()
