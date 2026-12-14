@@ -301,13 +301,8 @@ def test_customer_name_prefills_and_saved_phone_is_matched_for_borrow_context(mo
     captured = {}
 
     async def no_item_parse(request, *, user_id, db):
-        captured["transcript"] = request.transcript
-        return {
-            "success": False,
-            "needs_clarification": True,
-            "items": [],
-            "clarification_question": "Please provide the product, quantity and price.",
-        }
+        captured["unexpected_parser_call"] = request.transcript
+        raise AssertionError("Parser must not receive an empty invoice transcript.")
 
     monkeypatch.setattr(inventory_module, "parse_voice_billing", no_item_parse)
     saved_customer = SimpleNamespace(
@@ -328,7 +323,7 @@ def test_customer_name_prefills_and_saved_phone_is_matched_for_borrow_context(mo
         )
     )
 
-    assert captured["transcript"] == ""
+    assert captured == {}
     assert result["success"] is False
     draft = result["bill_draft"]
     assert draft["customer_name"] == "Gowtham"
