@@ -113,4 +113,5 @@ def test_subscription_write_guard_covers_owner_and_worker_shop_tokens():
     assert _subscription_guard_shop_id({"sub": "42", "role": "WORKER"}) == 42
     assert _subscription_guard_shop_id({"sub": "42", "role": "CUSTOMER"}) is None
     assert _subscription_guard_shop_id({"sub": "42", "role": "OWNER", "type": "refresh"}) is None
-    assert _subscription_guard_shop_id({"sub": "0", "role": "WORKER"}) is None
+    assert _subscription_guard_shop_id({"sub": "0", "role": "WORKER"}) == 0
+    assert _subscription_guard_shop_id({"sub": "not-an-id", "role": "OWNER"}) == 0
