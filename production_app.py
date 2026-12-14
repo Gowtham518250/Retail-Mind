@@ -5,6 +5,13 @@ AWS Elastic Beanstalk loads its allowlisted SSM runtime settings before any
 application modules capture email or Cashfree configuration.
 """
 import os
+from pathlib import Path
+
+# This EB environment is a single EC2 instance behind one Nginx proxy.
+# Keep the trusted-hop default in application startup rather than an
+# .ebextensions option, which forces a CloudFormation configuration update.
+if Path("/opt/elasticbeanstalk").exists():
+    os.environ.setdefault("TRUSTED_PROXY_HOPS", "1")
 
 from aws_runtime_config import load_aws_runtime_parameters
 
