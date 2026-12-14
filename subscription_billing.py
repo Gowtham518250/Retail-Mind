@@ -1383,8 +1383,11 @@ async def cashfree_subscription_return(request: Request):
     authenticated backend endpoint; the signed webhook controls activation.
     """
     form = await request.form()
+    # Cashfree's documented web return form uses subscriptionId.
+    # Accept the snake_case aliases for compatible provider-side variations.
     subscription_id = str(
-        form.get("subscription_id")
+        form.get("subscriptionId")
+        or form.get("subscription_id")
         or form.get("cf_subscription_id")
         or form.get("cashfree_subscription_id")
         or ""
