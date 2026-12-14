@@ -979,3 +979,44 @@ def test_cashfree_webhook_requires_a_dedicated_webhook_secret():
     secret_line = next(line for line in webhook.splitlines() if "secret = " in line)
     assert 'os.getenv("CASHFREE_WEBHOOK_SECRET")' in secret_line
     assert "CASHFREE_SECRET_KEY" not in secret_line
+
+
+def test_cashfree_web_return_only_redirects_to_trusted_frontend(monkeypatch):
+    import asyncio
+    from subscription_billing import cashfree_subscription_return
+
+    monkeypatch.setenv(
+        "CASHFREE_SUBSCRIPTION_FRONTEND_RETURN_URL",
+        "https://final-production.amplify.app/",
+    )
+
+    class ReturnRequest:
+        async def form(self):
+            return {"subscription_id": "rm_42_test-subscription"}
+
+    response = asyncio.run(cashfree_subscription_return(ReturnRequest()))
+
+    assert response.status_code == 303
+    assert response.headers["location"] == (
+        "https://final-production.amplify.app/"
+        "?cashfree_subscription_id=rm_42_test-subscription"
+    )
+
+
+def test_cashfree_web_return_rejects_non_https_or_untrusted_destination(monkeypatch):
+    import asyncio
+    from fastapi import HTTPException
+    from subscription_billing import cashfree_subscription_return
+
+    monkeypatch.setenv(
+        "CASHFREE_SUBSCRIPTION_FRONTEND_RETURN_URL",
+        "http://attacker.example/collect",
+    )
+
+    class ReturnRequest:
+        async def form(self):
+            return {"subscription_id": "rm_42_test-subscription"}
+
+    with pytest.raises(HTTPException) as raised:
+        asyncio.run(cashfree_subscription_return(ReturnRequest()))
+    assert raised.value.status_code == 503
