@@ -166,7 +166,11 @@ def get_today_occasions(db: Session = Depends(get_db), current_user: int = Depen
 @router.get("/collections/today-summary")
 def get_upi_summary(db: Session = Depends(get_db), current_user: int = Depends(check_current_user)):
     profile = _shop_profile_for_owner(db, current_user)
-    return UpiLedgerService.get_today_upi_summary(db, shop_id=profile.id)
+    try:
+        return UpiLedgerService.get_today_upi_summary(db, shop_id=profile.id)
+    except Exception:
+        logging.getLogger(__name__).exception("UPI summary failed for shop_profile_id=%s", profile.id)
+        raise HTTPException(status_code=500, detail="Unable to load today's UPI summary.")
 
 # ==========================================
 # 7. SAVED BILL TEMPLATES (FEATURE 9)

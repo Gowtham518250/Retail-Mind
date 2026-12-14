@@ -7,6 +7,9 @@ new instances receive traffic, while all web instances then start production_app
 import os
 
 
+_PREDEPLOY_LOCK_ID = 7412061214
+
+
 def main() -> None:
     # Refuse to run against a local fallback database by accident. Render injects
     # DATABASE_URL for the configured PostgreSQL database.
@@ -27,12 +30,12 @@ def main() -> None:
     lock_conn = engine.connect().execution_options(isolation_level="AUTOCOMMIT")
     try:
         print("[PREDEPLOY] Waiting for the cross-instance bootstrap lock.", flush=True)
-        lock_conn.exec_driver_sql("SELECT pg_advisory_lock(%s)", (7412061214,))
+        lock_conn.exec_driver_sql("SELECT pg_advisory_lock(%s)", (_PREDEPLOY_LOCK_ID,))
         print("[PREDEPLOY] Bootstrap lock acquired.", flush=True)
         _bootstrap()
     finally:
         try:
-            lock_conn.exec_driver_sql("SELECT pg_advisory_unlock(%s)", (7412061214,))
+            lock_conn.exec_driver_sql("SELECT pg_advisory_unlock(%s)", (_PREDEPLOY_LOCK_ID,))
         finally:
             lock_conn.close()
 

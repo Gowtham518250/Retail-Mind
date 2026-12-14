@@ -446,7 +446,7 @@ def extract_client_ip_from_headers(
 
     parts = [part.strip() for part in (forwarded_for or "").split(",") if part.strip()]
     if len(parts) >= hops + 1:
-        candidate = _sanitize_ip_candidate(parts[-(hops + 1)])
+        candidate = _sanitize_ip_candidate(parts[-hops])
         if candidate:
             return candidate
 

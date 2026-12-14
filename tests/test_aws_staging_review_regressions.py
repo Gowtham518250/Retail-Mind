@@ -27,7 +27,7 @@ def test_client_ip_uses_configured_proxy_suffix_not_forged_leftmost():
 
     assert extract_client_ip_from_headers(
         "6.6.6.6, 203.0.113.9, 10.0.1.5",
-        None, "10.0.0.1", trusted_hops=1
+        None, "10.0.0.1", trusted_hops=2
     ) == "203.0.113.9"
 
 
@@ -60,3 +60,11 @@ def test_load_balanced_template_sets_timeout_rolling_and_proxy_hops():
     assert "OptionName: IdleTimeout\n          Value: '120'" in source
     assert "OptionName: DeploymentPolicy\n          Value: RollingWithAdditionalBatch" in source
     assert "OptionName: TRUSTED_PROXY_HOPS\n          Value: '2'" in source
+
+
+def test_client_ip_one_hop_uses_rightmost_forwarded_address():
+    from rate_limiter import extract_client_ip_from_headers
+
+    assert extract_client_ip_from_headers(
+        "203.0.113.9", None, "10.0.0.1", trusted_hops=1
+    ) == "203.0.113.9"
