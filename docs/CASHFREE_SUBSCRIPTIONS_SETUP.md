@@ -51,9 +51,16 @@ For a separate production Elastic Beanstalk environment, set `RETAIL_MIND_AWS_SS
    - `SUBSCRIPTION_PAYMENT_CANCELLED`
 
 6. From the Retail Mind Android app, sign in as an OWNER, open Plans, and initiate a sandbox Basic, Pro or Business subscription.
-7. Confirm the mandate authorization webhook is accepted but the paid plan remains pending. Only a signed `SUBSCRIPTION_PAYMENT_SUCCESS` with a payment ID and the exact expected plan amount may activate paid entitlements.
+7. Confirm the mandate authorization webhook is accepted but the paid plan remains pending. A signed `SUBSCRIPTION_PAYMENT_SUCCESS` with `payment_type: "AUTH"` records mandate authorization only. Only a signed `SUBSCRIPTION_PAYMENT_SUCCESS` with `payment_type: "CHARGE"`, a payment ID, the exact expected plan amount and matching currency may activate paid entitlements.
 8. Verify that missing payment evidence, a mismatched amount, an invalid signature, or a duplicate webhook cannot activate or double-record a plan.
 9. Verify renewals, failed renewals, the configured grace period, cancellation, plan changes and paid-through dates.
+
+Cashfree's webhook API version must match the backend configuration (`CASHFREE_API_VERSION=2025-01-01`).
+
+**Important: `SUBSCRIPTION_PAYMENT_SUCCESS` may describe two distinct payment types:**
+- `payment_type: "AUTH"` is the refundable mandate authorisation. Retail Mind records the mandate status only; it does not create a plan-payment record, start a paid period, or grant paid features.
+- `payment_type: "CHARGE"` is the actual subscription charge. Retail Mind requires a non-empty Cashfree payment ID, the exact plan amount and the expected currency before recording the payment and activating the paid period.
+- Missing or unknown payment types, incorrect amounts, and currency mismatches do not activate paid access.
 
 The refundable authorization amount is separate from the plan payment. Authorization alone must never grant paid features. The backend sets `authorization_amount_refund=true`; do not proceed until Cashfree confirms that this behavior is enabled for the merchant's selected mandate method.
 
