@@ -150,3 +150,43 @@ def test_fastapi_openapi_docs_are_disabled_unless_explicitly_enabled():
     assert 'os.getenv("ENABLE_API_DOCS", "false")' in source
     assert 'docs_url="/docs" if _API_DOCS_ENABLED else None' in source
     assert 'openapi_url="/openapi.json" if _API_DOCS_ENABLED else None' in source
+
+
+def test_new_online_orders_require_active_shop_entitlement(monkeypatch):
+    import subscription_entitlements
+    import online_store
+
+    current = {
+        "status": "FREE_TRIAL",
+        "features": {"online_orders": True},
+    }
+    monkeypatch.setattr(
+        subscription_entitlements,
+        "get_shop_entitlements",
+        lambda db, shop_id: current,
+    )
+
+    # Trials and paid plans with online_orders enabled may accept new orders.
+    online_store._require_active_online_order_entitlement(object(), 42)
+
+    for blocked_status in ("EXPIRED", "PAYMENT_PENDING"):
+        current.update(status=blocked_status)
+        with pytest.raises(HTTPException) as error:
+            online_store._require_active_online_order_entitlement(object(), 42)
+        assert error.value.status_code == 403
+        assert error.value.detail["code"] == "SUBSCRIPTION_REQUIRED"
+
+    current.update(status="ACTIVE", features={"online_orders": False})
+    with pytest.raises(HTTPException) as feature_error:
+        online_store._require_active_online_order_entitlement(object(), 42)
+    assert feature_error.value.status_code == 403
+
+
+def test_customer_and_guest_checkout_check_entitlement_before_mutation():
+    source = _source("online_store.py")
+    customer_order = source.split('@router.post("/order")', 1)[1].split('@router.post("/guest-order")', 1)[0]
+    guest_order = source.split('@router.post("/guest-order")', 1)[1]
+
+    assert customer_order.index("_require_active_online_order_entitlement(db, data.shop_id)") < customer_order.index("product.current_stock -= item.quantity")
+    assert guest_order.index("_require_active_online_order_entitlement(db, data.shop_id)") < guest_order.index("db.add(customer)")
+    assert guest_order.index("_require_active_online_order_entitlement(db, data.shop_id)") < guest_order.index("product.current_stock -= item.quantity")
