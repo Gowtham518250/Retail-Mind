@@ -470,6 +470,7 @@ _EXTRA_ALLOWED_ORIGINS = ",".join(
         "https://retail-mind-vkbp.onrender.com",
         "https://retail-mind-flutter-web.workers.dev",
         "https://pr-134-ly35--final-production.amplify.app",
+        "https://final-production.amplify.app",
     )
     if value
 )
