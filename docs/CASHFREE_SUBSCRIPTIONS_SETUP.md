@@ -1,64 +1,75 @@
 # Cashfree Subscriptions setup for Retail Mind
 
-## Merchant onboarding
+## Merchant readiness
 
-The legally responsible business owner or an adult authorised to operate the business must complete Cashfree merchant onboarding and KYC using accurate business and bank details. Cashfree decides which documents are required for the merchant's business type. Do not use another person's identity or bank details without their authorisation.
+Cashfree merchant onboarding, KYC, recurring-payment enablement and payout-bank verification must be completed by the legally responsible business owner or an adult authorised to operate the business. Use only accurate business and bank details. Do not use another person's identity or bank details without their authorization.
 
-Create the merchant account at https://merchant.cashfree.com/merchants/signup. Complete the business profile and requested verification steps. Ask Cashfree to enable **Subscriptions / UPI AutoPay** for the merchant account and confirm that the account supports a refundable ₹1 authorisation amount.
+Ask Cashfree to enable Subscriptions / UPI AutoPay for the merchant account and to confirm that the selected mandate method supports the configured refundable authorization amount.
 
-## Sandbox first
+## AWS credential storage
 
-1. Sign in to the Cashfree Merchant Dashboard and switch to the Test/Sandbox environment.
-2. Open Developers / API Keys and copy the sandbox App ID and Secret Key.
-3. Store these settings in AWS Systems Manager Parameter Store under the prefix for the target environment (for example, /retailmind/staging/). Use SecureString for the App ID, Secret Key and webhook secret. The Elastic Beanstalk instance role must have narrowly scoped ssm:GetParameter permission for those exact parameters. The backend reads this allowlisted parameter set at startup before importing the email and billing services.
+The backend reads its allowlisted runtime configuration from AWS Systems Manager Parameter Store before importing the email and billing services. It does not read Cashfree credentials from Flutter, Amplify build variables or GitHub source.
 
-   - \`CASHFREE_ENV=sandbox\`
-   - \`CASHFREE_APP_ID=<sandbox-app-id>\`
-   - \`CASHFREE_SECRET_KEY=<sandbox-secret-key>\`
-   - \`CASHFREE_WEBHOOK_SECRET=<subscription-webhook-secret>\`
-   - \`CASHFREE_API_VERSION=2025-01-01\`
-   - \`CASHFREE_AUTHORIZATION_AMOUNT=1\`
-   - \`CASHFREE_SUBSCRIPTION_RETURN_URL=<your-https-return-page>\` (optional for native Flutter checkout)
+For the existing staging environment, use this prefix:
 
-4. Save the Render environment variables and redeploy the backend. Never add Cashfree secrets to Flutter, GitHub source, or any \`NEXT_PUBLIC_*\` variable.
+`/retailmind/staging/`
 
-## Configure the subscription webhook
+Store these parameter names:
 
-In Cashfree Dashboard, open Developers → Webhooks, select the Subscriptions webhook configuration, and register:
+| Parameter | Type | Purpose |
+|---|---|---|
+| `EMAIL_PROVIDER` | String | `brevo` |
+| `BREVO_API_KEY` | SecureString | Brevo server-side API key |
+| `BREVO_SENDER_EMAIL` | String | Verified sender address |
+| `BREVO_SENDER_NAME` | String | Sender display name |
+| `CASHFREE_ENV` | String | `sandbox` until merchant production approval |
+| `CASHFREE_APP_ID` | SecureString | Cashfree API App ID |
+| `CASHFREE_SECRET_KEY` | SecureString | Cashfree API Secret Key |
+| `CASHFREE_WEBHOOK_SECRET` | SecureString | Dedicated webhook signing secret |
+| `CASHFREE_API_VERSION` | String | `2025-01-01` |
+| `CASHFREE_AUTHORIZATION_AMOUNT` | String | Approved authorization amount in INR |
+| `CASHFREE_SUBSCRIPTION_RETURN_URL` | String | Optional HTTPS return URL |
 
-\`https://<your-backend-domain>/api/billing/cashfree/webhook\`
+The Elastic Beanstalk instance role needs narrowly scoped `ssm:GetParameter` permission for the parameters used by that environment. SecureString values are fetched with decryption enabled. The application logs parameter names only, never their values.
 
-Subscribe to the subscription events:
+For a separate production Elastic Beanstalk environment, set `RETAIL_MIND_AWS_SSM_PREFIX=/retailmind/production/` and create a separate parameter set under that prefix. Do not point production at staging credentials.
 
-- \`SUBSCRIPTION_AUTH_STATUS\`
-- \`SUBSCRIPTION_STATUS_CHANGED\`
-- \`SUBSCRIPTION_PAYMENT_SUCCESS\`
-- \`SUBSCRIPTION_PAYMENT_FAILED\`
-- \`SUBSCRIPTION_PAYMENT_CANCELLED\`
+## Sandbox verification
 
-Use the webhook secret shown by Cashfree as \`CASHFREE_WEBHOOK_SECRET\`. The backend verifies the signature against the raw request body and de-duplicates webhook events.
+1. Have the authorized merchant operator obtain sandbox API credentials from Cashfree.
+2. Store the sandbox App ID, Secret Key and dedicated webhook secret in the staging SSM parameters listed above. Keep `CASHFREE_ENV=sandbox`.
+3. Deploy the backend from the `aws-staging` branch. The startup log should report the names of successfully loaded parameters, without printing values.
+4. In Cashfree's sandbox dashboard, configure the Subscriptions webhook endpoint:
 
-## Test the complete flow
+   `https://retailmind-api-staging.ap-southeast-2.elasticbeanstalk.com/api/billing/cashfree/webhook`
 
-1. Run the Alembic migration: \`alembic upgrade head\`.
-2. Build and install the Flutter Android app with the Cashfree SDK dependency.
-3. Sign in as a shop OWNER and open the Retail Mind Plans screen.
-4. Select Basic, Pro, or Business and choose Monthly or Yearly.
-5. Complete a sandbox subscription authorisation with Cashfree's test payment instructions.
-6. Confirm that the signed webhook reaches the backend and that the subscription only becomes ACTIVE after \`SUBSCRIPTION_PAYMENT_SUCCESS\`.
-7. Confirm that a failed first payment does not activate the plan; a failed renewal on an already-paid subscription gets the configured three-day grace period.
-8. Test duplicate webhook delivery, cancellation, daily AI quota, and the midnight Asia/Kolkata reset.
+5. Subscribe to these events:
+   - `SUBSCRIPTION_AUTH_STATUS`
+   - `SUBSCRIPTION_STATUS_CHANGED`
+   - `SUBSCRIPTION_PAYMENT_SUCCESS`
+   - `SUBSCRIPTION_PAYMENT_FAILED`
+   - `SUBSCRIPTION_PAYMENT_CANCELLED`
 
-The ₹1 refundable authorisation is separate from the subscription price. It is not counted as the plan payment and must not activate a paid plan. The current backend sends \`authorization_amount_refund=true\`; do not move to production until Cashfree confirms that this authorisation/refund behaviour is enabled for the merchant's chosen mandate method.
+6. From the Retail Mind Android app, sign in as an OWNER, open Plans, and initiate a sandbox Basic, Pro or Business subscription.
+7. Confirm the mandate authorization webhook is accepted but the paid plan remains pending. Only a signed `SUBSCRIPTION_PAYMENT_SUCCESS` with a payment ID and the exact expected plan amount may activate paid entitlements.
+8. Verify that missing payment evidence, a mismatched amount, an invalid signature, or a duplicate webhook cannot activate or double-record a plan.
+9. Verify renewals, failed renewals, the configured grace period, cancellation, plan changes and paid-through dates.
 
-## Go live
+The refundable authorization amount is separate from the plan payment. Authorization alone must never grant paid features. The backend sets `authorization_amount_refund=true`; do not proceed until Cashfree confirms that this behavior is enabled for the merchant's selected mandate method.
 
-Only after sandbox tests pass and Cashfree approves the merchant:
+## Production go-live checklist
 
-1. Generate the production App ID and Secret Key in the Production environment.
-2. Update Render with \`CASHFREE_ENV=production\` and the production credentials.
-3. Configure the production subscription webhook endpoint and its secret.
-4. Confirm Cashfree has enabled UPI AutoPay / subscriptions and the approved recurring payment methods.
-5. Run a controlled live subscription with the business owner's consent and verify the webhook, payment record, renewal date, cancellation and refund behaviour.
+Only after sandbox tests pass and Cashfree has approved the merchant for live Subscriptions / UPI AutoPay:
 
-Never treat the Flutter checkout callback or a browser redirect as proof of payment. The backend webhook is the source of truth for activation.
+1. The authorized merchant operator obtains the production App ID, Secret Key and separate webhook signing secret from Cashfree.
+2. Create the production SSM parameters under `/retailmind/production/`. Set `CASHFREE_ENV=production`.
+3. Configure the production Elastic Beanstalk environment with `RETAIL_MIND_AWS_SSM_PREFIX=/retailmind/production/`, and grant its instance role read access only to that prefix's required parameter ARNs.
+4. Register the production webhook endpoint in Cashfree and subscribe to the same subscription events.
+5. Confirm the production frontend points to the intended production backend, not the staging-only API Gateway or staging Elastic Beanstalk hostname.
+6. Run a controlled live subscription with the authorized business operator's consent. Verify the exact payment amount, signed webhook, payment record, renewal, cancellation and refund behavior before opening checkout to customers.
+
+Never treat a Flutter SDK callback or browser redirect as proof of payment. Cashfree's signed webhook and the backend's amount and payment-ID checks are the source of truth for paid-plan activation.
+
+## Email OTP
+
+Email OTP delivery is server-side through Brevo. The backend loads `EMAIL_PROVIDER`, `BREVO_API_KEY`, `BREVO_SENDER_EMAIL` and `BREVO_SENDER_NAME` from the same AWS SSM prefix before importing the notification service. Keep the sender verified in Brevo. Do not add an SMTP password or API key to the Flutter app.
