@@ -28,7 +28,7 @@ Store these parameter names:
 | `CASHFREE_WEBHOOK_SECRET` | SecureString | Dedicated webhook signing secret |
 | `CASHFREE_API_VERSION` | String | `2025-01-01` |
 | `CASHFREE_AUTHORIZATION_AMOUNT` | String | Approved authorization amount in INR |
-| `CASHFREE_SUBSCRIPTION_RETURN_URL` | String | Optional HTTPS return URL |
+| `CASHFREE_SUBSCRIPTION_RETURN_URL` | String | HTTPS API Gateway return endpoint |\n| `CASHFREE_SUBSCRIPTION_FRONTEND_RETURN_URL` | String | Approved HTTPS Amplify frontend URL receiving the return redirect |
 
 The Elastic Beanstalk instance role needs narrowly scoped `ssm:GetParameter` permission for the parameters used by that environment. SecureString values are fetched with decryption enabled. The application logs parameter names only, never their values.
 
