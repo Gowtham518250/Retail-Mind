@@ -154,6 +154,25 @@ api = FastAPI(
     openapi_url="/openapi.json" if _API_DOCS_ENABLED else None,
 )
 
+def _subscription_guard_shop_id(payload: dict) -> int | None:
+    """Return the tenant ID whose writes must be subscription-gated.
+
+    WORKER tokens are accepted by worker_or_owner routes, and resolve_shop_id()
+    scopes those requests using the token's user_id/sub value. Apply the same
+    subscription boundary to that exact tenant instead of skipping the guard.
+    """
+    if payload.get("type") not in (None, "access"):
+        return None
+    role = str(payload.get("role") or "").strip().upper()
+    if role not in {"OWNER", "WORKER"}:
+        return None
+    try:
+        shop_id = int(payload.get("sub"))
+    except (TypeError, ValueError):
+        return None
+    return shop_id if shop_id > 0 else None
+
+
 # Enforce online-order plan features and read-only account state on expired trials.
 # GET requests and export endpoints remain available after expiry.
 @api.middleware("http")
@@ -183,20 +202,15 @@ async def subscription_feature_enforcement(request: Request, call_next):
         from security import decode_token
         from subscription_entitlements import get_shop_entitlements, require_shop_feature
         payload = decode_token(authorization.split(" ", 1)[1].strip())
-        if payload.get("type") not in (None, "access") or str(payload.get("role", "")).upper() != "OWNER":
+        shop_id = _subscription_guard_shop_id(payload)
+        if shop_id is None:
             return await call_next(request)
-        try:
-            owner_user_id = int(payload.get("sub"))
-            if owner_user_id <= 0:
-                raise ValueError("Invalid owner ID")
-        except (TypeError, ValueError):
-            return JSONResponse(status_code=401, content={"detail": "Invalid access token."})
 
         def _verify_entitlement():
             db_generator = get_db()
             db = next(db_generator)
             try:
-                entitlement = get_shop_entitlements(db, owner_user_id)
+                entitlement = get_shop_entitlements(db, shop_id)
                 if expired_write_check and entitlement["status"] in {"EXPIRED", "PAYMENT_PENDING"}:
                     raise HTTPException(status_code=403, detail={
                         "code": "SUBSCRIPTION_REQUIRED",
@@ -210,7 +224,7 @@ async def subscription_feature_enforcement(request: Request, call_next):
                         "upgrade_path": "/subscriptions",
                     })
                 if online_order_mutation:
-                    require_shop_feature(db, owner_user_id, "online_orders")
+                    require_shop_feature(db, shop_id, "online_orders")
             finally:
                 try:
                     db_generator.close()
@@ -224,7 +238,7 @@ async def subscription_feature_enforcement(request: Request, call_next):
             logger.warning(
                 "SUBSCRIPTION_FEATURE_DENIED path=%s shop_id=%s feature=%s current_plan=%s code=%s",
                 path,
-                locals().get("owner_user_id", "unknown"),
+                locals().get("shop_id", "unknown"),
                 detail.get("feature", "online_orders"),
                 detail.get("current_plan", "unknown"),
                 detail.get("code", "OWNER_ACCESS_REQUIRED"),
