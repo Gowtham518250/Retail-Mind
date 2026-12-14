@@ -10,6 +10,7 @@ import logging
 import os
 from pathlib import Path
 from typing import MutableMapping
+from urllib.parse import urlsplit
 
 logger = logging.getLogger("retail_mind.aws_runtime_config")
 
@@ -130,6 +131,31 @@ def load_aws_runtime_parameters(
         # services capture their module-level configuration.
         target[key] = value
         loaded.append(key)
+
+    # Cashfree sends its hosted checkout return as a browser POST to the
+    # configured API Gateway invoke URL. Allow only that exact configured
+    # regional execute-api hostname for TrustedHostMiddleware.
+    return_url = (target.get("CASHFREE_SUBSCRIPTION_RETURN_URL") or "").strip()
+    try:
+        parsed_return = urlsplit(return_url)
+        return_host = parsed_return.hostname or ""
+        if (
+            parsed_return.scheme == "https"
+            and return_host.endswith(".execute-api.ap-southeast-2.amazonaws.com")
+            and parsed_return.username is None
+            and parsed_return.password is None
+        ):
+            allowed_hosts = [
+                value.strip()
+                for value in (target.get("ALLOWED_HOSTS") or "").split(",")
+                if value.strip()
+            ]
+            if return_host not in allowed_hosts:
+                allowed_hosts.append(return_host)
+                target["ALLOWED_HOSTS"] = ",".join(allowed_hosts)
+                loaded.append("ALLOWED_HOSTS(CASHFREE_RETURN_HOST)")
+    except ValueError:
+        logger.warning("AWS_SSM_CASHFREE_RETURN_URL_IGNORED reason=invalid_url")
 
     logger.info(
         "AWS_SSM_RUNTIME_CONFIG_LOADED count=%d keys=%s",
