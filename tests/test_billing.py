@@ -447,9 +447,8 @@ def test_cashfree_authorization_is_required_before_activation():
     assert _cashfree_auth_succeeded("FAILED", "ACTIVE") is False
 
 
-def test_authorized_mandate_initializes_subscription_period_and_entitlement():
-    from datetime import datetime
-    from subscription_billing import _activate_authorized_subscription
+def test_authorized_mandate_is_recorded_without_paid_entitlement():
+    from subscription_billing import _record_subscription_authorization
 
     class DB:
         def __init__(self):
@@ -459,24 +458,18 @@ def test_authorized_mandate_initializes_subscription_period_and_entitlement():
             self.calls.append((str(statement), params))
 
     db = DB()
-    now = datetime(2026, 11, 24, 12, 0, 0)
-    row = {
-        "id": 71,
-        "billing_interval": "MONTHLY",
-        "current_period_start": None,
-        "current_period_end": None,
-    }
+    row = {"id": 71, "status": "PENDING_AUTH"}
 
-    _activate_authorized_subscription(db, row, now, "SUCCESS")
+    _record_subscription_authorization(db, row, "SUCCESS")
 
     assert len(db.calls) == 1
     sql, params = db.calls[0]
-    assert "status='ACTIVE'" in sql
-    assert "current_period_end=COALESCE(current_period_end,:end)" in sql
-    assert params["id"] == 71
-    assert params["mandate_status"] == "SUCCESS"
-    assert params["start"] == now
-    assert params["end"] == datetime(2026, 12, 24, 12, 0, 0)
+    assert "mandate_status=:mandate_status" in sql
+    assert "status='ACTIVE'" not in sql
+    assert "current_period_start" not in sql
+    assert "current_period_end" not in sql
+    assert "status IN ('CREATING','PENDING_AUTH')" in sql
+    assert params == {"mandate_status": "SUCCESS", "id": 71}
 
 
 def test_authorized_yearly_mandate_handles_leap_day_period_end():
@@ -497,9 +490,7 @@ def test_subscription_reconciliation_route_is_registered():
     assert "/api/billing/subscriptions/reconcile" in paths
 
 
-def test_subscription_webhook_auth_success_activates_without_waiting_for_charge():
-    from pathlib import Path
-
+def test_subscription_webhook_mandate_authorization_does_not_activate_paid_plan():
     source = Path("subscription_billing.py").read_text(encoding="utf-8")
     webhook = source[source.index('@router.post("/api/billing/cashfree/webhook")'):]
     auth_parser = webhook[
@@ -511,14 +502,14 @@ def test_subscription_webhook_auth_success_activates_without_waiting_for_charge(
     ]
     assert "_cashfree_authorization_status" in auth_parser
     assert "_cashfree_auth_succeeded" in auth_branch
-    assert "_activate_authorized_subscription" in auth_branch
+    assert "_record_subscription_authorization" in auth_branch
+    assert "_activate_authorized_subscription" not in webhook
+    assert "CASHFREE_SUBSCRIPTION_MANDATE_AUTHORIZED_WAITING_FOR_PAYMENT" in auth_branch
     assert "status='PAYMENT_FAILED'" in auth_branch
-    assert "status='ACTIVE'" not in auth_branch  # activation is kept in the shared helper
+    assert "status='ACTIVE'" not in auth_branch
 
 
-def test_reconciliation_never_activates_a_pending_or_failed_mandate():
-    from pathlib import Path
-
+def test_reconciliation_records_mandate_authorization_but_keeps_checkout_pending():
     source = Path("subscription_billing.py").read_text(encoding="utf-8")
     start = source.index('@router.post("/api/billing/subscriptions/reconcile")')
     end = source.index('@router.post("/api/billing/subscriptions/{subscription_id}/cancel")', start)
@@ -528,11 +519,11 @@ def test_reconciliation_never_activates_a_pending_or_failed_mandate():
         reconcile.index("if _cashfree_auth_succeeded"):
         reconcile.index("terminal_provider_statuses")
     ]
-    pending_return = reconcile[reconcile.index('return {', reconcile.index("if auth_status:")):]
-    assert "_activate_authorized_subscription" in success_branch
-    assert '"status": "PENDING_AUTH"' in reconcile
+    assert "_record_subscription_authorization" in success_branch
+    assert "_activate_authorized_subscription" not in reconcile
+    assert '"status": "PENDING_AUTH"' in success_branch
     assert "_cashfree_auth_failed" in reconcile
-    assert "status='ACTIVE'" not in pending_return
+    assert "first subscription payment is confirmed" in success_branch
 
 
 def test_pending_checkout_without_cashfree_id_is_not_sent_to_provider():
@@ -941,3 +932,207 @@ def test_business_default_checkout_bypasses_paid_catalog_and_cashfree(monkeypatc
     assert result["default_grant"] is True
     assert result["requires_checkout"] is False
     assert db.execute_calls == 0
+
+
+def test_cashfree_payment_success_requires_payment_id_and_matching_amount():
+    from fastapi import HTTPException
+    from subscription_billing import _cashfree_payment_success_details
+
+    payment_id, amount_paise = _cashfree_payment_success_details(
+        {
+            "cf_payment_id": "cf-pay-123",
+            "payment_amount": "199.00",
+            "payment_currency": "INR",
+            "payment_status": "SUCCESS",
+        },
+        {},
+        19900,
+    )
+    assert payment_id == "cf-pay-123"
+    assert amount_paise == 19900
+
+    with pytest.raises(HTTPException) as missing_id:
+        _cashfree_payment_success_details(
+            {
+                "payment_amount": "199.00",
+                "payment_currency": "INR",
+                "payment_status": "SUCCESS",
+            },
+            {},
+            19900,
+        )
+    assert missing_id.value.status_code == 400
+    assert missing_id.value.detail["code"] == "CASHFREE_PAYMENT_EVIDENCE_MISSING"
+
+    with pytest.raises(HTTPException) as missing_amount:
+        _cashfree_payment_success_details(
+            {
+                "cf_payment_id": "cf-pay-123",
+                "payment_currency": "INR",
+                "payment_status": "SUCCESS",
+            },
+            {},
+            19900,
+        )
+    assert missing_amount.value.status_code == 400
+    assert missing_amount.value.detail["code"] == "CASHFREE_PAYMENT_EVIDENCE_MISSING"
+
+    with pytest.raises(HTTPException) as mismatched:
+        _cashfree_payment_success_details(
+            {
+                "cf_payment_id": "cf-pay-123",
+                "payment_amount": "1.00",
+                "payment_currency": "INR",
+                "payment_status": "SUCCESS",
+            },
+            {},
+            19900,
+        )
+    assert mismatched.value.status_code == 409
+    assert mismatched.value.detail["code"] == "CASHFREE_PAYMENT_AMOUNT_MISMATCH"
+
+    with pytest.raises(HTTPException) as missing_currency:
+        _cashfree_payment_success_details(
+            {
+                "cf_payment_id": "cf-pay-123",
+                "payment_amount": "199.00",
+                "payment_status": "SUCCESS",
+            },
+            {},
+            19900,
+        )
+    assert missing_currency.value.status_code == 400
+    assert missing_currency.value.detail["code"] == "CASHFREE_PAYMENT_EVIDENCE_MISSING"
+
+    with pytest.raises(HTTPException) as pending_payment:
+        _cashfree_payment_success_details(
+            {
+                "cf_payment_id": "cf-pay-123",
+                "payment_amount": "199.00",
+                "payment_currency": "INR",
+                "payment_status": "PENDING",
+            },
+            {},
+            19900,
+        )
+    assert pending_payment.value.status_code == 409
+    assert pending_payment.value.detail["code"] == "CASHFREE_PAYMENT_STATUS_NOT_SUCCESS"
+
+
+def test_cashfree_webhook_requires_a_dedicated_webhook_secret():
+    source = Path("subscription_billing.py").read_text(encoding="utf-8")
+    webhook = source[source.index('@router.post("/api/billing/cashfree/webhook")'):]
+    secret_line = next(line for line in webhook.splitlines() if "secret = " in line)
+    assert 'os.getenv("CASHFREE_WEBHOOK_SECRET")' in secret_line
+    assert "CASHFREE_SECRET_KEY" not in secret_line
+
+
+def test_cashfree_web_return_only_redirects_to_trusted_frontend(monkeypatch):
+    import asyncio
+    from subscription_billing import cashfree_subscription_return
+
+    monkeypatch.setenv(
+        "CASHFREE_SUBSCRIPTION_FRONTEND_RETURN_URL",
+        "https://final-production.amplify.app/",
+    )
+
+    class ReturnRequest:
+        async def form(self):
+            return {"subscriptionId": "rm_42_test-subscription"}
+
+    response = asyncio.run(cashfree_subscription_return(ReturnRequest()))
+
+    assert response.status_code == 303
+    assert response.headers["location"] == (
+        "https://final-production.amplify.app/"
+        "?cashfree_subscription_id=rm_42_test-subscription"
+    )
+
+
+def test_cashfree_web_return_rejects_non_https_or_untrusted_destination(monkeypatch):
+    import asyncio
+    from fastapi import HTTPException
+    from subscription_billing import cashfree_subscription_return
+
+    monkeypatch.setenv(
+        "CASHFREE_SUBSCRIPTION_FRONTEND_RETURN_URL",
+        "http://attacker.example/collect",
+    )
+
+    class ReturnRequest:
+        async def form(self):
+            return {"subscription_id": "rm_42_test-subscription"}
+
+    with pytest.raises(HTTPException) as raised:
+        asyncio.run(cashfree_subscription_return(ReturnRequest()))
+    assert raised.value.status_code == 503
+
+
+def test_cashfree_payment_type_distinguishes_refundable_auth_from_charge():
+    from subscription_billing import _cashfree_payment_type
+
+    assert _cashfree_payment_type(
+        {"payment_type": "AUTH"},
+        {},
+    ) == "AUTH"
+    assert _cashfree_payment_type(
+        {},
+        {"payment_type": "CHARGE"},
+    ) == "CHARGE"
+    assert _cashfree_payment_type({}, {}) == ""
+
+
+def test_cashfree_charge_checks_currency_and_exact_amount():
+    from fastapi import HTTPException
+    from subscription_billing import _cashfree_payment_success_details
+
+    # Cashfree's 2025-01-01 subscription webhook places payment fields
+    # directly under data, rather than a nested payment_details object.
+    payment_id, amount_paise = _cashfree_payment_success_details(
+        {},
+        {
+            "payment_id": "rm-plan-payment-123",
+            "cf_payment_id": "cf-charge-123",
+            "payment_amount": "199.00",
+            "payment_currency": "INR",
+            "payment_status": "SUCCESS",
+        },
+        19900,
+        expected_currency="INR",
+    )
+    assert payment_id == "cf-charge-123"
+    assert amount_paise == 19900
+
+    with pytest.raises(HTTPException) as mismatch:
+        _cashfree_payment_success_details(
+            {},
+            {
+                "payment_id": "rm-plan-payment-124",
+                "cf_payment_id": "cf-charge-usd",
+                "payment_amount": "199.00",
+                "payment_currency": "USD",
+                "payment_status": "SUCCESS",
+            },
+            19900,
+            expected_currency="INR",
+        )
+    assert mismatch.value.status_code == 409
+    assert mismatch.value.detail["code"] == "CASHFREE_PAYMENT_CURRENCY_MISMATCH"
+
+
+def test_cashfree_auth_success_event_never_grants_paid_entitlement():
+    source = Path("subscription_billing.py").read_text(encoding="utf-8")
+    webhook = source[source.index('@router.post("/api/billing/cashfree/webhook")'):]
+    auth_start = webhook.index('if cashfree_payment_type == "AUTH":')
+    charge_start = webhook.index('elif cashfree_payment_type == "CHARGE":', auth_start)
+    unsupported_start = webhook.index("else:", charge_start)
+    auth_branch = webhook[auth_start:charge_start]
+    charge_branch = webhook[charge_start:unsupported_start]
+
+    assert "_record_subscription_authorization" in auth_branch
+    assert "_cashfree_payment_success_details" not in auth_branch
+    assert "INSERT INTO rm_subscription_payments" not in auth_branch
+    assert "status='ACTIVE'" not in auth_branch
+    assert "_cashfree_payment_success_details" in charge_branch
+    assert "INSERT INTO rm_subscription_payments" in charge_branch
+    assert "status='ACTIVE'" in charge_branch
