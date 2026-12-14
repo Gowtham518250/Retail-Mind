@@ -258,6 +258,9 @@ async def subscription_feature_enforcement(request: Request, call_next):
         from security import decode_token
         from subscription_entitlements import get_shop_entitlements, require_shop_feature
         payload = decode_token(authorization.split(" ", 1)[1].strip())
+        payload_role = str(payload.get("role") or "").strip().upper()
+        if payload.get("type") not in (None, "access") or payload_role not in {"OWNER", "WORKER"}:
+            return await call_next(request)
 
         def _verify_entitlement():
             db_generator = get_db()
