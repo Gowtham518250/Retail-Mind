@@ -2,6 +2,9 @@
 import os
 from pathlib import Path
 
+import pytest
+from fastapi import HTTPException
+
 os.environ.setdefault("SECRET_KEY", "aws-staging-review-secret-key-1234567890abcdef")
 os.environ.setdefault("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/retail_mind_test")
 
@@ -115,3 +118,47 @@ def test_subscription_write_guard_covers_owner_and_worker_shop_tokens():
     assert _subscription_guard_shop_id({"sub": "42", "role": "OWNER", "type": "refresh"}) is None
     assert _subscription_guard_shop_id({"sub": "0", "role": "WORKER"}) == 0
     assert _subscription_guard_shop_id({"sub": "not-an-id", "role": "OWNER"}) == 0
+
+
+def test_new_online_orders_require_active_shop_entitlement(monkeypatch):
+    import subscription_entitlements
+    import online_store
+
+    current = {
+        "status": "FREE_TRIAL",
+        "features": {"online_orders": True},
+    }
+    monkeypatch.setattr(
+        subscription_entitlements,
+        "get_shop_entitlements",
+        lambda db, shop_id: current,
+    )
+
+    # Trials and paid plans with online_orders enabled may accept new orders.
+    online_store._require_active_online_order_entitlement(object(), 42)
+
+    for blocked_status in ("EXPIRED", "PAYMENT_PENDING"):
+        current.update(status=blocked_status)
+        with pytest.raises(HTTPException) as error:
+            online_store._require_active_online_order_entitlement(object(), 42)
+        assert error.value.status_code == 403
+        assert error.value.detail["code"] == "SUBSCRIPTION_REQUIRED"
+
+    current.update(status="ACTIVE", features={"online_orders": False})
+    with pytest.raises(HTTPException) as feature_error:
+        online_store._require_active_online_order_entitlement(object(), 42)
+    assert feature_error.value.status_code == 403
+
+
+def test_customer_and_guest_checkout_check_entitlement_before_mutation():
+    source = Path("online_store.py").read_text(encoding="utf-8")
+    customer_order = source.split('@router.post("/order")', 1)[1].split('@router.post("/guest-order")', 1)[0]
+    guest_order = source.split('@router.post("/guest-order")', 1)[1]
+
+    customer_guard = customer_order.index("_require_active_online_order_entitlement(db, data.shop_id)")
+    guest_guard = guest_order.index("_require_active_online_order_entitlement(db, data.shop_id)")
+    assert customer_order.index("if existing_order:") < customer_guard
+    assert customer_guard < customer_order.index("product.current_stock -= item.quantity")
+    assert guest_order.index("if existing_order:") < guest_guard
+    assert guest_guard < guest_order.index("db.add(customer)")
+    assert guest_guard < guest_order.index("product.current_stock -= item.quantity")
