@@ -1780,6 +1780,10 @@ def place_order(
     if not profile:
         raise HTTPException(status_code=404, detail="Shop not found or Online Shopping is disabled.")
 
+    # Keep idempotent replays above this point readable after expiry, but reject
+    # every new order before product locks or stock reservations begin.
+    _require_active_online_order_entitlement(db, data.shop_id)
+
     # Validate all items and calculate subtotal. Add the configured online-only
     # setup fee once per order; never alter the product/POS price.
     order_items = []
@@ -1999,6 +2003,38 @@ def _guest_phone_matches_verified(provided_phone: str, verified_phone: str) -> b
     )
 
 
+def _require_active_online_order_entitlement(db: Session, shop_id: int) -> None:
+    """Reject new online orders when the shop has no active online-order entitlement.
+
+    Existing order replays/tracking remain available; this guard is called only
+    after the idempotency replay path and before creating customers or reserving stock.
+    """
+    from subscription_entitlements import get_shop_entitlements
+
+    entitlement = get_shop_entitlements(db, int(shop_id))
+    status = str(entitlement.get("status") or "").strip().upper()
+    features = entitlement.get("features") or {}
+    feature_enabled = isinstance(features, dict) and features.get("online_orders") is True
+
+    # Expired and payment-pending shops retain read access, but may not create
+    # new orders. Do not use feature_is_allowed here: it deliberately returns
+    # True for expired accounts to preserve read-only access.
+    if status in {"EXPIRED", "PAYMENT_PENDING"} or not feature_enabled:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "SUBSCRIPTION_REQUIRED",
+                "feature": "online_orders",
+                "status": status or "UNKNOWN",
+                "message": (
+                    "This shop cannot accept new online orders until its "
+                    "subscription is active. Existing orders remain available."
+                ),
+                "upgrade_path": "/subscriptions",
+            },
+        )
+
+
 def _validate_guest_checkout_payment_method(profile, payment_method: str) -> str:
     """Validate the guest checkout method against the shop owner's current settings."""
     selected = str(payment_method or "COD").strip().upper()
@@ -2132,6 +2168,9 @@ def place_guest_order(
     except Exception as e:
         logger.error(f"Error validating shop: {e}")
         raise HTTPException(status_code=500, detail="Error validating shop.")
+
+    # Subscription access must be checked before creating a guest account or changing stock.
+    _require_active_online_order_entitlement(db, data.shop_id)
 
     # Validate payment settings before creating a guest account or changing inventory.
     selected_payment_method = _validate_guest_checkout_payment_method(profile, data.payment_method)
