@@ -10,7 +10,7 @@ Create the merchant account at https://merchant.cashfree.com/merchants/signup. C
 
 1. Sign in to the Cashfree Merchant Dashboard and switch to the Test/Sandbox environment.
 2. Open Developers / API Keys and copy the sandbox App ID and Secret Key.
-3. In the Retail Mind backend service on Render, add these environment variables:
+3. Store these settings in AWS Systems Manager Parameter Store under the prefix for the target environment (for example, /retailmind/staging/). Use SecureString for the App ID, Secret Key and webhook secret. The Elastic Beanstalk instance role must have narrowly scoped ssm:GetParameter permission for those exact parameters. The backend reads this allowlisted parameter set at startup before importing the email and billing services.
 
    - \`CASHFREE_ENV=sandbox\`
    - \`CASHFREE_APP_ID=<sandbox-app-id>\`
