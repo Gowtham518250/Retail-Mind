@@ -17,7 +17,7 @@ from sqlalchemy import text
 
 from db import sessionLocal
 from security import get_current_user_dict
-from subscription_entitlements import get_business_default_entitlement
+from subscription_entitlements import get_business_default_entitlement, get_shop_entitlements
 from fastapi.security import HTTPAuthorizationCredentials
 
 logger = logging.getLogger(__name__)
@@ -243,16 +243,8 @@ def _reserve_ai_quota_slot(auth: str, path: str):
         if business_default:
             limit = int(business_default["daily_ai_query_limit"])
         else:
-            plan = db.execute(text("""
-                SELECT p.daily_ai_query_limit
-                FROM rm_shop_subscriptions s
-                JOIN rm_subscription_plans p ON p.plan_code=s.plan_code
-                WHERE s.shop_id=:shop
-                  AND ((s.status='ACTIVE' AND (s.current_period_end IS NULL OR s.current_period_end >= NOW()))
-                    OR (s.status='GRACE_PERIOD' AND s.current_period_end IS NOT NULL AND s.grace_period_end >= NOW()))
-                ORDER BY s.created_at DESC LIMIT 1
-            """), {"shop": shop_id}).first()
-            limit = int(plan[0]) if plan else 0
+            entitlement = get_shop_entitlements(db, shop_id)
+            limit = int(entitlement["daily_ai_query_limit"])
 
         # Reserve capacity with one atomic UPSERT. If capacity is blocked by a
         # crashed worker's stale reservations, recover the row only after the
@@ -329,16 +321,8 @@ def _reserve_background_ai_quota_slot(shop_id: int, path: str):
         if business_default:
             limit = int(business_default["daily_ai_query_limit"])
         else:
-            plan = db.execute(text("""
-                SELECT p.daily_ai_query_limit
-                FROM rm_shop_subscriptions s
-                JOIN rm_subscription_plans p ON p.plan_code=s.plan_code
-                WHERE s.shop_id=:shop
-                  AND ((s.status='ACTIVE' AND (s.current_period_end IS NULL OR s.current_period_end >= NOW()))
-                    OR (s.status='GRACE_PERIOD' AND s.current_period_end IS NOT NULL AND s.grace_period_end >= NOW()))
-                ORDER BY s.created_at DESC LIMIT 1
-            """), {"shop": resolved_shop_id}).first()
-            limit = int(plan[0]) if plan else 0
+            entitlement = get_shop_entitlements(db, resolved_shop_id)
+            limit = int(entitlement["daily_ai_query_limit"])
 
         reservation = None
         if limit > 0:

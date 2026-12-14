@@ -29,6 +29,7 @@ from subscription_entitlements import get_business_default_entitlement, get_shop
 logger = logging.getLogger(__name__)
 router = APIRouter()
 CASHFREE_API_VERSION = os.getenv("CASHFREE_API_VERSION", "2025-01-01")
+SUBSCRIPTION_TERMS_VERSION = "retailmind-subscription-v1-2026-12-14"
 
 PLANS = {
     "FREE": {"name": "Free Starter", "daily": 0},
@@ -40,6 +41,7 @@ PLANS = {
 class CreateSubscriptionBody(BaseModel):
     plan_code: str = Field(min_length=3, max_length=24)
     billing_interval: str = Field(default="MONTHLY", pattern="^(MONTHLY|YEARLY)$")
+    terms_accepted: bool = False
 
 def _shop_id(owner: dict) -> int:
     return int(owner["user_id"])
@@ -526,22 +528,47 @@ def get_ai_usage(db: Session = Depends(get_db), owner: dict = Depends(owner_only
     limit = int(entitlement["daily_ai_query_limit"])
     usage = db.execute(text("SELECT used_count FROM rm_ai_daily_usage WHERE shop_id=:shop AND usage_date=:day"), {"shop": shop_id, "day": today}).first()
     used = int(usage[0]) if usage else 0
-    return {"plan_code": plan_code, "plan_name": plan_name, "subscription_status": entitlement["status"], "default_grant": bool(entitlement.get("default_grant", False)), "usage": {"daily_limit": limit, "used": used, "remaining": max(0, limit-used), "resets_at": datetime.combine(today + timedelta(days=1), datetime.min.time()).replace(tzinfo=ZoneInfo("Asia/Kolkata")).isoformat()}}
+    return {
+        "plan_code": plan_code,
+        "plan_name": plan_name,
+        "subscription_status": entitlement["status"],
+        "status": entitlement["status"],
+        "read_only": bool(entitlement.get("read_only", False)),
+        "trial_started_at": entitlement.get("trial_started_at"),
+        "trial_ends_at": entitlement.get("trial_ends_at"),
+        "trial_day": entitlement.get("trial_day"),
+        "trial_days_remaining": entitlement.get("trial_days_remaining"),
+        "trial_reminder_due": bool(entitlement.get("trial_reminder_due", False)),
+        "default_grant": bool(entitlement.get("default_grant", False)),
+        "usage": {
+            "daily_limit": limit, "used": used,
+            "remaining": max(0, limit-used),
+            "resets_at": datetime.combine(today + timedelta(days=1), datetime.min.time()).replace(tzinfo=ZoneInfo("Asia/Kolkata")).isoformat(),
+        },
+    }
 
 @router.get("/api/billing/entitlements")
 def get_entitlements(db: Session = Depends(get_db), owner: dict = Depends(owner_only)):
     entitlement = get_shop_entitlements(db, _shop_id(owner))
     return {
         "plan_code": entitlement["plan_code"],
+        "plan_name": entitlement["plan_name"],
         "features": entitlement["features"],
         "daily_ai_query_limit": entitlement["daily_ai_query_limit"],
         "status": entitlement["status"],
+        "read_only": bool(entitlement.get("read_only", False)),
+        "trial_started_at": entitlement.get("trial_started_at"),
+        "trial_ends_at": entitlement.get("trial_ends_at"),
+        "trial_day": entitlement.get("trial_day"),
+        "trial_days_remaining": entitlement.get("trial_days_remaining"),
+        "trial_reminder_due": bool(entitlement.get("trial_reminder_due", False)),
         "default_grant": bool(entitlement.get("default_grant", False)),
     }
 
 @router.get("/api/billing/subscriptions/current")
 def get_current_subscription(db: Session = Depends(get_db), owner: dict = Depends(owner_only)):
     shop_id = _shop_id(owner)
+    entitlement = get_shop_entitlements(db, shop_id)
     default_entitlement = get_business_default_entitlement(db, shop_id)
     if default_entitlement:
         return {
@@ -562,9 +589,34 @@ def get_current_subscription(db: Session = Depends(get_db), owner: dict = Depend
         FROM rm_shop_subscriptions s JOIN rm_subscription_plans p ON p.plan_code=s.plan_code
         WHERE s.shop_id=:shop ORDER BY s.created_at DESC LIMIT 1
     """), {"shop": shop_id}).mappings().first()
+    trial_fields = {
+        "account_state": entitlement["status"],
+        "read_only": bool(entitlement.get("read_only", False)),
+        "trial_started_at": entitlement.get("trial_started_at"),
+        "trial_ends_at": entitlement.get("trial_ends_at"),
+        "trial_day": entitlement.get("trial_day"),
+        "trial_days_remaining": entitlement.get("trial_days_remaining"),
+        "trial_reminder_due": bool(entitlement.get("trial_reminder_due", False)),
+    }
     if not row:
-        return {"plan_code": "FREE", "plan_name": "Free Starter", "status": "FREE", "daily_ai_query_limit": 0}
-    return {k: (v.isoformat() if isinstance(v, datetime) else v) for k,v in dict(row).items() if k != "subscription_session_id"} | {"subscription_session_id": None}
+        return {
+            "plan_code": entitlement["plan_code"],
+            "plan_name": entitlement["plan_name"],
+            "status": entitlement["status"],
+            "account_state": entitlement["status"],
+            "daily_ai_query_limit": entitlement["daily_ai_query_limit"],
+            "cancel_at_period_end": False,
+            "subscription_session_id": None,
+            **trial_fields,
+        }
+    result = {
+        k: (v.isoformat() if isinstance(v, datetime) else v)
+        for k, v in dict(row).items()
+        if k != "subscription_session_id"
+    }
+    result["subscription_session_id"] = None
+    result.update(trial_fields)
+    return result
 
 @router.post("/api/billing/subscriptions")
 async def create_subscription(body: CreateSubscriptionBody, db: Session = Depends(get_db), owner: dict = Depends(owner_only)):
@@ -592,6 +644,19 @@ async def create_subscription(body: CreateSubscriptionBody, db: Session = Depend
             "code": "BUSINESS_DEFAULT_GRANT_ACTIVE",
             "current_plan": "BUSINESS",
             "message": "Business access is already enabled for this owner. No lower-tier checkout is required.",
+        })
+    current_entitlement = get_shop_entitlements(db, shop_id)
+    if current_entitlement["status"] == "FREE_TRIAL":
+        raise HTTPException(status_code=409, detail={
+            "code": "TRIAL_ACTIVE",
+            "status": "FREE_TRIAL",
+            "trial_ends_at": current_entitlement.get("trial_ends_at"),
+            "message": "Your seven-day free trial is active. No checkout or recurring mandate can be started until it ends.",
+        })
+    if body.terms_accepted is not True:
+        raise HTTPException(status_code=400, detail={
+            "code": "SUBSCRIPTION_TERMS_REQUIRED",
+            "message": "Review the plan price, recurring renewal terms and cancellation process, then explicitly accept before starting checkout.",
         })
 
     plan = db.execute(text("SELECT * FROM rm_subscription_plans WHERE plan_code=:code AND is_active=TRUE"), {"code": code}).mappings().first()
@@ -766,6 +831,8 @@ async def create_subscription(body: CreateSubscriptionBody, db: Session = Depend
                 SET plan_code=:plan,
                     billing_interval=:interval,
                     amount_paise=:amount,
+                    terms_accepted_at=NOW(),
+                    terms_version=:terms_version,
                     updated_at=NOW()
                 WHERE id=:id AND shop_id=:shop AND status='ACTIVE'
                   AND cancel_at_period_end=FALSE
@@ -773,6 +840,7 @@ async def create_subscription(body: CreateSubscriptionBody, db: Session = Depend
                 "plan": code,
                 "interval": body.billing_interval,
                 "amount": amount,
+                "terms_version": SUBSCRIPTION_TERMS_VERSION,
                 "id": subscription_id,
                 "shop": shop_id,
             })
@@ -889,9 +957,9 @@ async def create_subscription(body: CreateSubscriptionBody, db: Session = Depend
     local_sub_id = f"rm_{shop_id}_{local_id.replace('-', '')[:20]}"
     db.execute(text("""
         INSERT INTO rm_shop_subscriptions
-          (shop_id,plan_code,billing_interval,amount_paise,status,cashfree_subscription_id,created_at,updated_at)
-        VALUES (:shop,:plan,:interval,:amount,'CREATING',:cfid,NOW(),NOW())
-    """), {"shop":shop_id,"plan":code,"interval":body.billing_interval,"amount":amount,"cfid":local_sub_id})
+          (shop_id,plan_code,billing_interval,amount_paise,status,cashfree_subscription_id,terms_accepted_at,terms_version,created_at,updated_at)
+        VALUES (:shop,:plan,:interval,:amount,'CREATING',:cfid,NOW(),:terms_version,NOW(),NOW())
+    """), {"shop":shop_id,"plan":code,"interval":body.billing_interval,"amount":amount,"cfid":local_sub_id,"terms_version":SUBSCRIPTION_TERMS_VERSION})
     db.commit()
     amount_rupees = amount / 100
     plan_interval = "MONTH" if body.billing_interval == "MONTHLY" else "YEAR"

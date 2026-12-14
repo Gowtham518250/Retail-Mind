@@ -34,7 +34,7 @@ import re
 from subscription_entitlements import get_shop_entitlements, feature_is_allowed
 
 
-def test_free_entitlement_has_expected_core_features():
+def test_owner_without_paid_subscription_enters_expired_read_only_without_trial_record():
     class Result:
         def mappings(self):
             return self
@@ -42,14 +42,20 @@ def test_free_entitlement_has_expected_core_features():
         def first(self):
             return None
 
+        def all(self):
+            return [
+                {"features": {"sales": True, "voice_billing": True}, "daily_ai_query_limit": 75},
+            ]
+
     class DB:
         def execute(self, *_args, **_kwargs):
             return Result()
 
     ent = get_shop_entitlements(DB(), 123)
-    assert ent["plan_code"] == "FREE"
+    assert ent["plan_code"] == "EXPIRED"
+    assert ent["status"] == "EXPIRED"
+    assert ent["read_only"] is True
     assert ent["features"]["sales"] is True
-    assert ent["features"]["khata"] is True
     assert ent["daily_ai_query_limit"] == 0
 
 
@@ -404,6 +410,9 @@ def test_owner_orders_403_logs_subscription_entitlement_reason():
     assert "SUBSCRIPTION_FEATURE_DENIED" in middleware
     assert 'detail.get("feature", "online_orders")' in middleware
     assert 'detail.get("current_plan", "unknown")' in middleware
+    assert '"EXPIRED", "PAYMENT_PENDING"' in middleware
+    assert "mutation_methods" in middleware
+    assert "is_export" in middleware
 
 
 def test_cashfree_authorization_status_supports_both_provider_spellings():
