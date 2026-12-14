@@ -447,9 +447,8 @@ def test_cashfree_authorization_is_required_before_activation():
     assert _cashfree_auth_succeeded("FAILED", "ACTIVE") is False
 
 
-def test_authorized_mandate_initializes_subscription_period_and_entitlement():
-    from datetime import datetime
-    from subscription_billing import _activate_authorized_subscription
+def test_authorized_mandate_is_recorded_without_paid_entitlement():
+    from subscription_billing import _record_subscription_authorization
 
     class DB:
         def __init__(self):
@@ -459,24 +458,18 @@ def test_authorized_mandate_initializes_subscription_period_and_entitlement():
             self.calls.append((str(statement), params))
 
     db = DB()
-    now = datetime(2026, 11, 24, 12, 0, 0)
-    row = {
-        "id": 71,
-        "billing_interval": "MONTHLY",
-        "current_period_start": None,
-        "current_period_end": None,
-    }
+    row = {"id": 71, "status": "PENDING_AUTH"}
 
-    _activate_authorized_subscription(db, row, now, "SUCCESS")
+    _record_subscription_authorization(db, row, "SUCCESS")
 
     assert len(db.calls) == 1
     sql, params = db.calls[0]
-    assert "status='ACTIVE'" in sql
-    assert "current_period_end=COALESCE(current_period_end,:end)" in sql
-    assert params["id"] == 71
-    assert params["mandate_status"] == "SUCCESS"
-    assert params["start"] == now
-    assert params["end"] == datetime(2026, 12, 24, 12, 0, 0)
+    assert "mandate_status=:mandate_status" in sql
+    assert "status='ACTIVE'" not in sql
+    assert "current_period_start" not in sql
+    assert "current_period_end" not in sql
+    assert "status IN ('CREATING','PENDING_AUTH')" in sql
+    assert params == {"mandate_status": "SUCCESS", "id": 71}
 
 
 def test_authorized_yearly_mandate_handles_leap_day_period_end():
@@ -497,9 +490,7 @@ def test_subscription_reconciliation_route_is_registered():
     assert "/api/billing/subscriptions/reconcile" in paths
 
 
-def test_subscription_webhook_auth_success_activates_without_waiting_for_charge():
-    from pathlib import Path
-
+def test_subscription_webhook_mandate_authorization_does_not_activate_paid_plan():
     source = Path("subscription_billing.py").read_text(encoding="utf-8")
     webhook = source[source.index('@router.post("/api/billing/cashfree/webhook")'):]
     auth_parser = webhook[
@@ -511,14 +502,14 @@ def test_subscription_webhook_auth_success_activates_without_waiting_for_charge(
     ]
     assert "_cashfree_authorization_status" in auth_parser
     assert "_cashfree_auth_succeeded" in auth_branch
-    assert "_activate_authorized_subscription" in auth_branch
+    assert "_record_subscription_authorization" in auth_branch
+    assert "_activate_authorized_subscription" not in webhook
+    assert "CASHFREE_SUBSCRIPTION_MANDATE_AUTHORIZED_WAITING_FOR_PAYMENT" in auth_branch
     assert "status='PAYMENT_FAILED'" in auth_branch
-    assert "status='ACTIVE'" not in auth_branch  # activation is kept in the shared helper
+    assert "status='ACTIVE'" not in auth_branch
 
 
-def test_reconciliation_never_activates_a_pending_or_failed_mandate():
-    from pathlib import Path
-
+def test_reconciliation_records_mandate_authorization_but_keeps_checkout_pending():
     source = Path("subscription_billing.py").read_text(encoding="utf-8")
     start = source.index('@router.post("/api/billing/subscriptions/reconcile")')
     end = source.index('@router.post("/api/billing/subscriptions/{subscription_id}/cancel")', start)
@@ -528,11 +519,11 @@ def test_reconciliation_never_activates_a_pending_or_failed_mandate():
         reconcile.index("if _cashfree_auth_succeeded"):
         reconcile.index("terminal_provider_statuses")
     ]
-    pending_return = reconcile[reconcile.index('return {', reconcile.index("if auth_status:")):]
-    assert "_activate_authorized_subscription" in success_branch
-    assert '"status": "PENDING_AUTH"' in reconcile
+    assert "_record_subscription_authorization" in success_branch
+    assert "_activate_authorized_subscription" not in reconcile
+    assert '"status": "PENDING_AUTH"' in success_branch
     assert "_cashfree_auth_failed" in reconcile
-    assert "status='ACTIVE'" not in pending_return
+    assert "first subscription payment is confirmed" in success_branch
 
 
 def test_pending_checkout_without_cashfree_id_is_not_sent_to_provider():
@@ -941,3 +932,50 @@ def test_business_default_checkout_bypasses_paid_catalog_and_cashfree(monkeypatc
     assert result["default_grant"] is True
     assert result["requires_checkout"] is False
     assert db.execute_calls == 0
+
+
+def test_cashfree_payment_success_requires_payment_id_and_matching_amount():
+    from fastapi import HTTPException
+    from subscription_billing import _cashfree_payment_success_details
+
+    payment_id, amount_paise = _cashfree_payment_success_details(
+        {"cf_payment_id": "cf-pay-123", "payment_amount": "199.00"},
+        {},
+        19900,
+    )
+    assert payment_id == "cf-pay-123"
+    assert amount_paise == 19900
+
+    with pytest.raises(HTTPException) as missing_id:
+        _cashfree_payment_success_details(
+            {"payment_amount": "199.00"},
+            {},
+            19900,
+        )
+    assert missing_id.value.status_code == 400
+    assert missing_id.value.detail["code"] == "CASHFREE_PAYMENT_EVIDENCE_MISSING"
+
+    with pytest.raises(HTTPException) as missing_amount:
+        _cashfree_payment_success_details(
+            {"cf_payment_id": "cf-pay-123"},
+            {},
+            19900,
+        )
+    assert missing_amount.value.status_code == 400
+
+    with pytest.raises(HTTPException) as mismatched:
+        _cashfree_payment_success_details(
+            {"cf_payment_id": "cf-pay-123", "payment_amount": "1.00"},
+            {},
+            19900,
+        )
+    assert mismatched.value.status_code == 409
+    assert mismatched.value.detail["code"] == "CASHFREE_PAYMENT_AMOUNT_MISMATCH"
+
+
+def test_cashfree_webhook_requires_a_dedicated_webhook_secret():
+    source = Path("subscription_billing.py").read_text(encoding="utf-8")
+    webhook = source[source.index('@router.post("/api/billing/cashfree/webhook")'):]
+    secret_line = next(line for line in webhook.splitlines() if "secret = " in line)
+    assert 'os.getenv("CASHFREE_WEBHOOK_SECRET")' in secret_line
+    assert "CASHFREE_SECRET_KEY" not in secret_line
