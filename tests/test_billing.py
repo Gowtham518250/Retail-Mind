@@ -1086,14 +1086,17 @@ def test_cashfree_charge_checks_currency_and_exact_amount():
     from fastapi import HTTPException
     from subscription_billing import _cashfree_payment_success_details
 
+    # Cashfree's 2025-01-01 subscription webhook places payment fields
+    # directly under data, rather than a nested payment_details object.
     payment_id, amount_paise = _cashfree_payment_success_details(
+        {},
         {
+            "payment_id": "rm-plan-payment-123",
             "cf_payment_id": "cf-charge-123",
             "payment_amount": "199.00",
             "payment_currency": "INR",
             "payment_status": "SUCCESS",
         },
-        {},
         19900,
         expected_currency="INR",
     )
@@ -1102,13 +1105,14 @@ def test_cashfree_charge_checks_currency_and_exact_amount():
 
     with pytest.raises(HTTPException) as mismatch:
         _cashfree_payment_success_details(
+            {},
             {
+                "payment_id": "rm-plan-payment-124",
                 "cf_payment_id": "cf-charge-usd",
                 "payment_amount": "199.00",
                 "payment_currency": "USD",
                 "payment_status": "SUCCESS",
             },
-            {},
             19900,
             expected_currency="INR",
         )
