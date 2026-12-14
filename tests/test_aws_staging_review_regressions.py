@@ -104,3 +104,13 @@ def test_untrusted_cloudflare_header_is_ignored():
         cf_connecting_ip="203.0.113.9",
         trust_cf_connecting_ip=False,
     ) == "10.0.0.1"
+
+
+def test_subscription_write_guard_covers_owner_and_worker_shop_tokens():
+    from app import _subscription_guard_shop_id
+
+    assert _subscription_guard_shop_id({"sub": "42", "role": "OWNER"}) == 42
+    assert _subscription_guard_shop_id({"sub": "42", "role": "WORKER"}) == 42
+    assert _subscription_guard_shop_id({"sub": "42", "role": "CUSTOMER"}) is None
+    assert _subscription_guard_shop_id({"sub": "42", "role": "OWNER", "type": "refresh"}) is None
+    assert _subscription_guard_shop_id({"sub": "0", "role": "WORKER"}) is None
