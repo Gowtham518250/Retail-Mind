@@ -59,7 +59,7 @@ def test_load_balanced_template_sets_timeout_rolling_and_proxy_hops():
     source = Path("infrastructure/aws/retailmind-load-balanced-eb.yaml").read_text(encoding="utf-8")
     assert "OptionName: IdleTimeout\n          Value: '120'" in source
     assert "OptionName: DeploymentPolicy\n          Value: RollingWithAdditionalBatch" in source
-    assert "OptionName: TRUSTED_PROXY_HOPS\n          Value: '2'" in source
+    assert "OptionName: TRUSTED_PROXY_HOPS\n          Value: '1'" in source
 
 
 def test_alb_one_hop_uses_rightmost_appended_client_address():
