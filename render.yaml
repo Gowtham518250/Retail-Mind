@@ -11,6 +11,9 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.0
+      # Render sets this single-value header at its Cloudflare edge; do not trust caller-supplied X-Forwarded-For chains.
+      - key: TRUST_CF_CONNECTING_IP
+        value: "true"
       - key: DATABASE_URL
         sync: false
       - key: SECRET_KEY
