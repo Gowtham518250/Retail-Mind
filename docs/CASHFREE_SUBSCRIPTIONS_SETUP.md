@@ -58,6 +58,9 @@ For a separate production Elastic Beanstalk environment, set `RETAIL_MIND_AWS_SS
 
 Cashfree's webhook API version must match the backend configuration (`CASHFREE_API_VERSION=2025-01-01`).
 
+For `PERIODIC` plans, Cashfree also exposes the optional `subscription_first_charge_time` field. It controls when the first plan charge is scheduled after authorisation. Retail Mind currently leaves this field unset; confirm the provider's default first-charge schedule and the intended billing start date in sandbox before production. Do not assume the refundable authorisation date is the first paid billing date.
+
+
 **Important: `SUBSCRIPTION_PAYMENT_SUCCESS` may describe two distinct payment types:**
 - `payment_type: "AUTH"` is the refundable mandate authorisation. Retail Mind records the mandate status only; it does not create a plan-payment record, start a paid period, or grant paid features.
 - `payment_type: "CHARGE"` is the actual subscription charge. Retail Mind requires a non-empty Cashfree payment ID, the exact plan amount and the expected currency before recording the payment and activating the paid period.
