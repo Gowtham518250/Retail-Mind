@@ -450,7 +450,11 @@ else:
 # SECURITY MIDDLEWARE
 # ========================
 
-from host_validation import build_allowed_hosts, build_allowed_origins
+from host_validation import (
+    build_allowed_hosts,
+    build_allowed_origins,
+    filter_preview_amplify_origins,
+)
 
 # Render can assign a new onrender.com hostname when a service is recreated.
 # Keep explicit ALLOWED_HOSTS restrictions, but always add Render's authoritative
@@ -463,13 +467,12 @@ ALLOWED_HOSTS = build_allowed_hosts(os.environ)
 _EXTRA_ALLOWED_ORIGINS = ",".join(
     value
     for value in (
-        os.getenv("ALLOWED_ORIGINS", "").strip(),
+        filter_preview_amplify_origins(os.getenv("ALLOWED_ORIGINS", "")),
         "https://retail-mind-1-8fpk.onrender.com",
         "https://final-production-nwkl.onrender.com",
         "https://retail-mind-2gwn.onrender.com",
         "https://retail-mind-vkbp.onrender.com",
         "https://retail-mind-flutter-web.workers.dev",
-        "https://pr-134-ly35--final-production.amplify.app",
         "https://final-production.amplify.app",
     )
     if value
