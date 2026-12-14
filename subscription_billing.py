@@ -240,14 +240,26 @@ def _cashfree_payment_success_details(
     if amount_raw is None:
         amount_raw = data.get("amount")
     currency_raw = payment.get("payment_currency") or data.get("payment_currency")
+    payment_status = str(
+        payment.get("payment_status") or data.get("payment_status") or ""
+    ).strip().upper()
 
     payment_id = str(payment_id or "").strip()
-    if not payment_id or amount_raw is None:
+    if not payment_id or amount_raw is None or not currency_raw:
         raise HTTPException(
             status_code=400,
             detail={
                 "code": "CASHFREE_PAYMENT_EVIDENCE_MISSING",
                 "message": "The payment webhook did not contain a payment ID and amount. Paid access was not changed.",
+            },
+        )
+
+    if payment_status != "SUCCESS":
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "CASHFREE_PAYMENT_STATUS_NOT_SUCCESS",
+                "message": "Cashfree has not confirmed a successful charge. Paid access was not changed.",
             },
         )
 
