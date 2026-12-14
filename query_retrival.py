@@ -758,7 +758,7 @@ _KPI_PLAN_ALLOWED_WORDS = frozenset(
     of in on for from to till until upto up between and or at as so far now yet
     total totals sum overall all amount amounts value values count counts
     sale sales sold sell selling revenue turnover business shop shops shop's store stores
-    expense expenses spent spending item items unit units quantity quantities
+    expense expenses spend spent spending item items unit units quantity quantities
     make makes made making earn earns earned earning had have has having got generate generated
     come came happen happened
     rupee rupees rs inr
@@ -773,6 +773,12 @@ _KPI_PLAN_ALLOWED_WORDS = frozenset(
 def _kpi_residual_words(normalized_query: str) -> list[str]:
     """Words or unexplained numeric filters outside the pure KPI/date vocabulary."""
     month_words = set(_MONTH_LOOKUP)
+    normalized_query = _expand_shared_month_range(normalized_query)
+    normalized_query = re.sub(
+        r"\b(?:last|past|previous|rolling)\s+(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+(?:days?|weeks?|months?|years?)\b",
+        " ",
+        normalized_query,
+    )
     residual = []
     for word in re.findall(r"[a-z][a-z']*", normalized_query):
         if word in _KPI_PLAN_ALLOWED_WORDS or word in month_words:
@@ -856,7 +862,7 @@ def _make_deterministic_query_plan(query: str, date_scope: dict | None = None) -
         r"growth|forecast|refund|refunds|return|returns|pending|unpaid|paid)\b"
     )
     wants_sales = bool(re.search(r"\b(sale|sales|sold|sell|selling|revenue|turnover)\b", normalized))
-    wants_expenses = bool(re.search(r"\b(expense|expenses|spent|spending)\b", normalized))
+    wants_expenses = bool(re.search(r"\b(expense|expenses|spend|spent|spending)\b", normalized))
     unit_sales_cue = bool(
         re.search(r"\b(items?|units?|quantities|quantity)\b.{0,45}\b(sold|sell|selling|sales?)\b", normalized)
         or re.search(r"\b(sold|sell|selling|sales?)\b.{0,45}\b(items?|units?|quantities|quantity)\b", normalized)
@@ -1010,6 +1016,27 @@ def _named_dates(q: str, today: date) -> tuple[list[date], bool]:
     return [v for _, v in found if v is not None], any(v is None for _, v in found)
 
 
+_ORDINAL_DAY = r"(\d{1,2})(?:st|nd|rd|th)?"
+_SHARED_MONTH_RANGE_PATTERNS = (
+    (re.compile(rf"\b{_ORDINAL_DAY}\s*(?:to|till|until|through|-)\s*{_ORDINAL_DAY}\s+(?:of\s+)?({_MONTH_WORDS})\b\.?(,?\s+20\d{{2}})?"), (1, 2, 3, 4)),
+    (re.compile(rf"\bbetween\s+{_ORDINAL_DAY}\s+and\s+{_ORDINAL_DAY}\s+(?:of\s+)?({_MONTH_WORDS})\b\.?(,?\s+20\d{{2}})?"), (1, 2, 3, 4)),
+    (re.compile(rf"\b({_MONTH_WORDS})\b\.?\s+{_ORDINAL_DAY}\s*(?:to|till|until|through|-)\s*{_ORDINAL_DAY}(?![\d/-])(?!\s+(?:{_MONTH_WORDS})\b)(,?\s+20\d{{2}})?"), (2, 3, 1, 4)),
+    (re.compile(rf"\bbetween\s+({_MONTH_WORDS})\b\.?\s+{_ORDINAL_DAY}\s+and\s+{_ORDINAL_DAY}(?![\d/-])(?!\s+(?:{_MONTH_WORDS})\b)(,?\s+20\d{{2}})?"), (2, 3, 1, 4)),
+)
+
+
+def _expand_shared_month_range(q: str) -> str:
+    """Expand a date range in which the month appears only once."""
+    for pattern, (first, second, month, year) in _SHARED_MONTH_RANGE_PATTERNS:
+        def expand(match, first=first, second=second, month=month, year=year):
+            suffix = f"{match.group(month)} {(match.group(year) or '').strip(', ')}".strip()
+            return f"from {match.group(first)} {suffix} to {match.group(second)} {suffix}"
+        q, replaced = pattern.subn(expand, q, count=1)
+        if replaced:
+            return q.replace("from from ", "from ").replace("between from ", "from ")
+    return q
+
+
 def _scope_range(start: date, end: date, label: str) -> dict:
     if start > end:
         start, end = end, start
@@ -1024,6 +1051,7 @@ def _resolve_explicit_date_scope(query: str) -> dict:
     """
     today = _business_dates()[0]
     q = re.sub(r"\s+", " ", (query or "").lower()).strip()
+    q = _expand_shared_month_range(q)
 
     # Rolling windows are checked before "today": a phrase such as
     # "sales in the last 1 month up to today" is a range, not today-only.
@@ -1206,7 +1234,7 @@ def _resolve_explicit_date_scope(query: str) -> dict:
     if re.search(r"\b(today|today's|todays)\b", q):
         return {"kind": "exact", "start_date": today, "end_date": today, "label": "today"}
 
-    if re.search(r"\byesterday(?:'s)?\b", q):
+    if re.search(r"\byesterday(?:'?s)?\b", q):
         yesterday = today - timedelta(days=1)
         return {
             "kind": "exact",
@@ -1286,7 +1314,8 @@ def _has_unresolved_date_intent(query: str, resolved_scope: dict | None = None) 
         r"\b(?:from|between)\b.*\b(?:january|february|march|april|may|june|july|august|september|october|november|december)\b",
         r"\b(?:today|yesterday|tomorrow|last night|this morning|this evening)\b",
         r"\b(?:on|last|this|coming|next)\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b",
-        r"\bon\s+the\s+\d{1,2}(?:st|nd|rd|th)\b",
+        r"\bon\s+(?:the\s+)?\d{1,2}(?:st|nd|rd|th)\b",
+        r"\b(?:last|past|previous|this|coming|next)\s+(?:weekend|fortnight)\b",
         r"\b(?:last|past)\s+(?:\d+\s+)?(?:hours?|minutes?)\b",
         r"\b(?:\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:hours?|weeks?|months?|years?)\s+ago\b",
     )
@@ -1302,7 +1331,7 @@ def _fast_business_query(
     """Answer supported aggregate KPIs with tenant-scoped, deterministic SQL."""
     normalized = re.sub(r"\s+", " ", (query or "").lower()).strip()
     wants_sales = bool(re.search(r"\b(sale|sales|sold|sell|selling|revenue|turnover)\b", normalized))
-    wants_expense = bool(re.search(r"\b(expense|expenses|spent|spending)\b", normalized))
+    wants_expense = bool(re.search(r"\b(expense|expenses|spend|spent|spending)\b", normalized))
     if not (wants_sales or wants_expense):
         return None
 
@@ -1593,6 +1622,14 @@ _PRODUCT_SALES_QUERY_STOPWORDS = {
 }
 
 
+_PRODUCT_SALES_ANALYSIS_WORDS = frozenset(
+    """worst bottom not no never without unsold slow slowest slowly fast fastest popular poor poorly
+    least less more than average avg mean compare compared comparison versus vs trend trends
+    growth forecast predict breakdown wise summary report performance profit margin zero
+    increase increased decrease decreased drop dropped""".split()
+)
+
+
 def _extract_product_sales_search_terms(query: str) -> list[str]:
     """Keep product-identifying words while removing sales-question vocabulary."""
     normalized = re.sub(r"\s+", " ", str(query or "").casefold()).strip()
@@ -1636,7 +1673,10 @@ def _product_sales_search_terms(
         return []
     if canonical_names:
         return canonical_names
-    return _extract_product_sales_search_terms(query)
+    terms = _extract_product_sales_search_terms(query)
+    if _PRODUCT_SALES_ANALYSIS_WORDS.intersection(terms):
+        return []
+    return terms
 
 
 def _is_product_quantity_aggregate_query(query: str) -> bool:

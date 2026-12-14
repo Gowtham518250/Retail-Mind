@@ -3290,6 +3290,11 @@ def _voice_billing_display_case_spoken_phrase(value: str) -> str:
             words.append(word)
     return " ".join(words)
 
+_VOICE_BILLING_TOTAL_PHRASE_RE = re.compile(
+    r"\b(?:for all|all together|altogether|in all)\b", re.IGNORECASE
+)
+
+
 def _voice_billing_source_line_product_tokens(
     evidence_transcripts: tuple[str, ...] | list[str],
     *,
@@ -3318,7 +3323,8 @@ def _voice_billing_source_line_product_tokens(
     product_tokens: list[str] = []
     fraction_quantity_words = set(_VB_FRACTION_WORDS) | {"sawa"}
     for evidence in evidence_transcripts:
-        raw_tokens = str(evidence or "").split()
+        # Preserve legitimate names such as "All Out"; strip only total phrases.
+        raw_tokens = _VOICE_BILLING_TOTAL_PHRASE_RE.sub(" ", str(evidence or "")).split()
         token_pairs = []
         for raw_token in raw_tokens:
             normalized_parts = _voice_billing_normalize(raw_token).split()
@@ -3858,12 +3864,20 @@ def _voice_billing_product_anchor_phrases(values, transcript: str) -> list[str]:
         if not normalized:
             continue
         product_tokens.update(_voice_billing_expanded_tokens(normalized))
-        if (
-            len(normalized) >= 2
-            and f" {normalized} " in padded_context
-            and normalized not in phrases
-        ):
-            phrases.append(normalized)
+        if len(normalized) < 2:
+            continue
+        if f" {normalized} " in padded_context:
+            if normalized not in phrases:
+                phrases.append(normalized)
+            continue
+        # Match singular/plural equivalents and keep the source spelling.
+        words = context.split()
+        width = len(normalized.split())
+        folded = _voice_billing_fold_phrase(normalized)
+        for start in range(len(words) - width + 1):
+            span = " ".join(words[start:start + width])
+            if _voice_billing_fold_phrase(span) == folded and span not in phrases:
+                phrases.append(span)
 
     if phrases:
         return sorted(phrases, key=lambda phrase: (len(phrase.split()), len(phrase)), reverse=True)
@@ -3993,6 +4007,40 @@ def _voice_billing_has_explicit_rate_cue(
         if rate_pattern.search(rate_context):
             return True
     return False
+
+
+_VOICE_BILLING_MAX_UNMARKED_COUNT = Decimal("12")
+
+
+def _voice_billing_claimed_number_boundary(
+    between: str, previous_row: Any, next_row: Any
+) -> Optional[int]:
+    """Split adjacent lines only when extracted rows account for each number."""
+    if not isinstance(previous_row, dict) or not isinstance(next_row, dict):
+        return None
+    numbers = []
+    for match in re.finditer(r"\S+", between):
+        value = _voice_billing_number_value(match.group(0).strip(".,;:!?()[]"))
+        if value is not None:
+            numbers.append((match, value))
+    price = _voice_billing_parse_model_decimal(
+        previous_row.get("spoken_price_amount"), currency=True
+    )
+    count = _voice_billing_parse_model_decimal(
+        next_row.get("quantity", next_row.get("qty"))
+    )
+    if count is None:
+        return None
+    count_fits = count <= _VOICE_BILLING_MAX_UNMARKED_COUNT
+    if len(numbers) == 2 and price == numbers[0][1] and count == numbers[1][1] and count_fits:
+        return numbers[1][0].start()
+    if len(numbers) == 1:
+        match, value = numbers[0]
+        if not price and count == value and count_fits:
+            return match.start()
+        if price == value and count == 1:
+            return match.end()
+    return None
 
 
 def _voice_billing_item_evidence_transcripts(
@@ -4229,6 +4277,10 @@ def _voice_billing_item_evidence_transcripts(
                 # for count-based sales that do not speak kg/pcs/litre.
                 offset = separated_quantity_start(prefix)
             if offset is None:
+                offset = _voice_billing_claimed_number_boundary(
+                    prefix, rows[spans[current_position - 1][2]], raw_item
+                )
+            if offset is None:
                 # Without a line-local quantity boundary, this item's evidence
                 # cannot be separated from the previous line's trailing price.
                 continue
@@ -4241,6 +4293,10 @@ def _voice_billing_item_evidence_transcripts(
             next_quantity_offset = quantity_start(between)
             if next_quantity_offset is None:
                 next_quantity_offset = separated_quantity_start(between)
+            if next_quantity_offset is None:
+                next_quantity_offset = _voice_billing_claimed_number_boundary(
+                    between, raw_item, rows[spans[current_position + 1][2]]
+                )
             if next_quantity_offset is None:
                 # Do not let the next item's quantity/price validate this line.
                 continue
@@ -5298,7 +5354,7 @@ async def parse_voice_billing(
         # that ₹30 is the total for all items. Do not let an AI label override
         # this source-language POS convention.
         explicit_line_total = bool(re.search(
-            r"(?:\\btotal\\b|\\baltogether\\b|\\bfor all\\b|"
+            r"(?:\btotal\b|\baltogether\b|\bfor all\b|\ball together\b|\bin all\b|"
             r"మొత్తం|అన్నింటికి|కలిపి|మొత్తానికి|कुल|सबका|மொத்தம்|ಒಟ್ಟು|മൊത്തം)",
             " ".join(str(value or "") for value in item_evidence_transcripts),
             flags=re.IGNORECASE,
