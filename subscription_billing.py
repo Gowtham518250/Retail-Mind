@@ -29,6 +29,7 @@ from subscription_entitlements import get_business_default_entitlement, get_shop
 logger = logging.getLogger(__name__)
 router = APIRouter()
 CASHFREE_API_VERSION = os.getenv("CASHFREE_API_VERSION", "2025-01-01")
+SUBSCRIPTION_TERMS_VERSION = "retailmind-subscription-v1-2026-12-14"
 
 PLANS = {
     "FREE": {"name": "Free Starter", "daily": 0},
@@ -830,6 +831,8 @@ async def create_subscription(body: CreateSubscriptionBody, db: Session = Depend
                 SET plan_code=:plan,
                     billing_interval=:interval,
                     amount_paise=:amount,
+                    terms_accepted_at=NOW(),
+                    terms_version=:terms_version,
                     updated_at=NOW()
                 WHERE id=:id AND shop_id=:shop AND status='ACTIVE'
                   AND cancel_at_period_end=FALSE
@@ -837,6 +840,7 @@ async def create_subscription(body: CreateSubscriptionBody, db: Session = Depend
                 "plan": code,
                 "interval": body.billing_interval,
                 "amount": amount,
+                "terms_version": SUBSCRIPTION_TERMS_VERSION,
                 "id": subscription_id,
                 "shop": shop_id,
             })
@@ -953,9 +957,9 @@ async def create_subscription(body: CreateSubscriptionBody, db: Session = Depend
     local_sub_id = f"rm_{shop_id}_{local_id.replace('-', '')[:20]}"
     db.execute(text("""
         INSERT INTO rm_shop_subscriptions
-          (shop_id,plan_code,billing_interval,amount_paise,status,cashfree_subscription_id,created_at,updated_at)
-        VALUES (:shop,:plan,:interval,:amount,'CREATING',:cfid,NOW(),NOW())
-    """), {"shop":shop_id,"plan":code,"interval":body.billing_interval,"amount":amount,"cfid":local_sub_id})
+          (shop_id,plan_code,billing_interval,amount_paise,status,cashfree_subscription_id,terms_accepted_at,terms_version,created_at,updated_at)
+        VALUES (:shop,:plan,:interval,:amount,'CREATING',:cfid,NOW(),:terms_version,NOW(),NOW())
+    """), {"shop":shop_id,"plan":code,"interval":body.billing_interval,"amount":amount,"cfid":local_sub_id,"terms_version":SUBSCRIPTION_TERMS_VERSION})
     db.commit()
     amount_rupees = amount / 100
     plan_interval = "MONTH" if body.billing_interval == "MONTHLY" else "YEAR"
