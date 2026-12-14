@@ -69,13 +69,24 @@ def test_explicit_origins_reject_wildcards_paths_and_cleartext_public_http():
     assert "https://query.example.com" not in origins
 
 
-def test_amplify_pr_preview_origin_is_allowed_exactly():
+def test_production_amplify_origin_is_allowed_and_preview_origins_are_filtered():
+    from host_validation import filter_preview_amplify_origins
+
     hosts = build_allowed_hosts({"ALLOWED_HOSTS": "api.example.com"})
-    origins = build_allowed_origins(
-        hosts,
-        "https://pr-134-ly35--final-production.amplify.app/",
+    configured = (
+        "https://retail-mind-1.onrender.com,"
+        "https://preview-q2a6-final-production.amplify.app,"
+        "https://preview-q2a6--final-production.amplify.app,"
+        "https://pr-135-l4bp--final-production.amplify.app,"
+        "https://pr-134-ly35--final-production.amplify.app,"
+        "https://final-production.amplify.app"
     )
 
-    assert "https://pr-134-ly35--final-production.amplify.app" in origins
-    assert "https://pr-134-ly35--final-production.amplify.app/" not in origins
-    assert origins.count("https://pr-134-ly35--final-production.amplify.app") == 1
+    filtered = filter_preview_amplify_origins(configured)
+    origins = build_allowed_origins(hosts, filtered)
+
+    assert "https://retail-mind-1.onrender.com" in origins
+    assert "https://final-production.amplify.app" in origins
+    assert not any("preview-" in origin for origin in origins)
+    assert not any(origin.startswith("https://pr-") for origin in origins)
+    assert origins.count("https://final-production.amplify.app") == 1
