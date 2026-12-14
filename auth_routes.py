@@ -10,6 +10,7 @@ import requests
 from db import get_db
 from models import User, ShopProfile, Worker, EmailOtpChallenge, RefreshToken, SessionToken
 from security import hash_password, verify_password, create_access_token, create_refresh_token, ROLE_OWNER, VALID_ROLES, get_current_user, check_login_lockout, record_login_failure, record_login_success
+from subscription_entitlements import start_shop_trial
 from jwt_session_service import persist_jwt_session, rotate_jwt_refresh_token
 from email_notifications import EmailNotificationService
 from rate_limiter import rate_limit_endpoint, get_client_ip, ip_rate_limiter
@@ -104,6 +105,7 @@ def register(user: UserCreate, background_tasks: BackgroundTasks, db: Session = 
                 shop_name_value = user.shop_name.strip() if user.shop_name and user.shop_name.strip() else f"{user.username}'s Shop"
                 shop_profile = ShopProfile(shop_id=new_user.id, shop_name=shop_name_value)
                 db.add(shop_profile)
+                start_shop_trial(db, new_user.id)
 
         # Refresh to load generated fields and persist the user/shop to the database
         db.refresh(new_user)
@@ -872,6 +874,7 @@ def google_login(data: GoogleLoginRequest, request: Request, db: Session = Depen
                     email=google_email,
                 )
             )
+            start_shop_trial(db, db_user.id)
             db.commit()
             db.refresh(db_user)
         except IntegrityError:

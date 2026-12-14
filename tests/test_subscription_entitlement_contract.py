@@ -54,4 +54,4 @@ def test_ai_quota_middleware_uses_allowlisted_business_daily_limit():
     assert "_reserve_ai_quota_slot" in dispatch_source
     assert "get_business_default_entitlement(db, shop_id)" in combined_source
     assert 'limit = int(business_default["daily_ai_query_limit"])' in combined_source
-    assert "FROM rm_shop_subscriptions s" in combined_source
+    assert "get_shop_entitlements(db, shop_id)" in combined_source

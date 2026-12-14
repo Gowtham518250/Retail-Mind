@@ -154,84 +154,85 @@ api = FastAPI(
     openapi_url="/openapi.json" if _API_DOCS_ENABLED else None,
 )
 
-# Enforce paid entitlements on owner-only management APIs. Customer storefront and
-# customer checkout routes intentionally remain outside this owner feature gate.
+# Enforce online-order plan features and read-only account state on expired trials.
+# GET requests and export endpoints remain available after expiry.
 @api.middleware("http")
 async def subscription_feature_enforcement(request: Request, call_next):
     path = request.url.path
-    protected_prefixes = (
-        "/store/owner/orders",
-        "/store/owner/reviews",
+    method = request.method.upper()
+    mutation_methods = {"POST", "PUT", "PATCH", "DELETE"}
+    online_order_prefixes = ("/store/owner/orders", "/store/owner/reviews")
+    online_order_mutation = method in mutation_methods and path.startswith(online_order_prefixes)
+    exempt_write_prefixes = ("/auth/", "/api/billing/", "/api/observability/log", "/store/customer/")
+    is_export = "export" in path.lower()
+    expired_write_check = (
+        method in mutation_methods
+        and not path.startswith(exempt_write_prefixes)
+        and not is_export
     )
-    if not path.startswith(protected_prefixes):
+    if not online_order_mutation and not expired_write_check:
         return await call_next(request)
 
     authorization = request.headers.get("Authorization", "")
     if not authorization.lower().startswith("bearer "):
-        return JSONResponse(
-            status_code=401,
-            content={"detail": "Authentication required."},
-        )
-
-    def _verify_entitlement():
-        db_generator = get_db()
-        db = next(db_generator)
-        try:
-            require_shop_feature(db, owner_user_id, "online_orders")
-        finally:
-            try:
-                db_generator.close()
-            except Exception:
-                logger.exception("Could not close subscription entitlement DB session")
+        if online_order_mutation:
+            return JSONResponse(status_code=401, content={"detail": "Authentication required."})
+        return await call_next(request)
 
     try:
         from security import decode_token
-        from subscription_entitlements import require_shop_feature
-
+        from subscription_entitlements import get_shop_entitlements, require_shop_feature
         payload = decode_token(authorization.split(" ", 1)[1].strip())
-        if (
-            payload.get("type") not in (None, "access")
-            or str(payload.get("role", "")).upper() != "OWNER"
-        ):
-            return JSONResponse(
-                status_code=403,
-                content={"detail": "Owner access required."},
-            )
-
+        if payload.get("type") not in (None, "access") or str(payload.get("role", "")).upper() != "OWNER":
+            return await call_next(request)
         try:
             owner_user_id = int(payload.get("sub"))
             if owner_user_id <= 0:
                 raise ValueError("Invalid owner ID")
         except (TypeError, ValueError):
-            return JSONResponse(
-                status_code=401,
-                content={"detail": "Invalid access token."},
-            )
+            return JSONResponse(status_code=401, content={"detail": "Invalid access token."})
+
+        def _verify_entitlement():
+            db_generator = get_db()
+            db = next(db_generator)
+            try:
+                entitlement = get_shop_entitlements(db, owner_user_id)
+                if expired_write_check and entitlement["status"] in {"EXPIRED", "PAYMENT_PENDING"}:
+                    raise HTTPException(status_code=403, detail={
+                        "code": "SUBSCRIPTION_REQUIRED",
+                        "status": entitlement["status"],
+                        "read_only": True,
+                        "message": (
+                            "Your free trial or payment verification has ended. "
+                            "Your business records remain available in read-only mode. "
+                            "Choose a subscription to resume changes."
+                        ),
+                        "upgrade_path": "/subscriptions",
+                    })
+                if online_order_mutation:
+                    require_shop_feature(db, owner_user_id, "online_orders")
+            finally:
+                try:
+                    db_generator.close()
+                except Exception:
+                    logger.exception("Could not close subscription entitlement DB session")
 
         await run_in_threadpool(_verify_entitlement)
     except HTTPException as exc:
         if exc.status_code == 403:
             detail = exc.detail if isinstance(exc.detail, dict) else {}
             logger.warning(
-                "SUBSCRIPTION_FEATURE_DENIED path=%s shop_id=%s feature=%s "
-                "current_plan=%s code=%s",
+                "SUBSCRIPTION_FEATURE_DENIED path=%s shop_id=%s feature=%s current_plan=%s code=%s",
                 path,
                 locals().get("owner_user_id", "unknown"),
                 detail.get("feature", "online_orders"),
                 detail.get("current_plan", "unknown"),
                 detail.get("code", "OWNER_ACCESS_REQUIRED"),
             )
-        return JSONResponse(
-            status_code=exc.status_code,
-            content={"detail": exc.detail},
-        )
+        return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
     except Exception:
         logger.exception("Subscription entitlement enforcement failed")
-        return JSONResponse(
-            status_code=503,
-            content={"detail": "Subscription access could not be verified."},
-        )
-
+        return JSONResponse(status_code=503, content={"detail": "Subscription access could not be verified."})
     return await call_next(request)
 
 
