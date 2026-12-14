@@ -992,7 +992,7 @@ def test_cashfree_web_return_only_redirects_to_trusted_frontend(monkeypatch):
 
     class ReturnRequest:
         async def form(self):
-            return {"subscription_id": "rm_42_test-subscription"}
+            return {"subscriptionId": "rm_42_test-subscription"}
 
     response = asyncio.run(cashfree_subscription_return(ReturnRequest()))
 
