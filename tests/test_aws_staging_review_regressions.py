@@ -62,9 +62,39 @@ def test_load_balanced_template_sets_timeout_rolling_and_proxy_hops():
     assert "OptionName: TRUSTED_PROXY_HOPS\n          Value: '2'" in source
 
 
-def test_client_ip_one_hop_uses_rightmost_forwarded_address():
+def test_alb_one_hop_uses_rightmost_appended_client_address():
+    from rate_limiter import extract_client_ip_from_headers
+
+    # ALB appends the connecting client address after any caller-supplied XFF.
+    assert extract_client_ip_from_headers(
+        "6.6.6.6, 198.51.100.17, 203.0.113.9",
+        None,
+        "10.0.0.1",
+        trusted_hops=1,
+    ) == "203.0.113.9"
+
+
+def test_cloudflare_client_ip_is_used_only_when_explicitly_trusted():
     from rate_limiter import extract_client_ip_from_headers
 
     assert extract_client_ip_from_headers(
-        "203.0.113.9", None, "10.0.0.1", trusted_hops=1
+        "6.6.6.6, 198.51.100.17",
+        None,
+        "10.0.0.1",
+        trusted_hops=0,
+        cf_connecting_ip="203.0.113.9",
+        trust_cf_connecting_ip=True,
     ) == "203.0.113.9"
+
+
+def test_untrusted_cloudflare_header_is_ignored():
+    from rate_limiter import extract_client_ip_from_headers
+
+    assert extract_client_ip_from_headers(
+        "6.6.6.6",
+        None,
+        "10.0.0.1",
+        trusted_hops=0,
+        cf_connecting_ip="203.0.113.9",
+        trust_cf_connecting_ip=False,
+    ) == "10.0.0.1"
