@@ -18,6 +18,8 @@ This PR contains infrastructure definitions only. It does not create, modify, or
 
 Template: `infrastructure/aws/retailmind-load-balanced-eb.yaml`
 
+**Account prerequisite check (2026-12-14):** The target region currently has no issued or pending ACM certificates and the connected account has no Route 53 hosted zones. No ALB or HTTPS listener has been provisioned. A customer-controlled API DNS name and an issued ACM certificate in `ap-southeast-2` are still required before Stage A can be applied and the frontend can be cut over.
+
 Before using the template:
 1. Choose an API DNS name under a domain Retail Mind controls (for example `api.example.com`).
 2. Request and validate an ACM certificate for that exact DNS name in `ap-southeast-2`.
@@ -48,13 +50,29 @@ The default HTTP listener is disabled in this configuration so API traffic is HT
 
 Template: `infrastructure/aws/retailmind-background-services.yaml`
 
+### Deployment record — 2026-12-14
+
+CloudFormation stack `retailmind-staging-background-services` in `ap-southeast-2` reached `CREATE_COMPLETE` with all 8 resources in `CREATE_COMPLETE`.
+
+- Main queue: `retailmind-staging-background-services-BackgroundJobsQueue-hsHb2Uzz4RnM`
+- DLQ: `retailmind-staging-background-service-BackgroundJobsDeadLetterQueue-HZD6Kj8LkR1V`
+- Artifact bucket: `retailmind-staging-backgr-persistentartifactsbucke-5pmbarvdafyh`
+- Worker role: `retailmind-staging-background-services-WorkerRole-OZbIifKnSmY0`
+- Worker instance profile: `retailmind-staging-background-services-WorkerInstanceProfile-BPt3K3jfbBR1`
+
+The existing web EC2 role has a producer policy limited to `sqs:SendMessage` and the artifact bucket prefixes. The dedicated worker role has queue receive/delete/visibility permissions. S3 public access block, AES256 encryption, bucket-owner-enforced ownership, versioning and the HTTPS-only bucket policy were verified. Both SQS queues use managed encryption and long polling; the main queue has a 300-second visibility timeout and a five-receive DLQ redrive policy.
+
+**Application integration is not active yet:** no current API route has been switched to enqueue jobs, no worker process/EC2 environment is running, and the new S3 bucket has not yet received application artifacts. This infrastructure is ready for a separately tested application/worker integration PR.
+
 Creates:
 - An encrypted standard SQS queue with long polling and a 5-receive DLQ policy.
+- A dedicated, stack-scoped CloudFormation execution role with a trust policy limited to this named staging stack; S3 and SQS permissions are restricted to the generated Retail Mind staging resource-name prefixes.
+- Explicit Project, Environment and ManagedBy tags on created SQS, S3 and worker-role resources to satisfy the account's organization tag controls.
 - An encrypted DLQ retaining failed jobs for 14 days.
 - A private, encrypted, versioned S3 bucket for indexes, RAG source artifacts and job inputs/outputs.
 - A least-privilege IAM policy attached to the existing Beanstalk EC2 role, scoped to this queue and the bucket prefixes `indexes/`, `rag/` and `jobs/`.
 
-The queue is infrastructure only; this PR does not switch current synchronous features into background jobs or start a consumer process. The existing Beanstalk web role receives send-only SQS access, while a separate EC2 worker role and instance profile receive consume permissions. A follow-up application PR must define job schemas, idempotency keys, retry policy, visibility extension, graceful shutdown, metrics and a dedicated worker process before business operations are routed through SQS. Producers must not enqueue raw credentials, payment details or large audio/document payloads; put large inputs in S3 and send object keys.
+The queue is infrastructure only; this PR does not switch current synchronous features into background jobs or start a consumer process. The CloudFormation deployment must use the dedicated `RetailMindCloudFormationStagingExecutionRole` created during the staging rollout; do not execute the stack without that RoleARN because the account's temporary caller session can expire during resource provisioning. The existing Beanstalk web role receives send-only SQS access, while a separate EC2 worker role and instance profile receive consume permissions. A follow-up application PR must define job schemas, idempotency keys, retry policy, visibility extension, graceful shutdown, metrics and a dedicated worker process before business operations are routed through SQS. Producers must not enqueue raw credentials, payment details or large audio/document payloads; put large inputs in S3 and send object keys.
 
 ## Stage C — database high availability and connection management
 
