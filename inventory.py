@@ -2434,6 +2434,27 @@ def _voice_billing_detect_display_language(
     return matches[0] if len(matches) == 1 else "auto"
 
 
+def _voice_billing_effective_language(
+    transcript: str,
+    requested_language: str = "auto",
+    detected_language: str = "",
+) -> str:
+    """Prefer clear transcript script to provider metadata in automatic mode.
+
+    Explicit user-selected locales remain authoritative. For auto detection,
+    native script is stronger evidence than Sarvam's language label; provider
+    metadata remains the fallback for Romanized or ambiguous transcripts.
+    """
+    requested = _voice_billing_base_language_code(requested_language or "auto")
+    if requested != "auto":
+        return requested
+    script_language = _voice_billing_detect_display_language(transcript, "auto")
+    if script_language != "auto":
+        return script_language
+    detected = _voice_billing_base_language_code(detected_language or "auto")
+    return detected if detected != "auto" else "auto"
+
+
 def _voice_billing_safe_alias_product_phrase(product_name: str) -> str:
     """Return product-name evidence without pack/size tokens that were not spoken."""
     kept = []
@@ -6238,10 +6259,19 @@ async def parse_voice_billing_audio(
             },
         }
 
-    effective_language = language_code
-    if language_code in {"", "auto", "und"} and detected_language:
-        # Use Saaras' agreed detected locale when the UI requested automatic detection.
-        effective_language = detected_language
+    effective_language = _voice_billing_effective_language(
+        transcript,
+        requested_language=language_code,
+        detected_language=detected_language,
+    )
+    if detected_language and effective_language != detected_language:
+        # Native script is stronger evidence than the provider's agreed locale.
+        # Log only language codes; never log cashier speech.
+        logging.info(
+            "voice-billing language metadata overridden by transcript script: provider=%s effective=%s",
+            detected_language,
+            effective_language,
+        )
     sarvam_english_translation = ""
 
     parsed = await parse_voice_billing(
