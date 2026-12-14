@@ -169,8 +169,8 @@ def _subscription_guard_shop_id(payload: dict) -> int | None:
     try:
         shop_id = int(payload.get("sub"))
     except (TypeError, ValueError):
-        return None
-    return shop_id if shop_id > 0 else None
+        return 0
+    return shop_id if shop_id > 0 else 0
 
 
 # Enforce online-order plan features and read-only account state on expired trials.
@@ -205,6 +205,8 @@ async def subscription_feature_enforcement(request: Request, call_next):
         shop_id = _subscription_guard_shop_id(payload)
         if shop_id is None:
             return await call_next(request)
+        if shop_id <= 0:
+            return JSONResponse(status_code=401, content={"detail": "Invalid access token."})
 
         def _verify_entitlement():
             db_generator = get_db()
