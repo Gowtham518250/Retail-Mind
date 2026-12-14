@@ -29,8 +29,6 @@ on:
       - "tests/test_aws_runtime_config.py"
       - "tests/test_billing.py"
       - "tests/test_subscription_entitlement_contract.py"
-      - "tests/test_subscription_trial_access.py"
-      - "alembic/versions/070_seven_day_owner_trials.py"
       - "alembic/versions/053_agentic_assistant.py"
       - "alembic/versions/054_agentic_khata_ledger_idempotency.py"
       - "tests/test_agent_registry.py"
@@ -80,7 +78,7 @@ jobs:
 
       - name: Compile changed Python modules
         run: |
-          python -m compileall -q agentic sarvam_tts.py subscription_quota_middleware.py subscription_entitlements.py auth_routes.py models.py app.py aws_runtime_config.py production_app.py subscription_billing.py alembic/versions/070_seven_day_owner_trials.py
+          python -m compileall -q agentic sarvam_tts.py subscription_quota_middleware.py subscription_entitlements.py auth_routes.py models.py app.py aws_runtime_config.py production_app.py subscription_billing.py
 
       - name: Run agent and adjacent regression tests
         run: |
