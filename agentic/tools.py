@@ -720,6 +720,12 @@ _COMMON_NON_CUSTOMER_WORDS = {
 }
 
 
+_BILL_DEBT_ACTION_PATTERN = (
+    r"(?:borrow(?:ed|ing)?|barrow(?:ed|ing)?|owe|owes|owed|due|"
+    r"outstanding|balance|pending|receivable)"
+)
+
+
 def _extract_bill_customer_name(value: str) -> Optional[str]:
     """Read a customer name only from explicit bill/customer identity wording."""
     text = " ".join(str(value or "").split())
@@ -736,10 +742,10 @@ def _extract_bill_customer_name(value: str) -> Optional[str]:
 
     patterns = (
         r"\b(?:customer(?:\s+name)?\s*(?:is|:|-)\s*|customer\s+name\s+)([^,;()]{2,100}?)"
-        r"(?=\s*(?:\(|,|;|\b(?:phone|mobile|contact|number|amount|products?|items?)\b|$))",
+        rf"(?=\s*(?:\(|,|;|\b(?:phone|mobile|contact|number|amount|products?|items?)\b|(?:\band\s+)?{_BILL_DEBT_ACTION_PATTERN}\b|$))",
         r"\b(?:invoice|bill)\s+(?:for|to)\s+([^,;()]{2,100}?)"
         r"(?=\s*(?:\(\s*(?:phone|mobile|contact)\b|"
-        r"\b(?:phone|mobile|contact)\b|[,;]?\s+for\b|$))",
+        rf"\b(?:phone|mobile|contact)\b|[,;]?\s+for\b|(?:\band\s+)?{_BILL_DEBT_ACTION_PATTERN}\b|$))",
     )
     for idx, pattern in enumerate(patterns):
         match = re.search(pattern, text, flags=re.IGNORECASE)
@@ -787,7 +793,7 @@ def _strip_customer_identity_from_bill_text(
         )
         text = re.sub(
             rf"\b(?:customer(?:\s+name)?\s*(?:is|:|-)\s*|customer\s+name\s+){escaped}"
-            rf"(?=\s*(?:\(|,|;|\b(?:phone|mobile|contact|number|amount|products?|items?)\b|$))",
+            rf"(?=\s*(?:\(|,|;|\b(?:phone|mobile|contact|number|amount|products?|items?)\b|(?:\band\s+)?{_BILL_DEBT_ACTION_PATTERN}\b|$))",
             " ",
             text,
             flags=re.IGNORECASE,
@@ -824,7 +830,7 @@ def _strip_receivable_amounts_from_bill_text(value: str) -> str:
     """
     text = str(value or "")
     debt_terms = (
-        r"(?:బాకీ|అప్పు|due|outstanding|balance|owed|owes|owe|pending|receivable)"
+        rf"(?:బాకీ|అప్పు|{_BILL_DEBT_ACTION_PATTERN})"
     )
     # Amount first: "10,000 బాకీ", "₹10,000 due", "10,000 రూపాయలు బాకీ".
     text = re.sub(
@@ -837,7 +843,7 @@ def _strip_receivable_amounts_from_bill_text(value: str) -> str:
     )
     # Debt term first: "బాకీ 10,000", "owed ₹10,000", "due: 10000".
     text = re.sub(
-        rf"{debt_terms}\s*(?:(?:of|is|:|=)\s*)?"
+        rf"(?:\b(?:and|also)\s+)?{debt_terms}\s*(?:(?:of|is|:|=)\s*)?"
         rf"(?:₹\s*)?\d[\d,]*(?:\.\d{{1,2}})?",
         " ",
         text,

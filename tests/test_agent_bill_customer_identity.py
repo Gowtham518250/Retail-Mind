@@ -22,7 +22,7 @@ class _Query:
         return self
 
     def all(self):
-        return []
+        return [self.result] if self.result is not None else []
 
     def first(self):
         return self.result
@@ -280,3 +280,59 @@ def test_agent_bill_preview_honors_general_item_needs_confirmation(monkeypatch):
     assert result["needs_clarification"] is True
     assert not db.added
 
+
+
+
+def test_customer_name_with_borrow_amount_is_extracted_and_removed_from_items():
+    user_text = "Create invoice with customer name Gowtham and borrow 10000"
+
+    assert agent_tools._extract_bill_customer_name(user_text) == "Gowtham"
+    parser_text = agent_tools._strip_customer_identity_from_bill_text(user_text, "Gowtham")
+    parser_text = agent_tools._strip_receivable_amounts_from_bill_text(parser_text)
+    assert parser_text == ""
+
+
+def test_barow_and_borrow_amounts_are_not_read_as_invoice_line_prices():
+    assert agent_tools._strip_receivable_amounts_from_bill_text("barrow 10000") == ""
+    assert agent_tools._strip_receivable_amounts_from_bill_text("borrow 10000") == ""
+
+
+def test_customer_name_prefills_and_saved_phone_is_matched_for_borrow_context(monkeypatch):
+    captured = {}
+
+    async def no_item_parse(request, *, user_id, db):
+        captured["transcript"] = request.transcript
+        return {
+            "success": False,
+            "needs_clarification": True,
+            "items": [],
+            "clarification_question": "Please provide the product, quantity and price.",
+        }
+
+    monkeypatch.setattr(inventory_module, "parse_voice_billing", no_item_parse)
+    saved_customer = SimpleNamespace(
+        customer_name="Gowtham",
+        phone="9347588819",
+        is_active=True,
+    )
+    result = asyncio.run(
+        agent_tools._prepare_bill(
+            _DB(customer=saved_customer),
+            {
+                "shop_id": 1,
+                "conversation_id": "f20e9e6f-61f5-4fc2-9c22-1d0f4b4aa8d1",
+                "user_text": "Create invoice with customer name Gowtham and barrow 10000",
+                "language_code": "en",
+                "recent_user_messages": [],
+            },
+        )
+    )
+
+    assert captured["transcript"] == ""
+    assert result["success"] is False
+    draft = result["bill_draft"]
+    assert draft["customer_name"] == "Gowtham"
+    assert draft["customer_phone"] == "9347588819"
+    assert "customer_name" not in draft["missing_fields"]
+    assert "customer_phone" not in draft["missing_fields"]
+    assert set(draft["required_fields"]) >= {"customer_name", "customer_phone"}

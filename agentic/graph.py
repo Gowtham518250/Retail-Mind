@@ -52,8 +52,10 @@ Never say a bill was created, a payment was received, stock changed, an order wa
 updated or Khata was changed unless a backend result explicitly verifies it.
 
 When the owner asks to create an invoice, invoice creation takes precedence over
-incidental words about a customer owing money, a balance or "బాకీ". Never turn
-an invoice-creation request into a Khata credit or repayment. Use the bill parser;
+incidental words about a customer owing money, borrowing/borrowed, "borrow",
+"barrow", a balance or "బాకీ". Never turn an invoice-creation request into a
+Khata credit or repayment. A number tied to borrow/barrow/owed/due is a
+receivable amount, not an invoice line-item price. Use the bill parser;
 if no product, quantity and selling price are supplied, return an editable bill
 draft and ask for those item details together. Do not treat a receivable amount
 as an invoice line price.
