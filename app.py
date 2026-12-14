@@ -154,12 +154,12 @@ api = FastAPI(
     openapi_url="/openapi.json" if _API_DOCS_ENABLED else None,
 )
 
-def _subscription_guard_shop_id(payload: dict) -> int | None:
-    """Return the tenant ID whose writes must be subscription-gated.
+def _subscription_guard_shop_id(payload: dict, db=None) -> int | None:
+    """Resolve the subscription owner for an access token.
 
-    WORKER tokens are accepted by worker_or_owner routes, and resolve_shop_id()
-    scopes those requests using the token's user_id/sub value. Apply the same
-    subscription boundary to that exact tenant instead of skipping the guard.
+    OWNER subjects are their own shop IDs. WORKER subjects are user_details IDs,
+    so their tenant must be resolved through the worker(user_id, shop_id) link.
+    Never treat a worker's account ID as a shop ID.
     """
     if payload.get("type") not in (None, "access"):
         return None
@@ -167,10 +167,66 @@ def _subscription_guard_shop_id(payload: dict) -> int | None:
     if role not in {"OWNER", "WORKER"}:
         return None
     try:
-        shop_id = int(payload.get("sub"))
+        principal_id = int(payload.get("sub"))
     except (TypeError, ValueError):
         return 0
-    return shop_id if shop_id > 0 else 0
+    if principal_id <= 0:
+        return 0
+
+    if role == "OWNER":
+        return principal_id
+    if db is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Worker shop membership could not be verified.",
+        )
+
+    from sqlalchemy import text
+
+    # The legacy worker membership table is the authoritative mapping between
+    # a worker login (user_details.id) and the shop owner (user_details.id).
+    # Require an active worker link and active OWNER account. DISTINCT permits
+    # duplicate rows for the same shop, but multiple shops are ambiguous without
+    # an explicitly selected tenant and are therefore rejected.
+    rows = db.execute(
+        text("""
+            SELECT DISTINCT membership.shop_id
+            FROM worker AS membership
+            JOIN user_details AS worker_user
+              ON worker_user.id = membership.user_id
+            JOIN user_details AS shop_owner
+              ON shop_owner.id = membership.shop_id
+            WHERE membership.user_id = :worker_user_id
+              AND membership.is_active IS TRUE
+              AND UPPER(TRIM(COALESCE(worker_user.user_type, ''))) = 'WORKER'
+              AND worker_user.is_active IS TRUE
+              AND UPPER(TRIM(COALESCE(shop_owner.user_type, ''))) = 'OWNER'
+              AND shop_owner.is_active IS TRUE
+        """),
+        {"worker_user_id": principal_id},
+    ).mappings().all()
+
+    shop_ids = set()
+    for row in rows:
+        try:
+            candidate = int(row["shop_id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if candidate > 0:
+            shop_ids.add(candidate)
+
+    if len(shop_ids) != 1:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "WORKER_SHOP_NOT_LINKED",
+                "message": (
+                    "This worker account is not linked to exactly one active shop. "
+                    "Ask the shop owner to verify the worker account."
+                ),
+            },
+        )
+    return next(iter(shop_ids))
 
 
 # Enforce online-order plan features and read-only account state on expired trials.
@@ -202,17 +258,19 @@ async def subscription_feature_enforcement(request: Request, call_next):
         from security import decode_token
         from subscription_entitlements import get_shop_entitlements, require_shop_feature
         payload = decode_token(authorization.split(" ", 1)[1].strip())
-        shop_id = _subscription_guard_shop_id(payload)
-        if shop_id is None:
-            return await call_next(request)
-        if shop_id <= 0:
-            return JSONResponse(status_code=401, content={"detail": "Invalid access token."})
 
         def _verify_entitlement():
             db_generator = get_db()
             db = next(db_generator)
             try:
-                entitlement = get_shop_entitlements(db, shop_id)
+                # Resolve WORKER -> owning shop before looking up plan/trial state.
+                resolved_shop_id = _subscription_guard_shop_id(payload, db)
+                if resolved_shop_id is None:
+                    return None
+                if resolved_shop_id <= 0:
+                    raise HTTPException(status_code=401, detail="Invalid access token.")
+
+                entitlement = get_shop_entitlements(db, resolved_shop_id)
                 if expired_write_check and entitlement["status"] in {"EXPIRED", "PAYMENT_PENDING"}:
                     raise HTTPException(status_code=403, detail={
                         "code": "SUBSCRIPTION_REQUIRED",
@@ -226,14 +284,17 @@ async def subscription_feature_enforcement(request: Request, call_next):
                         "upgrade_path": "/subscriptions",
                     })
                 if online_order_mutation:
-                    require_shop_feature(db, shop_id, "online_orders")
+                    require_shop_feature(db, resolved_shop_id, "online_orders")
+                return resolved_shop_id
             finally:
                 try:
                     db_generator.close()
                 except Exception:
                     logger.exception("Could not close subscription entitlement DB session")
 
-        await run_in_threadpool(_verify_entitlement)
+        shop_id = await run_in_threadpool(_verify_entitlement)
+        if shop_id is None:
+            return await call_next(request)
     except HTTPException as exc:
         if exc.status_code == 403:
             detail = exc.detail if isinstance(exc.detail, dict) else {}
