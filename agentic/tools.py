@@ -1715,6 +1715,21 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
     )
     parser_text = _strip_receivable_amounts_from_bill_text(parser_text)
 
+    # The request may contain only customer identity and a Khata/borrowing
+    # amount. After removing those non-item facts there may be no invoice
+    # transcript left. Preserve the recognized identity in the editable draft
+    # and ask for actual product lines instead of sending an invalid empty
+    # transcript to VoiceBillingParseRequest.
+    if not parser_text.strip():
+        return {
+            "success": False,
+            "needs_clarification": True,
+            "message": "Please complete the highlighted customer and item details to prepare the invoice.",
+            "bill_draft": _bill_draft(
+                None, explicit_customer_name, customer_phone
+            ),
+        }
+
     from inventory import VoiceBillingParseRequest, parse_voice_billing
     http_request = context.get("http_request")
     if http_request is not None and os.getenv("GROQ_API_KEY"):
