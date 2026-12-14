@@ -426,20 +426,42 @@ def _trusted_proxy_hops() -> int:
         return 0
 
 
+def _trust_cf_connecting_ip_enabled() -> bool:
+    """Trust Cloudflare's single-value client-IP header only when explicitly enabled."""
+    return os.getenv("TRUST_CF_CONNECTING_IP", "").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+
+
 def extract_client_ip_from_headers(
     forwarded_for: str | None,
     real_ip: str | None,
     direct_host: str | None,
     trusted_hops: int | None = None,
+    cf_connecting_ip: str | None = None,
+    trust_cf_connecting_ip: bool | None = None,
 ) -> str:
-    """Resolve client IP from the left edge of the explicitly trusted proxy suffix.
+    """Resolve a client IP only from an explicitly trusted ingress header.
 
-    The X-Forwarded-For header is client-influenced. Never scan from the left
-    for the first valid value: a caller can prepend a forged address. When the
-    configured proxy chain is short or malformed, use the socket peer.
+    Cloudflare deployments can opt into the single-value CF-Connecting-IP
+    header after ensuring requests reach the app through the trusted edge.
+    For AWS ALB, TRUSTED_PROXY_HOPS=1 selects the rightmost XFF value: ALB
+    appends the connecting client address to that header. With no explicit
+    trust configuration, always use the socket peer.
     """
     parsed_direct = _sanitize_ip_candidate(direct_host)
     fallback = parsed_direct or (direct_host.strip()[:64] if direct_host else "unknown")
+
+    trust_cf = (
+        _trust_cf_connecting_ip_enabled()
+        if trust_cf_connecting_ip is None
+        else bool(trust_cf_connecting_ip)
+    )
+    if trust_cf:
+        candidate = _sanitize_ip_candidate(cf_connecting_ip)
+        if candidate:
+            return candidate
+
     hops = _trusted_proxy_hops() if trusted_hops is None else max(0, min(5, int(trusted_hops)))
     if hops <= 0:
         return fallback
@@ -450,21 +472,20 @@ def extract_client_ip_from_headers(
         if candidate:
             return candidate
 
-    if not parts and real_ip:
-        candidate = _sanitize_ip_candidate(real_ip)
-        if candidate:
-            return candidate
+    # X-Real-IP is not trusted by itself: it is also client-controlled unless
+    # the deployment explicitly opts into the trusted Cloudflare header above.
     return fallback
 
 
 def get_client_ip(request: Request) -> str:
-    """Extract real client IP from proxy headers or direct socket."""
+    """Extract real client IP from explicitly trusted ingress headers or socket."""
     headers = getattr(request, "headers", None) or {}
     direct_host = request.client.host if request.client else None
     return extract_client_ip_from_headers(
         headers.get("X-Forwarded-For"),
         headers.get("X-Real-IP"),
         direct_host,
+        cf_connecting_ip=headers.get("CF-Connecting-IP"),
     )
 
 
@@ -544,9 +565,12 @@ class GlobalRateLimitMiddleware:
         raw_headers = dict(scope.get("headers") or [])
         xff = raw_headers.get(b"x-forwarded-for", b"").decode("latin-1", errors="ignore")
         xri = raw_headers.get(b"x-real-ip", b"").decode("latin-1", errors="ignore")
+        cf_connecting_ip = raw_headers.get(b"cf-connecting-ip", b"").decode("latin-1", errors="ignore")
         client = scope.get("client")
         direct_host = client[0] if client and len(client) >= 1 else None
-        ip = extract_client_ip_from_headers(xff, xri, direct_host)
+        ip = extract_client_ip_from_headers(
+            xff, xri, direct_host, cf_connecting_ip=cf_connecting_ip
+        )
 
         allowed, remaining = rate_limiter.is_allowed(
             ip, bucket, max_requests=limit, window_seconds=self.window_seconds
