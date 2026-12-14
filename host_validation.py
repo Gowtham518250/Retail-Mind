@@ -24,6 +24,24 @@ def _hostname(value: str | None) -> str:
     return (parsed.hostname or "").strip().lower().rstrip(".")
 
 
+def filter_preview_amplify_origins(extra_origins: str) -> str:
+    """Drop Amplify PR/preview hosts from a production CORS environment value."""
+    production_origins: list[str] = []
+    for raw_origin in extra_origins.split(","):
+        candidate = raw_origin.strip()
+        if not candidate:
+            continue
+        parsed = urlsplit(candidate)
+        hostname = (parsed.hostname or "").lower().rstrip(".")
+        is_amplify_preview = hostname.endswith(".amplify.app") and (
+            hostname.startswith("preview-")
+            or (hostname.startswith("pr-") and "--" in hostname)
+        )
+        if not is_amplify_preview:
+            production_origins.append(candidate)
+    return ",".join(production_origins)
+
+
 def build_allowed_hosts(env: Mapping[str, str]) -> list[str]:
     """Use configured hosts and always trust this service's Render hostname.
 
