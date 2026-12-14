@@ -212,12 +212,20 @@ def _record_subscription_authorization(
     })
 
 
+def _cashfree_payment_type(payment: dict, data: dict) -> str:
+    """Return Cashfree's AUTH/CHARGE event subtype from either payload shape."""
+    return str(
+        data.get("payment_type") or payment.get("payment_type") or ""
+    ).strip().upper()
+
+
 def _cashfree_payment_success_details(
     payment: dict,
     data: dict,
     expected_amount_paise: int,
+    expected_currency: str = "INR",
 ) -> tuple[str, int]:
-    """Require provider payment evidence matching the subscription amount."""
+    """Require a real CHARGE payment ID, expected amount and expected currency."""
     payment_id = (
         payment.get("cf_payment_id")
         or payment.get("payment_id")
@@ -231,6 +239,7 @@ def _cashfree_payment_success_details(
         amount_raw = data.get("payment_amount")
     if amount_raw is None:
         amount_raw = data.get("amount")
+    currency_raw = payment.get("payment_currency") or data.get("payment_currency")
 
     payment_id = str(payment_id or "").strip()
     if not payment_id or amount_raw is None:
@@ -258,6 +267,16 @@ def _cashfree_payment_success_details(
             detail={
                 "code": "CASHFREE_PAYMENT_AMOUNT_INVALID",
                 "message": "The payment webhook amount is invalid. Paid access was not changed.",
+            },
+        )
+
+    expected = str(expected_currency or "INR").strip().upper()
+    if currency_raw and str(currency_raw).strip().upper() != expected:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "CASHFREE_PAYMENT_CURRENCY_MISMATCH",
+                "message": "The confirmed payment currency does not match the subscription currency. Paid access was not changed.",
             },
         )
 
@@ -1252,73 +1271,118 @@ async def cashfree_subscription_webhook(request: Request, db: Session = Depends(
                 """), {"status": normalized_auth, "id": row["id"]})
 
         elif event_type == "SUBSCRIPTION_PAYMENT_SUCCESS":
-            try:
-                payment_id, amount_paise = _cashfree_payment_success_details(
-                    payment,
-                    data,
-                    int(row["amount_paise"]),
+            # Cashfree also emits this event for the refundable mandate AUTH
+            # payment. It proves mandate authorization, not that the customer
+            # paid the subscription plan amount.
+            cashfree_payment_type = _cashfree_payment_type(payment, data)
+            if cashfree_payment_type == "AUTH":
+                if _cashfree_auth_failed(auth_status):
+                    db.execute(text("""
+                        UPDATE rm_shop_subscriptions
+                        SET status='PAYMENT_FAILED', mandate_status=:mandate_status,
+                            grace_period_end=NULL, updated_at=NOW()
+                        WHERE id=:id AND status IN ('CREATING','PENDING_AUTH')
+                    """), {
+                        "mandate_status": auth_status,
+                        "id": row["id"],
+                    })
+                else:
+                    _record_subscription_authorization(
+                        db,
+                        row,
+                        auth_status or "AUTHORIZED",
+                    )
+                logger.info(
+                    "CASHFREE_SUBSCRIPTION_AUTH_PAYMENT_RECORDED_MANDATE_ONLY shop_id=%s subscription_record_id=%s",
+                    row["shop_id"],
+                    row["id"],
                 )
-            except HTTPException as exc:
-                # Roll back the webhook event insert as well, so invalid or
-                # incomplete evidence is not marked processed.
+
+            elif cashfree_payment_type == "CHARGE":
+                try:
+                    payment_id, amount_paise = _cashfree_payment_success_details(
+                        payment,
+                        data,
+                        int(row["amount_paise"]),
+                        expected_currency=str(row.get("currency") or "INR"),
+                    )
+                except HTTPException as exc:
+                    # Roll back the webhook event insert as well, so invalid or
+                    # incomplete charge evidence is not marked processed.
+                    db.rollback()
+                    logger.error(
+                        "CASHFREE_SUBSCRIPTION_PAYMENT_EVIDENCE_REJECTED subscription_record_id=%s reason=%s",
+                        row["id"],
+                        (exc.detail.get("code") if isinstance(exc.detail, dict) else "invalid"),
+                    )
+                    raise
+
+                prior_success = db.execute(text("""
+                    SELECT 1
+                    FROM rm_subscription_payments
+                    WHERE subscription_id=:sub AND status='SUCCESS'
+                    LIMIT 1
+                """), {"sub": row["id"]}).first()
+                payment_type = "RENEWAL" if prior_success else "INITIAL"
+                inserted_payment = db.execute(text("""
+                    INSERT INTO rm_subscription_payments(
+                        subscription_id,shop_id,cashfree_payment_id,amount_paise,
+                        status,payment_type,paid_at
+                    )
+                    VALUES(:sub,:shop,:pid,:amount,'SUCCESS',:payment_type,:paid)
+                    ON CONFLICT(cashfree_payment_id) DO NOTHING
+                    RETURNING id
+                """), {
+                    "sub": row["id"],
+                    "shop": row["shop_id"],
+                    "pid": payment_id,
+                    "amount": amount_paise,
+                    "payment_type": payment_type,
+                    "paid": now,
+                }).first()
+                if inserted_payment:
+                    period_start = (
+                        row["current_period_end"]
+                        if payment_type == "RENEWAL"
+                        and row["current_period_end"]
+                        and row["current_period_end"] > now
+                        else now
+                    )
+                    period_end = _subscription_period_end(
+                        period_start,
+                        row["billing_interval"],
+                    )
+                    db.execute(text("""
+                        UPDATE rm_shop_subscriptions
+                        SET status='ACTIVE',
+                            current_period_start=:start,
+                            current_period_end=:end,
+                            grace_period_end=NULL,
+                            mandate_status=CASE
+                                WHEN mandate_status IS NULL OR mandate_status='PENDING'
+                                THEN 'AUTHORIZED' ELSE mandate_status END,
+                            updated_at=NOW()
+                        WHERE id=:id
+                    """), {
+                        "start": period_start,
+                        "end": period_end,
+                        "id": row["id"],
+                    })
+
+            else:
                 db.rollback()
                 logger.error(
-                    "CASHFREE_SUBSCRIPTION_PAYMENT_EVIDENCE_REJECTED subscription_record_id=%s reason=%s",
+                    "CASHFREE_SUBSCRIPTION_PAYMENT_TYPE_UNSUPPORTED subscription_record_id=%s payment_type=%s",
                     row["id"],
-                    (exc.detail.get("code") if isinstance(exc.detail, dict) else "invalid"),
+                    cashfree_payment_type or "MISSING",
                 )
-                raise
-            prior_success = db.execute(text("""
-                SELECT 1
-                FROM rm_subscription_payments
-                WHERE subscription_id=:sub AND status='SUCCESS'
-                LIMIT 1
-            """), {"sub": row["id"]}).first()
-            payment_type = "RENEWAL" if prior_success else "INITIAL"
-            inserted_payment = db.execute(text("""
-                INSERT INTO rm_subscription_payments(
-                    subscription_id,shop_id,cashfree_payment_id,amount_paise,
-                    status,payment_type,paid_at
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "code": "CASHFREE_PAYMENT_TYPE_UNSUPPORTED",
+                        "message": "Cashfree returned an unsupported subscription payment type. Paid access was not changed.",
+                    },
                 )
-                VALUES(:sub,:shop,:pid,:amount,'SUCCESS',:payment_type,:paid)
-                ON CONFLICT(cashfree_payment_id) DO NOTHING
-                RETURNING id
-            """), {
-                "sub": row["id"],
-                "shop": row["shop_id"],
-                "pid": str(payment_id) if payment_id else None,
-                "amount": amount_paise,
-                "payment_type": payment_type,
-                "paid": now,
-            }).first()
-            if inserted_payment:
-                period_start = (
-                    row["current_period_end"]
-                    if payment_type == "RENEWAL"
-                    and row["current_period_end"]
-                    and row["current_period_end"] > now
-                    else now
-                )
-                period_end = _subscription_period_end(
-                    period_start,
-                    row["billing_interval"],
-                )
-                db.execute(text("""
-                    UPDATE rm_shop_subscriptions
-                    SET status='ACTIVE',
-                        current_period_start=:start,
-                        current_period_end=:end,
-                        grace_period_end=NULL,
-                        mandate_status=CASE
-                            WHEN mandate_status IS NULL OR mandate_status='PENDING'
-                            THEN 'AUTHORIZED' ELSE mandate_status END,
-                        updated_at=NOW()
-                    WHERE id=:id
-                """), {
-                    "start": period_start,
-                    "end": period_end,
-                    "id": row["id"],
-                })
 
         elif event_type == "SUBSCRIPTION_PAYMENT_FAILED":
             if row["current_period_end"] is not None and row["current_period_end"] >= now:
