@@ -12,6 +12,15 @@ depends_on = None
 
 
 def upgrade() -> None:
+    op.add_column(
+        "rm_shop_subscriptions",
+        sa.Column("terms_accepted_at", sa.DateTime(timezone=True), nullable=True),
+    )
+    op.add_column(
+        "rm_shop_subscriptions",
+        sa.Column("terms_version", sa.String(64), nullable=True),
+    )
+
     op.create_table(
         "rm_shop_trials",
         sa.Column(
@@ -45,4 +54,6 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_index("ix_rm_shop_trials_ends_at", table_name="rm_shop_trials")
+    op.drop_column("rm_shop_subscriptions", "terms_version")
+    op.drop_column("rm_shop_subscriptions", "terms_accepted_at")
     op.drop_table("rm_shop_trials")
