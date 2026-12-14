@@ -54,7 +54,7 @@ Creates:
 - A private, encrypted, versioned S3 bucket for indexes, RAG source artifacts and job inputs/outputs.
 - A least-privilege IAM policy attached to the existing Beanstalk EC2 role, scoped to this queue and the bucket prefixes `indexes/`, `rag/` and `jobs/`.
 
-The queue is infrastructure only; this PR does not switch current synchronous features into background jobs or start a consumer process. A follow-up application PR must define job schemas, idempotency keys, retry policy, visibility extension, graceful shutdown, metrics and a dedicated worker process before business operations are routed through SQS. Producers must not enqueue raw credentials, payment details or large audio/document payloads; put large inputs in S3 and send object keys.
+The queue is infrastructure only; this PR does not switch current synchronous features into background jobs or start a consumer process. The existing Beanstalk web role receives send-only SQS access, while a separate EC2 worker role and instance profile receive consume permissions. A follow-up application PR must define job schemas, idempotency keys, retry policy, visibility extension, graceful shutdown, metrics and a dedicated worker process before business operations are routed through SQS. Producers must not enqueue raw credentials, payment details or large audio/document payloads; put large inputs in S3 and send object keys.
 
 ## Stage C — database high availability and connection management
 
