@@ -39,9 +39,10 @@ def test_client_ip_falls_back_when_proxy_chain_is_short_or_disabled():
 
 
 
-def test_eb_single_instance_uses_one_trusted_proxy_hop():
-    source = Path(".ebextensions/01_trusted_proxy.config").read_text(encoding="utf-8")
-    assert 'TRUSTED_PROXY_HOPS: "1"' in source
+def test_eb_single_instance_uses_one_trusted_proxy_hop_from_app_startup():
+    source = Path("production_app.py").read_text(encoding="utf-8")
+    assert 'Path("/opt/elasticbeanstalk").exists()' in source
+    assert 'os.environ.setdefault("TRUSTED_PROXY_HOPS", "1")' in source
 
 def test_customer_login_uses_proxy_aware_client_ip():
     source = Path("online_store.py").read_text(encoding="utf-8")
