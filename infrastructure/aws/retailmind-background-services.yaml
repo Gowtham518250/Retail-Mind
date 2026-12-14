@@ -1,0 +1,251 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Retail Mind background-job and persistent-artifact foundation — uses
+  encrypted SQS with a dead-letter queue and a private versioned S3 bucket.
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    arch: FastAPI producers -> standard SQS queue -> dedicated consumers; S3 stores persistent indexes and job artifacts
+    must:
+      - Queue consumers must be idempotent; SQS standard queues provide at-least-once delivery.
+      - Do not acknowledge/delete a message until its business transaction has committed.
+      - DLQ messages require alerting and an audited redrive procedure.
+      - S3 bucket remains private, encrypted, versioned and HTTPS-only.
+Parameters:
+  RuntimeRoleName:
+    Type: String
+    Default: aws-elasticbeanstalk-ec2-role
+    AllowedPattern: '^[A-Za-z0-9+=,.@_-]{1,128}$'
+    Description: Existing EC2 instance role used by the Elastic Beanstalk application.
+  QueueVisibilityTimeout:
+    Type: Number
+    Default: 300
+    MinValue: 60
+    MaxValue: 43200
+    Description: Must exceed the maximum processing attempt duration.
+Resources:
+  BackgroundJobsDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Quarantine jobs that exceed the retry budget so poison messages cannot loop forever.
+        must:
+          - Preserve failed messages for investigation; do not auto-delete the DLQ.
+          - Redrive only after the underlying failure is corrected.
+        mutable: review-required
+    Properties:
+      MessageRetentionPeriod: 1209600
+      ReceiveMessageWaitTimeSeconds: 20
+      SqsManagedSseEnabled: true
+  BackgroundJobsQueue:
+    Type: AWS::SQS::Queue
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Decouple slow reports, notifications, AI tasks and file/index work from interactive POS API requests.
+        must:
+          - Keep payloads small; store large audio/document payloads in S3 and enqueue an object key.
+          - Consumer handlers must use a business idempotency key before mutating data.
+          - Do not put credentials, customer secrets or raw payment details in queue messages.
+        mutable: review-required
+    Properties:
+      VisibilityTimeout: !Ref QueueVisibilityTimeout
+      MessageRetentionPeriod: 345600
+      ReceiveMessageWaitTimeSeconds: 20
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt BackgroundJobsDeadLetterQueue.Arn
+        maxReceiveCount: 5
+  PersistentArtifactsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Durable location for FAISS indexes, RAG source artifacts and job inputs/outputs; replaces instance-local /app paths when web instances scale out.
+        must:
+          - Never make the bucket public.
+          - Keep versioning enabled for recoverability.
+          - Only store application artifacts; do not store secrets or credentials.
+        mutable: change-with-constraints
+    Properties:
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+  PersistentArtifactsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Enforce TLS-only access even when a caller has otherwise valid S3 permissions.
+        must:
+          - Never remove the aws:SecureTransport deny.
+        mutable: must-never-change
+    Properties:
+      Bucket: !Ref PersistentArtifactsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !GetAtt PersistentArtifactsBucket.Arn
+              - !Sub '${PersistentArtifactsBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+  WorkerRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Separate EC2 worker identity so the web API can enqueue but cannot receive/acknowledge background jobs.
+        must:
+          - Trust only the EC2 service.
+          - Attach only to the dedicated worker environment/instances.
+        mutable: review-required
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+  WorkerInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref WorkerRole
+  RuntimeProducerAccessPolicy:
+    Type: AWS::IAM::Policy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Allow web API processes to enqueue jobs and store/retrieve artifacts; they cannot consume or delete SQS messages.
+        must:
+          - SQS access is restricted to this queue.
+          - S3 object access is restricted to application artifact prefixes.
+        mutable: review-required
+    Properties:
+      PolicyName: !Sub '${AWS::StackName}-producer-access'
+      Roles:
+        - !Ref RuntimeRoleName
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: PublishBackgroundJobs
+            Effect: Allow
+            Action:
+              - sqs:SendMessage
+              - sqs:GetQueueAttributes
+              - sqs:GetQueueUrl
+            Resource: !GetAtt BackgroundJobsQueue.Arn
+          - Sid: ListArtifactPrefixes
+            Effect: Allow
+            Action:
+              - s3:ListBucket
+            Resource: !GetAtt PersistentArtifactsBucket.Arn
+            Condition:
+              StringLike:
+                s3:prefix:
+                  - indexes/*
+                  - rag/*
+                  - jobs/*
+          - Sid: GetArtifactBucketLocation
+            Effect: Allow
+            Action:
+              - s3:GetBucketLocation
+            Resource: !GetAtt PersistentArtifactsBucket.Arn
+          - Sid: ReadWriteApplicationArtifacts
+            Effect: Allow
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+            Resource:
+              - !Sub '${PersistentArtifactsBucket.Arn}/indexes/*'
+              - !Sub '${PersistentArtifactsBucket.Arn}/rag/*'
+              - !Sub '${PersistentArtifactsBucket.Arn}/jobs/*'
+  WorkerConsumerAccessPolicy:
+    Type: AWS::IAM::Policy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Allow only the dedicated worker role to receive, acknowledge and extend visibility of queued jobs.
+        must:
+          - Consumer handlers must be idempotent before SQS permissions are enabled in a live worker.
+          - Do not attach this role to web-facing instances.
+        mutable: review-required
+    Properties:
+      PolicyName: !Sub '${AWS::StackName}-worker-access'
+      Roles:
+        - !Ref WorkerRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: ConsumeBackgroundJobs
+            Effect: Allow
+            Action:
+              - sqs:ReceiveMessage
+              - sqs:DeleteMessage
+              - sqs:ChangeMessageVisibility
+              - sqs:GetQueueAttributes
+              - sqs:GetQueueUrl
+            Resource: !GetAtt BackgroundJobsQueue.Arn
+          - Sid: ListArtifactPrefixes
+            Effect: Allow
+            Action:
+              - s3:ListBucket
+            Resource: !GetAtt PersistentArtifactsBucket.Arn
+            Condition:
+              StringLike:
+                s3:prefix:
+                  - indexes/*
+                  - rag/*
+                  - jobs/*
+          - Sid: GetArtifactBucketLocation
+            Effect: Allow
+            Action:
+              - s3:GetBucketLocation
+            Resource: !GetAtt PersistentArtifactsBucket.Arn
+          - Sid: ReadWriteApplicationArtifacts
+            Effect: Allow
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+            Resource:
+              - !Sub '${PersistentArtifactsBucket.Arn}/indexes/*'
+              - !Sub '${PersistentArtifactsBucket.Arn}/rag/*'
+              - !Sub '${PersistentArtifactsBucket.Arn}/jobs/*'
+Outputs:
+  BackgroundQueueUrl:
+    Description: Queue URL for background-job producers and consumers.
+    Value: !Ref BackgroundJobsQueue
+  BackgroundQueueArn:
+    Description: Queue ARN for scoped IAM and worker configuration.
+    Value: !GetAtt BackgroundJobsQueue.Arn
+  DeadLetterQueueUrl:
+    Description: DLQ URL for failed-job inspection and redrive.
+    Value: !Ref BackgroundJobsDeadLetterQueue
+  PersistentArtifactsBucketName:
+    Description: Private versioned bucket for FAISS/RAG/job artifacts.
+    Value: !Ref PersistentArtifactsBucket
+  WorkerInstanceProfileName:
+    Description: Instance profile to attach to a separately deployed worker environment.
+    Value: !Ref WorkerInstanceProfile
+  WorkerRoleArn:
+    Description: Dedicated role for queue-consuming worker instances.
+    Value: !GetAtt WorkerRole.Arn
