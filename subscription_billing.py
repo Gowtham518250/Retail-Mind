@@ -12,9 +12,11 @@ from datetime import datetime, timedelta, date
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 from typing import Optional
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -1370,3 +1372,50 @@ async def cashfree_subscription_webhook(request: Request, db: Session = Depends(
     """), {"key": event_key})
     db.commit()
     return {"success": True}
+
+
+@router.post("/api/billing/cashfree/return")
+async def cashfree_subscription_return(request: Request):
+    """Accept Cashfree's browser POST and redirect to the configured Flutter web app.
+
+    This return route is not proof of payment and never changes subscription
+    state. The owner app must still reconcile with Cashfree through the
+    authenticated backend endpoint; the signed webhook controls activation.
+    """
+    form = await request.form()
+    subscription_id = str(
+        form.get("subscription_id")
+        or form.get("cf_subscription_id")
+        or form.get("cashfree_subscription_id")
+        or ""
+    ).strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,250}", subscription_id):
+        raise HTTPException(status_code=400, detail="Cashfree return did not contain a valid subscription ID.")
+
+    destination = (os.getenv("CASHFREE_SUBSCRIPTION_FRONTEND_RETURN_URL") or "").strip()
+    try:
+        parsed = urlsplit(destination)
+    except ValueError:
+        parsed = None
+    if (
+        parsed is None
+        or parsed.scheme != "https"
+        or not parsed.netloc
+        or parsed.username
+        or parsed.password
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail="The Cashfree frontend return URL is not configured as a valid HTTPS URL.",
+        )
+
+    query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    query["cashfree_subscription_id"] = subscription_id
+    target = urlunsplit((
+        parsed.scheme,
+        parsed.netloc,
+        parsed.path or "/",
+        urlencode(query),
+        parsed.fragment,
+    ))
+    return RedirectResponse(target, status_code=303)
