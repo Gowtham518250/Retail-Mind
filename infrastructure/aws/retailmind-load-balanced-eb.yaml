@@ -1,0 +1,196 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Retail Mind load-balanced Elastic Beanstalk configuration — upgrades the
+  existing staging environment to an ALB-backed multi-instance service while
+  preserving its current environment settings as the configuration baseline.
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    arch: Existing EB environment -> ALB HTTPS listener -> FastAPI on port 8000; 2+ public AZs
+    must:
+      - Clone existing environment configuration before applying overrides; preserve existing secrets and application settings.
+      - HTTPS certificate must cover ApiDomainName and exist in the same AWS region.
+      - PublicSubnetIds must be internet-routable public subnets in at least two AZs.
+      - Do not cut over the frontend until ALB targets are healthy and HTTPS has been verified.
+      - Existing RDS and Redis subnets remain private and are not modified by this template.
+Parameters:
+  ApplicationName:
+    Type: String
+    Default: RetailMindBackend
+    AllowedPattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$'
+  ExistingEnvironmentId:
+    Type: String
+    Default: e-idc7yj2per
+    AllowedPattern: '^e-[a-z0-9]+$'
+  VpcId:
+    Type: String
+    AllowedPattern: '^vpc-[0-9a-f]+$'
+  PublicSubnetIds:
+    Type: CommaDelimitedList
+    Description: At least two public subnet IDs in distinct AZs.
+  ApiDomainName:
+    Type: String
+    AllowedPattern: '^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$'
+  AcmCertificateArn:
+    Type: String
+    AllowedPattern: '^arn:aws:acm:ap-southeast-2:[0-9]{12}:certificate/[0-9a-fA-F-]{36}$'
+  MinInstances:
+    Type: Number
+    Default: 2
+    MinValue: 2
+    MaxValue: 10
+  MaxInstances:
+    Type: Number
+    Default: 4
+    MinValue: 2
+    MaxValue: 10
+  InstanceType:
+    Type: String
+    Default: t3.small
+    AllowedValues: [t3.small, t3.medium, t3.large]
+  InstanceProfileName:
+    Type: String
+    Default: aws-elasticbeanstalk-ec2-role
+    AllowedPattern: '^[A-Za-z0-9+=,.@_-]{1,128}$'
+Resources:
+  RetailMindLoadBalancedConfiguration:
+    Type: AWS::ElasticBeanstalk::ConfigurationTemplate
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Clone the live staging environment to retain its current application environment variables and settings, then override only load-balancer, health, network and scaling options.
+        must:
+          - Never apply to production without a reviewed change set and a tested rollback.
+          - Keep database and Redis subnet groups unchanged.
+          - HTTPS listener uses the supplied ACM certificate and the port-80 listener is disabled.
+          - Instance ingress must remain restricted to the Beanstalk-managed load balancer security group.
+        mutable: review-required
+    Properties:
+      ApplicationName: !Ref ApplicationName
+      EnvironmentId: !Ref ExistingEnvironmentId
+      Description: Retail Mind HA staging configuration (ALB HTTPS, health checks and Auto Scaling)
+      OptionSettings:
+        - Namespace: aws:elasticbeanstalk:environment
+          OptionName: EnvironmentType
+          Value: LoadBalanced
+        - Namespace: aws:elasticbeanstalk:environment
+          OptionName: LoadBalancerType
+          Value: application
+        - Namespace: aws:autoscaling:asg
+          OptionName: MinSize
+          Value: !Sub '${MinInstances}'
+        - Namespace: aws:autoscaling:asg
+          OptionName: MaxSize
+          Value: !Sub '${MaxInstances}'
+        - Namespace: aws:autoscaling:asg
+          OptionName: Availability Zones
+          Value: Any
+        - Namespace: aws:autoscaling:launchconfiguration
+          OptionName: InstanceType
+          Value: !Ref InstanceType
+        - Namespace: aws:autoscaling:launchconfiguration
+          OptionName: IamInstanceProfile
+          Value: !Ref InstanceProfileName
+        - Namespace: aws:autoscaling:launchconfiguration
+          OptionName: DisableIMDSv1
+          Value: 'true'
+        - Namespace: aws:ec2:vpc
+          OptionName: VPCId
+          Value: !Ref VpcId
+        - Namespace: aws:ec2:vpc
+          OptionName: Subnets
+          Value: !Join [',', !Ref PublicSubnetIds]
+        - Namespace: aws:ec2:vpc
+          OptionName: ELBSubnets
+          Value: !Join [',', !Ref PublicSubnetIds]
+        - Namespace: aws:ec2:vpc
+          OptionName: ELBScheme
+          Value: public
+        - Namespace: aws:ec2:vpc
+          OptionName: AssociatePublicIpAddress
+          Value: 'true'
+        - Namespace: aws:elbv2:listener:default
+          OptionName: ListenerEnabled
+          Value: 'false'
+        - Namespace: aws:elbv2:listener:443
+          OptionName: ListenerEnabled
+          Value: 'true'
+        - Namespace: aws:elbv2:listener:443
+          OptionName: Protocol
+          Value: HTTPS
+        - Namespace: aws:elbv2:listener:443
+          OptionName: SSLCertificateArns
+          Value: !Ref AcmCertificateArn
+        - Namespace: aws:elbv2:listener:443
+          OptionName: SSLPolicy
+          Value: ELBSecurityPolicy-TLS13-1-2-2021-06
+        - Namespace: aws:elbv2:listener:443
+          OptionName: DefaultProcess
+          Value: default
+        - Namespace: aws:elasticbeanstalk:environment:process:default
+          OptionName: Port
+          Value: '8000'
+        - Namespace: aws:elasticbeanstalk:environment:process:default
+          OptionName: Protocol
+          Value: HTTP
+        - Namespace: aws:elasticbeanstalk:environment:process:default
+          OptionName: HealthCheckPath
+          Value: /health/live
+        - Namespace: aws:elasticbeanstalk:environment:process:default
+          OptionName: HealthCheckInterval
+          Value: '15'
+        - Namespace: aws:elasticbeanstalk:environment:process:default
+          OptionName: HealthCheckTimeout
+          Value: '5'
+        - Namespace: aws:elasticbeanstalk:environment:process:default
+          OptionName: HealthyThresholdCount
+          Value: '2'
+        - Namespace: aws:elasticbeanstalk:environment:process:default
+          OptionName: UnhealthyThresholdCount
+          Value: '5'
+        - Namespace: aws:elasticbeanstalk:environment:process:default
+          OptionName: MatcherHTTPCode
+          Value: '200'
+        - Namespace: aws:autoscaling:trigger
+          OptionName: MeasureName
+          Value: CPUUtilization
+        - Namespace: aws:autoscaling:trigger
+          OptionName: Statistic
+          Value: Average
+        - Namespace: aws:autoscaling:trigger
+          OptionName: Unit
+          Value: Percent
+        - Namespace: aws:autoscaling:trigger
+          OptionName: Period
+          Value: '1'
+        - Namespace: aws:autoscaling:trigger
+          OptionName: EvaluationPeriods
+          Value: '2'
+        - Namespace: aws:autoscaling:trigger
+          OptionName: BreachDuration
+          Value: '2'
+        - Namespace: aws:autoscaling:trigger
+          OptionName: UpperThreshold
+          Value: '65'
+        - Namespace: aws:autoscaling:trigger
+          OptionName: LowerThreshold
+          Value: '30'
+        - Namespace: aws:autoscaling:trigger
+          OptionName: UpperBreachScaleIncrement
+          Value: '1'
+        - Namespace: aws:autoscaling:trigger
+          OptionName: LowerBreachScaleIncrement
+          Value: '-1'
+        - Namespace: aws:elasticbeanstalk:application:environment
+          OptionName: ALLOWED_HOSTS
+          Value: !Sub 'localhost,127.0.0.1,final-production-nwkl.onrender.com,retail-mind-hpx3.onrender.com,retail-mind-web.onrender.com,retailmind-api-staging.ap-southeast-2.elasticbeanstalk.com,${ApiDomainName}'
+        - Namespace: aws:elasticbeanstalk:application:environment
+          OptionName: ALLOWED_ORIGINS
+          Value: https://retail-mind-1.onrender.com,https://preview-q2a6-final-production.amplify.app,https://preview-q2a6--final-production.amplify.app,https://pr-135-l4bp--final-production.amplify.app,https://pr-134-ly35--final-production.amplify.app,https://final-production.amplify.app
+Outputs:
+  ConfigurationTemplateName:
+    Description: Configuration template to apply to the existing staging environment after reviewing its change set.
+    Value: !Ref RetailMindLoadBalancedConfiguration
+  ApiDomainName:
+    Description: DNS name that must point to the resulting Elastic Beanstalk load balancer.
+    Value: !Ref ApiDomainName
