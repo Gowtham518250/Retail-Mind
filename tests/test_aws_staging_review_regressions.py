@@ -38,6 +38,11 @@ def test_client_ip_falls_back_when_proxy_chain_is_short_or_disabled():
     assert extract_client_ip_from_headers("6.6.6.6", "7.7.7.7", "10.0.0.1", trusted_hops=0) == "10.0.0.1"
 
 
+def test_render_blueprint_trusts_cloudflare_client_ip_header():
+    source = Path("render.yaml").read_text(encoding="utf-8")
+    assert '- key: TRUST_CF_CONNECTING_IP\n        value: "true"' in source
+
+
 def test_customer_login_uses_proxy_aware_client_ip():
     source = Path("online_store.py").read_text(encoding="utf-8")
     assert "request.client.host" not in source
