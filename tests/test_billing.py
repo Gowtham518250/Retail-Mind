@@ -1020,3 +1020,67 @@ def test_cashfree_web_return_rejects_non_https_or_untrusted_destination(monkeypa
     with pytest.raises(HTTPException) as raised:
         asyncio.run(cashfree_subscription_return(ReturnRequest()))
     assert raised.value.status_code == 503
+
+
+def test_cashfree_payment_type_distinguishes_refundable_auth_from_charge():
+    from subscription_billing import _cashfree_payment_type
+
+    assert _cashfree_payment_type(
+        {"payment_type": "AUTH"},
+        {},
+    ) == "AUTH"
+    assert _cashfree_payment_type(
+        {},
+        {"payment_type": "CHARGE"},
+    ) == "CHARGE"
+    assert _cashfree_payment_type({}, {}) == ""
+
+
+def test_cashfree_charge_checks_currency_and_exact_amount():
+    from fastapi import HTTPException
+    from subscription_billing import _cashfree_payment_success_details
+
+    payment_id, amount_paise = _cashfree_payment_success_details(
+        {
+            "cf_payment_id": "cf-charge-123",
+            "payment_amount": "199.00",
+            "payment_currency": "INR",
+        },
+        {},
+        19900,
+        expected_currency="INR",
+    )
+    assert payment_id == "cf-charge-123"
+    assert amount_paise == 19900
+
+    with pytest.raises(HTTPException) as mismatch:
+        _cashfree_payment_success_details(
+            {
+                "cf_payment_id": "cf-charge-usd",
+                "payment_amount": "199.00",
+                "payment_currency": "USD",
+            },
+            {},
+            19900,
+            expected_currency="INR",
+        )
+    assert mismatch.value.status_code == 409
+    assert mismatch.value.detail["code"] == "CASHFREE_PAYMENT_CURRENCY_MISMATCH"
+
+
+def test_cashfree_auth_success_event_never_grants_paid_entitlement():
+    source = Path("subscription_billing.py").read_text(encoding="utf-8")
+    webhook = source[source.index('@router.post("/api/billing/cashfree/webhook")'):]
+    auth_start = webhook.index('if cashfree_payment_type == "AUTH":')
+    charge_start = webhook.index('elif cashfree_payment_type == "CHARGE":', auth_start)
+    unsupported_start = webhook.index("else:", charge_start)
+    auth_branch = webhook[auth_start:charge_start]
+    charge_branch = webhook[charge_start:unsupported_start]
+
+    assert "_record_subscription_authorization" in auth_branch
+    assert "_cashfree_payment_success_details" not in auth_branch
+    assert "INSERT INTO rm_subscription_payments" not in auth_branch
+    assert "status='ACTIVE'" not in auth_branch
+    assert "_cashfree_payment_success_details" in charge_branch
+    assert "INSERT INTO rm_subscription_payments" in charge_branch
+    assert "status='ACTIVE'" in charge_branch
