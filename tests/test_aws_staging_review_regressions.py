@@ -109,15 +109,65 @@ def test_untrusted_cloudflare_header_is_ignored():
     ) == "10.0.0.1"
 
 
-def test_subscription_write_guard_covers_owner_and_worker_shop_tokens():
+class _SubscriptionMappingResult:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def mappings(self):
+        return self
+
+    def all(self):
+        return self._rows
+
+
+class _SubscriptionMappingDb:
+    def __init__(self, rows):
+        self.rows = rows
+        self.statement = None
+        self.params = None
+
+    def execute(self, statement, params):
+        self.statement = str(statement)
+        self.params = params
+        return _SubscriptionMappingResult(self.rows)
+
+
+def test_subscription_write_guard_resolves_worker_user_to_owner_shop():
     from app import _subscription_guard_shop_id
 
+    db = _SubscriptionMappingDb([{"shop_id": 42}, {"shop_id": 42}])
+    assert _subscription_guard_shop_id({"sub": "901", "role": "WORKER"}, db) == 42
+    assert db.params == {"worker_user_id": 901}
+    assert "membership.user_id = :worker_user_id" in db.statement
+    assert "membership.shop_id" in db.statement
+    assert "shop_owner.id = membership.shop_id" in db.statement
+    assert "shop_owner.user_type" in db.statement
+    assert "membership.is_active IS TRUE" in db.statement
+
+    # OWNER subjects are already the tenant ID and need no worker lookup.
     assert _subscription_guard_shop_id({"sub": "42", "role": "OWNER"}) == 42
-    assert _subscription_guard_shop_id({"sub": "42", "role": "WORKER"}) == 42
     assert _subscription_guard_shop_id({"sub": "42", "role": "CUSTOMER"}) is None
     assert _subscription_guard_shop_id({"sub": "42", "role": "OWNER", "type": "refresh"}) is None
-    assert _subscription_guard_shop_id({"sub": "0", "role": "WORKER"}) == 0
+    assert _subscription_guard_shop_id({"sub": "0", "role": "WORKER"}, db) == 0
     assert _subscription_guard_shop_id({"sub": "not-an-id", "role": "OWNER"}) == 0
+
+
+def test_subscription_write_guard_rejects_unlinked_or_ambiguous_workers():
+    from app import _subscription_guard_shop_id
+
+    for rows in ([], [{"shop_id": 42}, {"shop_id": 43}]):
+        with pytest.raises(HTTPException) as error:
+            _subscription_guard_shop_id({"sub": "901", "role": "WORKER"}, _SubscriptionMappingDb(rows))
+        assert error.value.status_code == 403
+        assert error.value.detail["code"] == "WORKER_SHOP_NOT_LINKED"
+
+
+def test_worker_account_shop_mapping_migration_is_additive():
+    migration = Path("alembic/versions/071_worker_account_shop_mapping.py").read_text(encoding="utf-8")
+    assert "CREATE TABLE IF NOT EXISTS worker" in migration
+    assert "user_id INTEGER NOT NULL REFERENCES user_details(id)" in migration
+    assert "shop_id INTEGER NOT NULL REFERENCES user_details(id)" in migration
+    assert "is_active BOOLEAN DEFAULT TRUE" in migration
 
 
 def test_new_online_orders_require_active_shop_entitlement(monkeypatch):
