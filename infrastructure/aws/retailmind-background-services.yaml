@@ -27,6 +27,8 @@ Parameters:
 Resources:
   BackgroundJobsDeadLetterQueue:
     Type: AWS::SQS::Queue
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Metadata:
       com.aws.cloudformation.Context:
         why: Quarantine jobs that exceed the retry budget so poison messages cannot loop forever.
@@ -40,6 +42,8 @@ Resources:
       SqsManagedSseEnabled: true
   BackgroundJobsQueue:
     Type: AWS::SQS::Queue
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Metadata:
       com.aws.cloudformation.Context:
         why: Decouple slow reports, notifications, AI tasks and file/index work from interactive POS API requests.
@@ -85,6 +89,12 @@ Resources:
         Status: Enabled
   PersistentArtifactsBucketPolicy:
     Type: AWS::S3::BucketPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Enforce TLS-only access even when a caller has otherwise valid S3 permissions.
+        must:
+          - Never remove the aws:SecureTransport deny.
+        mutable: must-never-change
     Properties:
       Bucket: !Ref PersistentArtifactsBucket
       PolicyDocument:
@@ -100,26 +110,95 @@ Resources:
             Condition:
               Bool:
                 aws:SecureTransport: 'false'
-  RuntimeBackgroundAccessPolicy:
+  WorkerRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Separate EC2 worker identity so the web API can enqueue but cannot receive/acknowledge background jobs.
+        must:
+          - Trust only the EC2 service.
+          - Attach only to the dedicated worker environment/instances.
+        mutable: review-required
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+  WorkerInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref WorkerRole
+  RuntimeProducerAccessPolicy:
     Type: AWS::IAM::Policy
     Metadata:
       com.aws.cloudformation.Context:
-        why: Grant the existing application instance role access only to the new queue and the intended artifact prefixes.
+        why: Allow web API processes to enqueue jobs and store/retrieve artifacts; they cannot consume or delete SQS messages.
         must:
-          - Do not grant SQS or S3 wildcard resource access.
-          - Do not attach this policy to human users.
+          - SQS access is restricted to this queue.
+          - S3 object access is restricted to application artifact prefixes.
         mutable: review-required
     Properties:
-      PolicyName: !Sub '${AWS::StackName}-background-access'
+      PolicyName: !Sub '${AWS::StackName}-producer-access'
       Roles:
         - !Ref RuntimeRoleName
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
-          - Sid: PublishAndConsumeBackgroundJobs
+          - Sid: PublishBackgroundJobs
             Effect: Allow
             Action:
               - sqs:SendMessage
+              - sqs:GetQueueAttributes
+              - sqs:GetQueueUrl
+            Resource: !GetAtt BackgroundJobsQueue.Arn
+          - Sid: ListArtifactPrefixes
+            Effect: Allow
+            Action:
+              - s3:ListBucket
+            Resource: !GetAtt PersistentArtifactsBucket.Arn
+            Condition:
+              StringLike:
+                s3:prefix:
+                  - indexes/*
+                  - rag/*
+                  - jobs/*
+          - Sid: GetArtifactBucketLocation
+            Effect: Allow
+            Action:
+              - s3:GetBucketLocation
+            Resource: !GetAtt PersistentArtifactsBucket.Arn
+          - Sid: ReadWriteApplicationArtifacts
+            Effect: Allow
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+            Resource:
+              - !Sub '${PersistentArtifactsBucket.Arn}/indexes/*'
+              - !Sub '${PersistentArtifactsBucket.Arn}/rag/*'
+              - !Sub '${PersistentArtifactsBucket.Arn}/jobs/*'
+  WorkerConsumerAccessPolicy:
+    Type: AWS::IAM::Policy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Allow only the dedicated worker role to receive, acknowledge and extend visibility of queued jobs.
+        must:
+          - Consumer handlers must be idempotent before SQS permissions are enabled in a live worker.
+          - Do not attach this role to web-facing instances.
+        mutable: review-required
+    Properties:
+      PolicyName: !Sub '${AWS::StackName}-worker-access'
+      Roles:
+        - !Ref WorkerRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: ConsumeBackgroundJobs
+            Effect: Allow
+            Action:
               - sqs:ReceiveMessage
               - sqs:DeleteMessage
               - sqs:ChangeMessageVisibility
@@ -130,7 +209,6 @@ Resources:
             Effect: Allow
             Action:
               - s3:ListBucket
-              - s3:GetBucketLocation
             Resource: !GetAtt PersistentArtifactsBucket.Arn
             Condition:
               StringLike:
@@ -138,6 +216,11 @@ Resources:
                   - indexes/*
                   - rag/*
                   - jobs/*
+          - Sid: GetArtifactBucketLocation
+            Effect: Allow
+            Action:
+              - s3:GetBucketLocation
+            Resource: !GetAtt PersistentArtifactsBucket.Arn
           - Sid: ReadWriteApplicationArtifacts
             Effect: Allow
             Action:
@@ -160,3 +243,9 @@ Outputs:
   PersistentArtifactsBucketName:
     Description: Private versioned bucket for FAISS/RAG/job artifacts.
     Value: !Ref PersistentArtifactsBucket
+  WorkerInstanceProfileName:
+    Description: Instance profile to attach to a separately deployed worker environment.
+    Value: !Ref WorkerInstanceProfile
+  WorkerRoleArn:
+    Description: Dedicated role for queue-consuming worker instances.
+    Value: !GetAtt WorkerRole.Arn
