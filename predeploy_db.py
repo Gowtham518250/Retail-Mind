@@ -7,6 +7,9 @@ new instances receive traffic, while all web instances then start production_app
 import os
 
 
+_PREDEPLOY_LOCK_ID = 7412061214
+
+
 def main() -> None:
     # Refuse to run against a local fallback database by accident. Render injects
     # DATABASE_URL for the configured PostgreSQL database.
@@ -16,6 +19,28 @@ def main() -> None:
             "refusing to use fallback database settings."
         )
 
+    from db import engine
+
+    # EB executes platform hooks on every instance. Serialize the migration and
+    # compatibility bootstrap so parallel instances cannot race Alembic.
+    if engine.dialect.name != "postgresql":
+        _bootstrap()
+        return
+
+    lock_conn = engine.connect().execution_options(isolation_level="AUTOCOMMIT")
+    try:
+        print("[PREDEPLOY] Waiting for the cross-instance bootstrap lock.", flush=True)
+        lock_conn.exec_driver_sql("SELECT pg_advisory_lock(%s)", (_PREDEPLOY_LOCK_ID,))
+        print("[PREDEPLOY] Bootstrap lock acquired.", flush=True)
+        _bootstrap()
+    finally:
+        try:
+            lock_conn.exec_driver_sql("SELECT pg_advisory_unlock(%s)", (_PREDEPLOY_LOCK_ID,))
+        finally:
+            lock_conn.close()
+
+
+def _bootstrap() -> None:
     from production_boot import (
         _ensure_online_delivery_payment_trigger,
         _ensure_online_order_status_enum,

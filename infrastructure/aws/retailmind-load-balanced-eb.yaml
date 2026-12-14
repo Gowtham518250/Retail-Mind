@@ -151,6 +151,18 @@ Resources:
         - Namespace: aws:elasticbeanstalk:environment:process:default
           OptionName: MatcherHTTPCode
           Value: '200'
+        - Namespace: aws:elbv2:loadbalancer
+          OptionName: IdleTimeout
+          Value: '120'
+        - Namespace: aws:elasticbeanstalk:command
+          OptionName: DeploymentPolicy
+          Value: RollingWithAdditionalBatch
+        - Namespace: aws:elasticbeanstalk:command
+          OptionName: BatchSizeType
+          Value: Percentage
+        - Namespace: aws:elasticbeanstalk:command
+          OptionName: BatchSize
+          Value: '50'
         - Namespace: aws:autoscaling:trigger
           OptionName: MeasureName
           Value: CPUUtilization
@@ -181,6 +193,9 @@ Resources:
         - Namespace: aws:autoscaling:trigger
           OptionName: LowerBreachScaleIncrement
           Value: '-1'
+        - Namespace: aws:elasticbeanstalk:application:environment
+          OptionName: TRUSTED_PROXY_HOPS
+          Value: '1'
         - Namespace: aws:elasticbeanstalk:application:environment
           OptionName: ALLOWED_HOSTS
           Value: !Sub 'localhost,127.0.0.1,final-production-nwkl.onrender.com,retail-mind-hpx3.onrender.com,retail-mind-web.onrender.com,retailmind-api-staging.ap-southeast-2.elasticbeanstalk.com,${ApiDomainName}'

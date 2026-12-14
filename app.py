@@ -523,7 +523,19 @@ api.add_middleware(
 )
 
 # 2. Trusted Host — prevent Host header injection attacks
-api.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)  # Set to ALLOWED_HOSTS in production
+class _HealthExemptTrustedHostMiddleware(TrustedHostMiddleware):
+    """Validate hosts while allowing only the static load-balancer liveness probe."""
+
+    _EXEMPT_PATHS = frozenset({"/health/live"})
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope.get("path") in self._EXEMPT_PATHS:
+            await self.app(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
+
+
+api.add_middleware(_HealthExemptTrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
 
 # 2b. Security response headers — these were previously only exposed via an
 # informational GET endpoint (/security-headers) and never actually attached

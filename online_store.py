@@ -34,6 +34,7 @@ from sqlalchemy import func, or_, cast, String, case, and_
 from sqlalchemy.exc import IntegrityError
 
 from db import get_db
+from rate_limiter import get_client_ip
 from models import (
     User,
     ShopProfile,
@@ -831,7 +832,7 @@ def customer_login(
     db: Session = Depends(get_db),
 ):
     """Customer login — supports login by email OR phone"""
-    ip = request.client.host
+    ip = get_client_ip(request)
     check_login_lockout(ip)
 
     if not data.email and not data.phone:
@@ -911,7 +912,7 @@ def customer_login_phone(
     db: Session = Depends(get_db),
 ):
     """Customer login via phone number — returns JWT with CUSTOMER role"""
-    ip = request.client.host
+    ip = get_client_ip(request)
     check_login_lockout(ip)
 
     user = db.query(OnlineCustomerAuth).filter(OnlineCustomerAuth.phone == data.phone).first()
