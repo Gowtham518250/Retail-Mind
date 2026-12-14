@@ -939,7 +939,12 @@ def test_cashfree_payment_success_requires_payment_id_and_matching_amount():
     from subscription_billing import _cashfree_payment_success_details
 
     payment_id, amount_paise = _cashfree_payment_success_details(
-        {"cf_payment_id": "cf-pay-123", "payment_amount": "199.00"},
+        {
+            "cf_payment_id": "cf-pay-123",
+            "payment_amount": "199.00",
+            "payment_currency": "INR",
+            "payment_status": "SUCCESS",
+        },
         {},
         19900,
     )
@@ -948,7 +953,11 @@ def test_cashfree_payment_success_requires_payment_id_and_matching_amount():
 
     with pytest.raises(HTTPException) as missing_id:
         _cashfree_payment_success_details(
-            {"payment_amount": "199.00"},
+            {
+                "payment_amount": "199.00",
+                "payment_currency": "INR",
+                "payment_status": "SUCCESS",
+            },
             {},
             19900,
         )
@@ -957,20 +966,57 @@ def test_cashfree_payment_success_requires_payment_id_and_matching_amount():
 
     with pytest.raises(HTTPException) as missing_amount:
         _cashfree_payment_success_details(
-            {"cf_payment_id": "cf-pay-123"},
+            {
+                "cf_payment_id": "cf-pay-123",
+                "payment_currency": "INR",
+                "payment_status": "SUCCESS",
+            },
             {},
             19900,
         )
     assert missing_amount.value.status_code == 400
+    assert missing_amount.value.detail["code"] == "CASHFREE_PAYMENT_EVIDENCE_MISSING"
 
     with pytest.raises(HTTPException) as mismatched:
         _cashfree_payment_success_details(
-            {"cf_payment_id": "cf-pay-123", "payment_amount": "1.00"},
+            {
+                "cf_payment_id": "cf-pay-123",
+                "payment_amount": "1.00",
+                "payment_currency": "INR",
+                "payment_status": "SUCCESS",
+            },
             {},
             19900,
         )
     assert mismatched.value.status_code == 409
     assert mismatched.value.detail["code"] == "CASHFREE_PAYMENT_AMOUNT_MISMATCH"
+
+    with pytest.raises(HTTPException) as missing_currency:
+        _cashfree_payment_success_details(
+            {
+                "cf_payment_id": "cf-pay-123",
+                "payment_amount": "199.00",
+                "payment_status": "SUCCESS",
+            },
+            {},
+            19900,
+        )
+    assert missing_currency.value.status_code == 400
+    assert missing_currency.value.detail["code"] == "CASHFREE_PAYMENT_EVIDENCE_MISSING"
+
+    with pytest.raises(HTTPException) as pending_payment:
+        _cashfree_payment_success_details(
+            {
+                "cf_payment_id": "cf-pay-123",
+                "payment_amount": "199.00",
+                "payment_currency": "INR",
+                "payment_status": "PENDING",
+            },
+            {},
+            19900,
+        )
+    assert pending_payment.value.status_code == 409
+    assert pending_payment.value.detail["code"] == "CASHFREE_PAYMENT_STATUS_NOT_SUCCESS"
 
 
 def test_cashfree_webhook_requires_a_dedicated_webhook_secret():
