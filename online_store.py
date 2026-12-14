@@ -2156,6 +2156,7 @@ def place_guest_order(
         profile = db.query(ShopProfile).filter(
             ShopProfile.shop_id == data.shop_id,
             ShopProfile.is_online_store_enabled == True,
+            (ShopProfile.is_active == True) | (ShopProfile.is_active.is_(None)),
         ).first()
         if not profile:
             logger.error(f"Shop not found or Online Shopping disabled: shop_id={data.shop_id}")
