@@ -74,3 +74,44 @@ def test_eb_entrypoint_loads_ssm_before_importing_app_services():
     boot_import = source.index("from production_boot import")
     assert loader_call < app_import
     assert loader_call < boot_import
+
+
+def test_runtime_loader_allows_only_configured_regional_cashfree_return_host():
+    from aws_runtime_config import load_aws_runtime_parameters
+
+    env = {
+        "RETAIL_MIND_AWS_SSM_PREFIX": "/retailmind/staging/",
+        "ALLOWED_HOSTS": "retailmind-api-staging.ap-southeast-2.elasticbeanstalk.com",
+    }
+    client = FakeSSM({
+        "/retailmind/staging/CASHFREE_SUBSCRIPTION_RETURN_URL":
+            "https://ili9uj2kqf.execute-api.ap-southeast-2.amazonaws.com/staging/api/billing/cashfree/return",
+        "/retailmind/staging/CASHFREE_SUBSCRIPTION_FRONTEND_RETURN_URL":
+            "https://final-production.amplify.app/",
+    })
+
+    load_aws_runtime_parameters(client=client, environ=env)
+
+    assert env["ALLOWED_HOSTS"].split(",") == [
+        "retailmind-api-staging.ap-southeast-2.elasticbeanstalk.com",
+        "ili9uj2kqf.execute-api.ap-southeast-2.amazonaws.com",
+    ]
+
+
+def test_runtime_loader_does_not_trust_non_aws_or_non_https_return_host():
+    from aws_runtime_config import load_aws_runtime_parameters
+
+    env = {
+        "RETAIL_MIND_AWS_SSM_PREFIX": "/retailmind/staging/",
+        "ALLOWED_HOSTS": "retailmind-api-staging.ap-southeast-2.elasticbeanstalk.com",
+    }
+    client = FakeSSM({
+        "/retailmind/staging/CASHFREE_SUBSCRIPTION_RETURN_URL":
+            "https://attacker.example/return",
+    })
+
+    load_aws_runtime_parameters(client=client, environ=env)
+
+    assert env["ALLOWED_HOSTS"] == (
+        "retailmind-api-staging.ap-southeast-2.elasticbeanstalk.com"
+    )
