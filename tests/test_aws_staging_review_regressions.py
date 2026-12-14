@@ -162,6 +162,35 @@ def test_subscription_write_guard_rejects_unlinked_or_ambiguous_workers():
         assert error.value.detail["code"] == "WORKER_SHOP_NOT_LINKED"
 
 
+def test_worker_auth_context_and_route_tenant_resolver_use_owner_shop(monkeypatch):
+    from types import SimpleNamespace
+    import security
+
+    monkeypatch.setattr(
+        security,
+        "decode_token",
+        lambda _token: {"sub": "901", "role": "WORKER", "type": "access"},
+    )
+    monkeypatch.setattr(security, "_validated_access_user_id", lambda _payload: 901)
+    monkeypatch.setattr(security, "_require_active_access_session", lambda *_args: 77)
+    monkeypatch.setattr(security, "resolve_worker_shop_id", lambda _db, worker_id: 42)
+
+    identity = security.get_current_user_dict(
+        SimpleNamespace(credentials="worker-access-token"),
+        db=object(),
+    )
+    assert identity["user_id"] == 901
+    assert identity["shop_id"] == 42
+    assert security.resolve_shop_id(identity) == 42
+    assert security.resolve_shop_id({"user_id": 901, "shop_id": 42, "role": "WORKER"}) == 42
+
+
+def test_gift_card_worker_endpoint_uses_resolved_shop_context():
+    source = Path("gst_and_giftcards.py").read_text(encoding="utf-8")
+    redeem = source.split('def redeem_gift_card(', 1)[1].split('@router.', 1)[0]
+    assert "shop_id = resolve_shop_id(current_user)" in redeem
+
+
 def test_worker_account_shop_mapping_migration_is_additive():
     migration = Path("alembic/versions/071_worker_account_shop_mapping.py").read_text(encoding="utf-8")
     assert "CREATE TABLE IF NOT EXISTS worker" in migration
