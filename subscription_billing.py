@@ -230,6 +230,7 @@ def _cashfree_payment_success_details(
     if amount_raw is None:
         amount_raw = data.get("amount")
 
+    payment_id = str(payment_id or "").strip()
     if not payment_id or amount_raw is None:
         raise HTTPException(
             status_code=400,
@@ -266,7 +267,7 @@ def _cashfree_payment_success_details(
                 "message": "The confirmed payment does not match the subscription amount. Paid access was not changed.",
             },
         )
-    return str(payment_id).strip(), amount_paise
+    return payment_id, amount_paise
 
 
 def _cashfree_plan_id(plan_code: str, billing_interval: str, amount_paise: int) -> str:
