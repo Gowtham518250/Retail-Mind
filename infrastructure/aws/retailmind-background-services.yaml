@@ -40,6 +40,13 @@ Resources:
       MessageRetentionPeriod: 1209600
       ReceiveMessageWaitTimeSeconds: 20
       SqsManagedSseEnabled: true
+      Tags:
+        - Key: Project
+          Value: RetailMind
+        - Key: Environment
+          Value: staging
+        - Key: ManagedBy
+          Value: CloudFormation
   BackgroundJobsQueue:
     Type: AWS::SQS::Queue
     DeletionPolicy: Retain
@@ -57,6 +64,13 @@ Resources:
       MessageRetentionPeriod: 345600
       ReceiveMessageWaitTimeSeconds: 20
       SqsManagedSseEnabled: true
+      Tags:
+        - Key: Project
+          Value: RetailMind
+        - Key: Environment
+          Value: staging
+        - Key: ManagedBy
+          Value: CloudFormation
       RedrivePolicy:
         deadLetterTargetArn: !GetAtt BackgroundJobsDeadLetterQueue.Arn
         maxReceiveCount: 5
@@ -87,6 +101,13 @@ Resources:
               SSEAlgorithm: AES256
       VersioningConfiguration:
         Status: Enabled
+      Tags:
+        - Key: Project
+          Value: RetailMind
+        - Key: Environment
+          Value: staging
+        - Key: ManagedBy
+          Value: CloudFormation
   PersistentArtifactsBucketPolicy:
     Type: AWS::S3::BucketPolicy
     Metadata:
@@ -120,6 +141,13 @@ Resources:
           - Attach only to the dedicated worker environment/instances.
         mutable: review-required
     Properties:
+      Tags:
+        - Key: Project
+          Value: RetailMind
+        - Key: Environment
+          Value: staging
+        - Key: ManagedBy
+          Value: CloudFormation
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
