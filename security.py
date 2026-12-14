@@ -20,6 +20,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import Depends, HTTPException, status, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 from db import get_db
 import jwt
@@ -217,6 +218,56 @@ def get_current_user(
     return user_id
 
 
+def resolve_worker_shop_id(db: Session, worker_user_id: int) -> int:
+    """Resolve a WORKER user_details ID to its one active OWNER shop."""
+    try:
+        principal_id = int(worker_user_id)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=401, detail="Invalid worker account.")
+    if principal_id <= 0:
+        raise HTTPException(status_code=401, detail="Invalid worker account.")
+
+    rows = db.execute(
+        text("""
+            SELECT DISTINCT membership.shop_id
+            FROM worker AS membership
+            JOIN user_details AS worker_user
+              ON worker_user.id = membership.user_id
+            JOIN user_details AS shop_owner
+              ON shop_owner.id = membership.shop_id
+            WHERE membership.user_id = :worker_user_id
+              AND membership.is_active IS TRUE
+              AND UPPER(TRIM(COALESCE(worker_user.user_type, ''))) = 'WORKER'
+              AND worker_user.is_active IS TRUE
+              AND UPPER(TRIM(COALESCE(shop_owner.user_type, ''))) = 'OWNER'
+              AND shop_owner.is_active IS TRUE
+        """),
+        {"worker_user_id": principal_id},
+    ).mappings().all()
+
+    shop_ids = set()
+    for row in rows:
+        try:
+            candidate = int(row["shop_id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if candidate > 0:
+            shop_ids.add(candidate)
+
+    if len(shop_ids) != 1:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "WORKER_SHOP_NOT_LINKED",
+                "message": (
+                    "This worker account is not linked to exactly one active shop. "
+                    "Ask the shop owner to verify the worker account."
+                ),
+            },
+        )
+    return next(iter(shop_ids))
+
+
 def get_current_user_dict(
     credentials: HTTPAuthorizationCredentials = Depends(security_scheme),
     db: Session = Depends(get_db),
@@ -264,8 +315,17 @@ def get_current_user_dict(
                 headers={"WWW-Authenticate": "Bearer"},
             )
 
+    # Route handlers use shop_id for tenant scoping. A WORKER's authenticated
+    # principal remains user_id, but their business data belongs to the linked
+    # shop owner. Resolve the link here so worker_or_owner routes share one
+    # authoritative tenant context.
+    shop_id = user_id if role == ROLE_OWNER else None
+    if role == ROLE_WORKER:
+        shop_id = resolve_worker_shop_id(db, user_id)
+
     return {
         "user_id": user_id,
+        "shop_id": shop_id,
         "role": role,
         "payload": payload,
         "session_id": session_id,
@@ -297,9 +357,11 @@ def worker_or_owner(current_user: dict = Depends(require_role(ROLE_OWNER, ROLE_W
     return current_user
 
 def resolve_shop_id(current_user) -> int:
-    """Extract integer shop/user id from RBAC dependency result."""
+    """Extract the tenant shop ID from an authenticated RBAC context."""
     if isinstance(current_user, dict):
-        uid = current_user.get("user_id") or current_user.get("sub")
+        uid = current_user.get("shop_id")
+        if uid is None:
+            uid = current_user.get("user_id") or current_user.get("sub")
         if uid is None:
             raise HTTPException(status_code=401, detail="Invalid user context")
         return int(uid)
