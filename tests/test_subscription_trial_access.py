@@ -114,3 +114,5 @@ def test_trial_migration_merges_heads_and_backfills_only_unpaid_owners():
     assert "UPPER(trim(u.user_type)) = 'OWNER'" in source
     assert "NOT EXISTS" in source
     assert "INTERVAL '7 days'" in source
+    assert "terms_accepted_at" in source
+    assert "terms_version" in source
