@@ -1,10 +1,14 @@
-"""ASGI entrypoint used by Render's Gunicorn command.
+"""ASGI entrypoint for Render and AWS Elastic Beanstalk.
 
-Database migrations and compatibility DDL run in Render's pre-deploy command.
-Start the attendance reconciler here as a guarded fallback for this entrypoint.
+Database migrations and compatibility DDL run before this process starts.
+AWS Elastic Beanstalk loads its allowlisted SSM runtime settings before any
+application modules capture email or Cashfree configuration.
 """
 import os
 
+from aws_runtime_config import load_aws_runtime_parameters
+
+load_aws_runtime_parameters()
 os.environ["RETAIL_MIND_BOOTSTRAP_COMPLETE"] = "1"
 
 from production_boot import _patch_routes, _start_attendance_auto_checkout  # noqa: E402
