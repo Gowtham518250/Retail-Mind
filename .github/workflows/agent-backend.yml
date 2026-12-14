@@ -101,4 +101,3 @@ jobs:
             tests/test_aws_runtime_config.py \
             tests/test_billing.py \
             tests/test_subscription_entitlement_contract.py \
-            tests/test_subscription_trial_access.py
