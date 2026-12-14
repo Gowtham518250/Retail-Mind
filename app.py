@@ -155,11 +155,10 @@ api = FastAPI(
 )
 
 def _subscription_guard_shop_id(payload: dict, db=None) -> int | None:
-    """Resolve the subscription owner for an access token.
+    """Resolve the subscription tenant for an OWNER or WORKER access token.
 
-    OWNER subjects are their own shop IDs. WORKER subjects are user_details IDs,
-    so their tenant must be resolved through the worker(user_id, shop_id) link.
-    Never treat a worker's account ID as a shop ID.
+    OWNER subjects are their own shop IDs. WORKER subjects are user_details IDs
+    and must resolve to their linked owner shop before entitlement checks.
     """
     if payload.get("type") not in (None, "access"):
         return None
@@ -181,52 +180,8 @@ def _subscription_guard_shop_id(payload: dict, db=None) -> int | None:
             detail="Worker shop membership could not be verified.",
         )
 
-    from sqlalchemy import text
-
-    # The legacy worker membership table is the authoritative mapping between
-    # a worker login (user_details.id) and the shop owner (user_details.id).
-    # Require an active worker link and active OWNER account. DISTINCT permits
-    # duplicate rows for the same shop, but multiple shops are ambiguous without
-    # an explicitly selected tenant and are therefore rejected.
-    rows = db.execute(
-        text("""
-            SELECT DISTINCT membership.shop_id
-            FROM worker AS membership
-            JOIN user_details AS worker_user
-              ON worker_user.id = membership.user_id
-            JOIN user_details AS shop_owner
-              ON shop_owner.id = membership.shop_id
-            WHERE membership.user_id = :worker_user_id
-              AND membership.is_active IS TRUE
-              AND UPPER(TRIM(COALESCE(worker_user.user_type, ''))) = 'WORKER'
-              AND worker_user.is_active IS TRUE
-              AND UPPER(TRIM(COALESCE(shop_owner.user_type, ''))) = 'OWNER'
-              AND shop_owner.is_active IS TRUE
-        """),
-        {"worker_user_id": principal_id},
-    ).mappings().all()
-
-    shop_ids = set()
-    for row in rows:
-        try:
-            candidate = int(row["shop_id"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if candidate > 0:
-            shop_ids.add(candidate)
-
-    if len(shop_ids) != 1:
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "code": "WORKER_SHOP_NOT_LINKED",
-                "message": (
-                    "This worker account is not linked to exactly one active shop. "
-                    "Ask the shop owner to verify the worker account."
-                ),
-            },
-        )
-    return next(iter(shop_ids))
+    from security import resolve_worker_shop_id
+    return resolve_worker_shop_id(db, principal_id)
 
 
 # Enforce online-order plan features and read-only account state on expired trials.
