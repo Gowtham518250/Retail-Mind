@@ -2434,6 +2434,27 @@ def _voice_billing_detect_display_language(
     return matches[0] if len(matches) == 1 else "auto"
 
 
+def _voice_billing_effective_language(
+    transcript: str,
+    requested_language: str = "auto",
+    detected_language: str = "",
+) -> str:
+    """Choose the source locale without allowing a wrong ASR label to override script.
+
+    An explicitly selected UI locale remains authoritative. In automatic mode,
+    a clear native-script signal in the transcript outranks provider language
+    metadata; the provider label is only a fallback for Romanized/ambiguous text.
+    """
+    requested = _voice_billing_base_language_code(requested_language or "auto")
+    if requested != "auto":
+        return requested
+    script_language = _voice_billing_detect_display_language(transcript, "auto")
+    if script_language != "auto":
+        return script_language
+    detected = _voice_billing_base_language_code(detected_language or "auto")
+    return detected if detected != "auto" else "auto"
+
+
 def _voice_billing_safe_alias_product_phrase(product_name: str) -> str:
     """Return product-name evidence without pack/size tokens that were not spoken."""
     kept = []
@@ -6092,10 +6113,19 @@ async def parse_voice_billing_audio(
         raise HTTPException(status_code=422, detail=_ASR_NO_SPEECH_MESSAGE)
     transcript = verdict.text
 
-    effective_language = language_code
-    if language_code in {"", "auto", "und"} and detected_language:
-        # Use Sarvam's detected locale when the UI requested automatic detection.
-        effective_language = detected_language
+    effective_language = _voice_billing_effective_language(
+        transcript,
+        requested_language=language_code,
+        detected_language=detected_language,
+    )
+    if detected_language and effective_language != detected_language:
+        # Native script is stronger evidence than a provider's language label.
+        # Keep this mismatch visible in sanitized operational logs for evaluation.
+        logging.info(
+            "voice-billing language metadata overridden by transcript script: provider=%s effective=%s",
+            detected_language,
+            effective_language,
+        )
 
     parsed = await parse_voice_billing(
         VoiceBillingParseRequest(

@@ -13,6 +13,7 @@ from inventory import (
     _voice_billing_normalize,
     _voice_billing_normalize_spoken_scales,
     _voice_billing_repair_asr,
+    _voice_billing_effective_language,
 )
 
 CORPUS = [
@@ -70,3 +71,19 @@ def test_regional_and_misheard_names_find_catalogue_items(utterance, expected_na
     ]
     candidates = _voice_billing_catalog_candidates(repaired, products)
     assert expected_name in [product.product_name for product in candidates]
+
+
+@pytest.mark.parametrize(
+    "transcript,requested,detected,expected",
+    [
+        ("ఒక కిలో బంగాళాదుంప", "auto", "hi", "te"),
+        ("एक किलो आलू", "auto", "te", "hi"),
+        ("ஒரு கிலோ அரிசி", "auto", "hi", "ta"),
+        ("మూడు కిలోలు", "te-IN", "hi", "te"),
+        ("two kg potato", "auto", "hi", "hi"),
+    ],
+)
+def test_native_script_overrides_wrong_provider_language_only_in_auto_mode(
+    transcript, requested, detected, expected
+):
+    assert _voice_billing_effective_language(transcript, requested, detected) == expected
