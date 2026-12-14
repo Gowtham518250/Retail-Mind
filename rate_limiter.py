@@ -417,23 +417,44 @@ def _sanitize_ip_candidate(raw: str | None) -> str | None:
         return None
 
 
+def _trusted_proxy_hops() -> int:
+    """Read the trusted proxy suffix length; default safely to direct peer."""
+    try:
+        return max(0, min(5, int(os.getenv("TRUSTED_PROXY_HOPS", "0"))))
+    except (TypeError, ValueError):
+        logger.warning("Invalid TRUSTED_PROXY_HOPS; ignoring forwarded IP headers")
+        return 0
+
+
 def extract_client_ip_from_headers(
     forwarded_for: str | None,
     real_ip: str | None,
     direct_host: str | None,
+    trusted_hops: int | None = None,
 ) -> str:
-    """Prefer validated X-Forwarded-For / X-Real-IP behind reverse proxies."""
-    if forwarded_for:
-        for part in forwarded_for.split(","):
-            parsed = _sanitize_ip_candidate(part)
-            if parsed:
-                return parsed
-    if real_ip:
-        parsed = _sanitize_ip_candidate(real_ip)
-        if parsed:
-            return parsed
+    """Resolve client IP from the left edge of the explicitly trusted proxy suffix.
+
+    The X-Forwarded-For header is client-influenced. Never scan from the left
+    for the first valid value: a caller can prepend a forged address. When the
+    configured proxy chain is short or malformed, use the socket peer.
+    """
     parsed_direct = _sanitize_ip_candidate(direct_host)
-    return parsed_direct or (direct_host.strip()[:64] if direct_host else "unknown")
+    fallback = parsed_direct or (direct_host.strip()[:64] if direct_host else "unknown")
+    hops = _trusted_proxy_hops() if trusted_hops is None else max(0, min(5, int(trusted_hops)))
+    if hops <= 0:
+        return fallback
+
+    parts = [part.strip() for part in (forwarded_for or "").split(",") if part.strip()]
+    if len(parts) >= hops + 1:
+        candidate = _sanitize_ip_candidate(parts[-(hops + 1)])
+        if candidate:
+            return candidate
+
+    if not parts and real_ip:
+        candidate = _sanitize_ip_candidate(real_ip)
+        if candidate:
+            return candidate
+    return fallback
 
 
 def get_client_ip(request: Request) -> str:

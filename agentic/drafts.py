@@ -1499,6 +1499,27 @@ def _extract_values_from_fields(fields: list[dict], updates: dict) -> dict:
     return merged
 
 
+def _steps_for_submission(steps: Optional[list]) -> Optional[list]:
+    """Convert persisted multi-action form fields to the planner's values shape."""
+    if not steps:
+        return steps
+    converted: list = []
+    for step in steps:
+        if (
+            isinstance(step, dict)
+            and not (isinstance(step.get("values"), dict) and step["values"])
+            and isinstance(step.get("fields"), list)
+        ):
+            converted.append({
+                "workflow": step.get("workflow"),
+                "values": _extract_values_from_fields(step["fields"], {}),
+                "items": step.get("items") or [],
+            })
+        else:
+            converted.append(step)
+    return converted
+
+
 def update_persistent_draft(
     db: Session,
     *,
@@ -1605,7 +1626,7 @@ def validate_persistent_draft(db: Session, *, shop_id: int, draft_id: str) -> di
                     row.draft_type,
                     merged,
                     items=row.items,
-                    steps=row.steps,
+                    steps=_steps_for_submission(row.steps),
                 )
                 raise RuntimeError("_ROLLBACK_SAVEPOINT_")
         except DraftError as exc:
@@ -1661,7 +1682,7 @@ def approve_persistent_draft(db: Session, *, shop_id: int, draft_id: str) -> dic
         row.draft_type,
         merged,
         items=row.items,
-        steps=row.steps,
+        steps=_steps_for_submission(row.steps),
     )
     row.pending_action_id = prepared.get("action_id")
     row.status = "approved"
