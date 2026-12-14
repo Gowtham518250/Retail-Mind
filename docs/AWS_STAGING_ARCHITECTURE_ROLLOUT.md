@@ -50,11 +50,13 @@ Template: `infrastructure/aws/retailmind-background-services.yaml`
 
 Creates:
 - An encrypted standard SQS queue with long polling and a 5-receive DLQ policy.
+- A dedicated, stack-scoped CloudFormation execution role with a trust policy limited to this named staging stack; S3 and SQS permissions are restricted to the generated Retail Mind staging resource-name prefixes.
+- Explicit Project, Environment and ManagedBy tags on created SQS, S3 and worker-role resources to satisfy the account's organization tag controls.
 - An encrypted DLQ retaining failed jobs for 14 days.
 - A private, encrypted, versioned S3 bucket for indexes, RAG source artifacts and job inputs/outputs.
 - A least-privilege IAM policy attached to the existing Beanstalk EC2 role, scoped to this queue and the bucket prefixes `indexes/`, `rag/` and `jobs/`.
 
-The queue is infrastructure only; this PR does not switch current synchronous features into background jobs or start a consumer process. The existing Beanstalk web role receives send-only SQS access, while a separate EC2 worker role and instance profile receive consume permissions. A follow-up application PR must define job schemas, idempotency keys, retry policy, visibility extension, graceful shutdown, metrics and a dedicated worker process before business operations are routed through SQS. Producers must not enqueue raw credentials, payment details or large audio/document payloads; put large inputs in S3 and send object keys.
+The queue is infrastructure only; this PR does not switch current synchronous features into background jobs or start a consumer process. The CloudFormation deployment must use the dedicated `RetailMindCloudFormationStagingExecutionRole` created during the staging rollout; do not execute the stack without that RoleARN because the account's temporary caller session can expire during resource provisioning. The existing Beanstalk web role receives send-only SQS access, while a separate EC2 worker role and instance profile receive consume permissions. A follow-up application PR must define job schemas, idempotency keys, retry policy, visibility extension, graceful shutdown, metrics and a dedicated worker process before business operations are routed through SQS. Producers must not enqueue raw credentials, payment details or large audio/document payloads; put large inputs in S3 and send object keys.
 
 ## Stage C — database high availability and connection management
 
