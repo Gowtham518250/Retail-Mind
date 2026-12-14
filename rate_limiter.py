@@ -417,74 +417,33 @@ def _sanitize_ip_candidate(raw: str | None) -> str | None:
         return None
 
 
-def _trusted_proxy_hops() -> int:
-    """Read the trusted X-Forwarded-For suffix length; default to direct peer."""
-    try:
-        return max(0, min(5, int(os.getenv("TRUSTED_PROXY_HOPS", "0"))))
-    except (TypeError, ValueError):
-        logger.warning("Invalid TRUSTED_PROXY_HOPS; ignoring forwarded IP headers")
-        return 0
-
-
-def _trust_cf_connecting_ip_enabled() -> bool:
-    """Trust Cloudflare's single-value client-IP header only when explicitly enabled."""
-    return os.getenv("TRUST_CF_CONNECTING_IP", "").strip().lower() in {
-        "1", "true", "yes", "on"
-    }
-
-
 def extract_client_ip_from_headers(
     forwarded_for: str | None,
     real_ip: str | None,
     direct_host: str | None,
-    trusted_hops: int | None = None,
-    cf_connecting_ip: str | None = None,
-    trust_cf_connecting_ip: bool | None = None,
 ) -> str:
-    """Resolve the client address from a deployment's explicitly trusted ingress.
-
-    On Render, opt into the single-value CF-Connecting-IP header only because
-    public service traffic is routed through Render's Cloudflare edge.
-    For AWS ALB, TRUSTED_PROXY_HOPS=1 selects the rightmost XFF value because
-    ALB appends the connecting client's address to that header.
-    Without explicit trust configuration, use the socket peer.
-    """
+    """Prefer validated X-Forwarded-For / X-Real-IP behind reverse proxies."""
+    if forwarded_for:
+        for part in forwarded_for.split(","):
+            parsed = _sanitize_ip_candidate(part)
+            if parsed:
+                return parsed
+    if real_ip:
+        parsed = _sanitize_ip_candidate(real_ip)
+        if parsed:
+            return parsed
     parsed_direct = _sanitize_ip_candidate(direct_host)
-    fallback = parsed_direct or (direct_host.strip()[:64] if direct_host else "unknown")
-
-    trust_cf = (
-        _trust_cf_connecting_ip_enabled()
-        if trust_cf_connecting_ip is None
-        else bool(trust_cf_connecting_ip)
-    )
-    if trust_cf:
-        candidate = _sanitize_ip_candidate(cf_connecting_ip)
-        if candidate:
-            return candidate
-
-    hops = _trusted_proxy_hops() if trusted_hops is None else max(0, min(5, int(trusted_hops)))
-    if hops <= 0:
-        return fallback
-
-    parts = [part.strip() for part in (forwarded_for or "").split(",") if part.strip()]
-    if len(parts) >= hops:
-        candidate = _sanitize_ip_candidate(parts[-hops])
-        if candidate:
-            return candidate
-
-    # X-Real-IP is not trusted by itself: clients can supply it.
-    return fallback
+    return parsed_direct or (direct_host.strip()[:64] if direct_host else "unknown")
 
 
 def get_client_ip(request: Request) -> str:
-    """Extract the client IP from explicitly trusted ingress headers or socket."""
+    """Extract real client IP from proxy headers or direct socket."""
     headers = getattr(request, "headers", None) or {}
     direct_host = request.client.host if request.client else None
     return extract_client_ip_from_headers(
         headers.get("X-Forwarded-For"),
         headers.get("X-Real-IP"),
         direct_host,
-        cf_connecting_ip=headers.get("CF-Connecting-IP"),
     )
 
 
@@ -564,12 +523,9 @@ class GlobalRateLimitMiddleware:
         raw_headers = dict(scope.get("headers") or [])
         xff = raw_headers.get(b"x-forwarded-for", b"").decode("latin-1", errors="ignore")
         xri = raw_headers.get(b"x-real-ip", b"").decode("latin-1", errors="ignore")
-        cf_connecting_ip = raw_headers.get(b"cf-connecting-ip", b"").decode("latin-1", errors="ignore")
         client = scope.get("client")
         direct_host = client[0] if client and len(client) >= 1 else None
-        ip = extract_client_ip_from_headers(
-            xff, xri, direct_host, cf_connecting_ip=cf_connecting_ip
-        )
+        ip = extract_client_ip_from_headers(xff, xri, direct_host)
 
         allowed, remaining = rate_limiter.is_allowed(
             ip, bucket, max_requests=limit, window_seconds=self.window_seconds

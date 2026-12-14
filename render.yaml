@@ -11,10 +11,6 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.0
-      # Render routes public requests through its Cloudflare edge; trust only
-      # the single-value CF-Connecting-IP header in this deployment.
-      - key: TRUST_CF_CONNECTING_IP
-        value: "true"
       - key: DATABASE_URL
         sync: false
       - key: SECRET_KEY
