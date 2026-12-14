@@ -160,5 +160,7 @@ def test_customer_and_guest_checkout_check_entitlement_before_mutation():
     assert customer_order.index("if existing_order:") < customer_guard
     assert customer_guard < customer_order.index("product.current_stock -= item.quantity")
     assert guest_order.index("if existing_order:") < guest_guard
+    guest_profile_query = guest_order.split("# 2. Validate shop", 1)[1].split("except HTTPException", 1)[0]
+    assert "(ShopProfile.is_active == True) | (ShopProfile.is_active.is_(None))" in guest_profile_query
     assert guest_guard < guest_order.index("db.add(customer)")
     assert guest_guard < guest_order.index("product.current_stock -= item.quantity")
