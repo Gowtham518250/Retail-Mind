@@ -79,7 +79,7 @@ def redeem_gift_card(
     current_user: dict = Depends(worker_or_owner),
 ):
     """Redeem a gift card exactly once per shop/idempotency key."""
-    shop_id = int(current_user["user_id"])
+    shop_id = resolve_shop_id(current_user)
     code = sanitize_input(data.card_code, "card_code")
     idempotency_key = data.idempotency_key.strip()
     amount = data.amount_to_deduct.quantize(Decimal("0.01"))

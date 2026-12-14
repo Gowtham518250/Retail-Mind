@@ -261,7 +261,7 @@ def test_owner_subscription_middleware_is_registered_after_app_creation():
     assert source.index("api = FastAPI(") < source.index("async def subscription_feature_enforcement")
     assert '"/store/owner/orders"' in source
     assert '"/store/owner/reviews"' in source
-    assert 'require_shop_feature(db, shop_id, "online_orders")' in source
+    assert 'require_shop_feature(db, resolved_shop_id, "online_orders")' in source
 
 
 def test_cashfree_plan_is_created_before_fetch_lookup():
