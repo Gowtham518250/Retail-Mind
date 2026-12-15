@@ -25,6 +25,12 @@ Parameters:
   BackgroundQueueName:
     Type: String
     Default: retailmind-staging-background-services-BackgroundJobsQueue-hsHb2Uzz4RnM
+  BedrockModelArns:
+    Type: CommaDelimitedList
+    Description: >-
+      Required exact Bedrock foundation-model or inference-profile ARNs used by
+      the current application. Do not use a wildcard; confirm each ARN before
+      creating the replacement profile.
 
 Resources:
   RetailMindStagingEc2RuntimeRole:
@@ -45,6 +51,7 @@ Resources:
       # actions are required in this exact EB environment.
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/AWSElasticBeanstalkWebTier
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
       Policies:
         - PolicyName: RetailMindStagingApplicationRuntime
           PolicyDocument:
@@ -97,6 +104,17 @@ Resources:
                   - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/CASHFREE_SUBSCRIPTION_RETURN_URL
                   - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/CASHFREE_SUBSCRIPTION_FRONTEND_RETURN_URL
 
+              - Sid: DecryptStagingParametersOnlyThroughSystemsManager
+                Effect: Allow
+                Action:
+                  - kms:Decrypt
+                Resource: arn:aws:kms:ap-southeast-2:375722123835:key/47497249-a20a-4cdc-a72b-c589e39df872
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub ssm.${AWS::Region}.amazonaws.com
+                  StringLike:
+                    kms:EncryptionContext:PARAMETER_ARN: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/*
+
               - Sid: ListOnlyRetailMindArtifactPrefixes
                 Effect: Allow
                 Action:
@@ -124,6 +142,27 @@ Resources:
                   - !Sub arn:aws:s3:::${ArtifactBucketName}/indexes/*
                   - !Sub arn:aws:s3:::${ArtifactBucketName}/rag/*
                   - !Sub arn:aws:s3:::${ArtifactBucketName}/jobs/*
+
+              - Sid: InvokeOnlyVerifiedBedrockModels
+                Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                Resource: !Ref BedrockModelArns
+
+              - Sid: DiscoverAvailableBedrockModels
+                Effect: Allow
+                Action:
+                  - bedrock:ListFoundationModels
+                Resource: '*'
+
+              - Sid: ReadOnlyOwnElasticBeanstalkEnvironmentStatus
+                Effect: Allow
+                Action:
+                  - elasticbeanstalk:DescribeEnvironmentHealth
+                  - elasticbeanstalk:DescribeEvents
+                Resource:
+                  - !Sub arn:aws:elasticbeanstalk:${AWS::Region}:${AWS::AccountId}:application/${ApplicationName}
+                  - !Sub arn:aws:elasticbeanstalk:${AWS::Region}:${AWS::AccountId}:environment/${ApplicationName}/${EnvironmentName}
 
               - Sid: PublishOnlyToRetailMindBackgroundQueue
                 Effect: Allow
