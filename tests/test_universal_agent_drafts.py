@@ -394,6 +394,9 @@ def test_explicit_khata_dispatch_persists_editable_draft_before_pending_action(d
 
     monkeypatch.setattr("agentic.tools._record_tool_execution", lambda *args, **kwargs: None)
     monkeypatch.setattr("agentic.tools.time.perf_counter", lambda: 1.0)
+    import agentic.tools as agent_tools
+    monkeypatch.setattr(agent_tools, "_record_tool_execution", lambda *args, **kwargs: None)
+    monkeypatch.setattr(agent_tools, "time", type("Clock", (), {"perf_counter": staticmethod(lambda: 1.0)})())
     result = asyncio.run(dispatch_tool(
         "prepare_khata_ledger_movement",
         json.dumps({"operation": "CREDIT", "customer_name": "Raju", "amount": 500}),
