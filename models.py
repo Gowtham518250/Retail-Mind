@@ -793,6 +793,26 @@ class Token(Base):
 
 # ==================== SESSION MANAGEMENT ====================
 
+class PlatformAdmin(Base):
+    """Explicitly provisioned platform-wide administrative access.
+
+    No registration or self-service route creates these memberships. Provision
+    and revoke records only through a controlled operator/database process.
+    """
+    __tablename__ = "platform_admins"
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(
+        Integer,
+        ForeignKey("user_details.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+    )
+    is_active = Column(Boolean, nullable=False, default=True, server_default="true")
+    created_at = Column(DateTime, nullable=False, server_default=func.now())
+    revoked_at = Column(DateTime, nullable=True)
+
+
 class RefreshToken(Base):
     """7-day auto-login tokens for persistent sessions"""
     __tablename__ = "refresh_tokens"
