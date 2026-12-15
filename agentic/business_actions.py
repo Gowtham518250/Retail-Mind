@@ -949,7 +949,25 @@ def confirm_create_worker(
     supplied_preview_hash: str,
     worker_pin: str | None = None,
 ) -> dict:
-    # Validate before locking/changing the pending action so a missing PIN
+    # Keep successful confirmations idempotent: a retry of an already-created
+    # worker can return its prior result without asking the owner to re-enter PIN.
+    existing_action = db.query(AgentPendingAction).filter(
+        AgentPendingAction.id == str(action_id),
+        AgentPendingAction.user_id == int(shop_id),
+        AgentPendingAction.action_type == "CREATE_WORKER",
+    ).first()
+    if existing_action is None:
+        raise HTTPException(status_code=404, detail="Worker creation preview not found.")
+    if existing_action.status == "COMPLETED" and existing_action.result:
+        action, prior = _lock_and_verify_action(
+            db, shop_id=shop_id, action_id=action_id,
+            action_type="CREATE_WORKER", supplied_preview_hash=supplied_preview_hash,
+            subject="Worker creation",
+        )
+        if prior is not None:
+            return prior
+
+    # Validate before locking/changing a pending action so a missing PIN
     # does not leave the preview stuck in EXECUTING.
     normalized_pin = str(worker_pin or "").strip()
     if (
