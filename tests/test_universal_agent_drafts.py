@@ -1,3 +1,5 @@
+import asyncio
+import json
 import os
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -380,3 +382,53 @@ def test_persistent_draft_json_fields_normalize_nested_decimal_values(db):
     assert draft["fields"][0]["value"] == "1.250"
     assert draft["items"][0]["current_stock"] == "12.375"
     assert draft["steps"][0]["details"]["expected_stock"] == "12.375"
+
+
+
+def test_explicit_khata_dispatch_persists_editable_draft_before_pending_action(db, monkeypatch):
+    from agentic.tools import dispatch_tool
+
+    class FakeExecution:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    monkeypatch.setattr("agentic.tools._record_tool_execution", lambda *args, **kwargs: None)
+    monkeypatch.setattr("agentic.tools.time.perf_counter", lambda: 1.0)
+    result = asyncio.run(dispatch_tool(
+        "prepare_khata_ledger_movement",
+        json.dumps({"operation": "CREDIT", "customer_name": "Raju", "amount": 500}),
+        {
+            "db": db,
+            "shop_id": SHOP,
+            "request_id": "khata-editable-test",
+            "conversation_id": CONV,
+            "source_channel": "text",
+            "user_text": "Add 500 to Raju Khata",
+        },
+    ))
+
+    assert result["success"] is True
+    assert result["draft"]["draft_type"] == "KHATA_LEDGER"
+    assert result["draft"]["status"] == "ready"
+    assert result["draft"]["draft_id"]
+    assert db.query(models.AgentPendingAction).filter(
+        models.AgentPendingAction.user_id == SHOP,
+        models.AgentPendingAction.action_type == "KHATA_LEDGER_MOVEMENT",
+    ).count() == 0
+    assert db.query(models.AgentDraft).filter(
+        models.AgentDraft.id == result["draft"]["draft_id"],
+        models.AgentDraft.user_id == SHOP,
+    ).count() == 1
+
+
+def test_missing_khata_amount_draft_preserves_customer_and_marks_amount_missing(db):
+    draft = create_persistent_draft(
+        db,
+        shop_id=SHOP,
+        workflow="khata_ledger",
+        values={"operation": "CREDIT", "customer_name": "Raju"},
+        conversation_id=CONV,
+    )
+    assert draft["status"] == "needs_input"
+    assert "amount" in draft["missing_fields"]
+    assert any(field["key"] == "customer_name" and field["value"] == "Raju" for field in draft["fields"])
