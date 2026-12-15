@@ -283,10 +283,15 @@ class BackupService:
             if not backup_path.is_file() or backup_path.stat().st_size <= 0:
                 raise FileNotFoundError("Backup file is missing or empty.")
 
-            if backup.sha256_checksum:
-                actual_checksum = cls._sha256_file(backup_path)
-                if not hmac.compare_digest(actual_checksum, backup.sha256_checksum):
-                    raise ValueError("Backup checksum verification failed.")
+            if not isinstance(backup.sha256_checksum, str) or not re.fullmatch(
+                r"[0-9a-f]{64}", backup.sha256_checksum
+            ):
+                raise ValueError(
+                    "Backup integrity checksum is missing or invalid; create a new verified backup before restoring."
+                )
+            actual_checksum = cls._sha256_file(backup_path)
+            if not hmac.compare_digest(actual_checksum, backup.sha256_checksum):
+                raise ValueError("Backup checksum verification failed.")
 
             # A PostgreSQL restore target is deliberately separate from the
             # application database; never run psql against the production URL
@@ -423,17 +428,26 @@ class BackupService:
                 "reason": "Backup file is missing or empty",
             }
 
+        if not isinstance(backup.sha256_checksum, str) or not re.fullmatch(
+            r"[0-9a-f]{64}", backup.sha256_checksum
+        ):
+            return {
+                "verified": False,
+                "backup_id": backup_id,
+                "name": backup.backup_name,
+                "reason": "Backup has no valid recorded SHA-256 checksum",
+            }
+
         temp_path = None
         try:
-            if backup.sha256_checksum:
-                actual_checksum = cls._sha256_file(backup_path)
-                if not hmac.compare_digest(actual_checksum, backup.sha256_checksum):
-                    return {
-                        "verified": False,
-                        "backup_id": backup_id,
-                        "name": backup.backup_name,
-                        "reason": "Backup checksum does not match the recorded checksum",
-                    }
+            actual_checksum = cls._sha256_file(backup_path)
+            if not hmac.compare_digest(actual_checksum, backup.sha256_checksum):
+                return {
+                    "verified": False,
+                    "backup_id": backup_id,
+                    "name": backup.backup_name,
+                    "reason": "Backup checksum does not match the recorded checksum",
+                }
 
             candidate = backup_path
             if backup_path.suffix == ".gz":
