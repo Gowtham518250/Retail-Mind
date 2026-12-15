@@ -110,4 +110,19 @@ def test_worker_token_cannot_enter_owner_shop_id_endpoints(monkeypatch):
         security.get_current_user(_credentials())
 
     assert error.value.status_code == 403
-    assert security.get_current_user_dict(_credentials())["role"] == "WORKER"
+
+    class FakeResult:
+        def mappings(self):
+            return self
+
+        def all(self):
+            return [{"shop_id": 99}]
+
+    class FakeDb:
+        def execute(self, *args, **kwargs):
+            return FakeResult()
+
+    worker = security.get_current_user_dict(_credentials(), db=FakeDb())
+    assert worker["user_id"] == 42
+    assert worker["shop_id"] == 99
+    assert worker["role"] == "WORKER"
