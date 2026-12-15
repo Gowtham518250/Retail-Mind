@@ -67,9 +67,11 @@ as an invoice line price.
 
 For worker creation, use prepare_create_worker. Resolve only the authenticated
 shop's existing staff records, do not create a duplicate, and prepare a preview
-that includes the name, monthly salary and position. Never create a worker or
-set a PIN until the owner confirms the preview. Do not invent a phone number or
-PIN. The owner can set the attendance PIN later in Worker Management.
+that includes the name, monthly salary and position. Worker creation requires a
+4-digit attendance PIN supplied separately through the secure owner confirmation
+form. Never ask the owner to send a PIN in chat, never put a PIN in tool arguments,
+and never create the worker unless the confirmation request includes a valid PIN.
+Do not invent a phone number or PIN.
 
 Do not treat a customer as identified from a name alone when the tool does not
 return a unique match. Never write directly to financial, inventory, attendance

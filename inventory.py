@@ -6024,8 +6024,13 @@ async def parse_voice_billing_audio(
     if http_request is not None:
         http_request.state.ai_provider_started = True
 
+    # Record every actual provider attempt, including a retry of the same mode.
+    # Repeated modes are intentional: the cost estimator charges each request.
+    sarvam_modes_attempted: list[str] = []
+
     async def _call_sarvam(mode: str):
         """Run one Saaras v4 output mode without blocking the async route."""
+        sarvam_modes_attempted.append(mode)
         started = time.perf_counter()
         try:
             result = await run_in_threadpool(
@@ -6044,12 +6049,27 @@ async def parse_voice_billing_audio(
         except Exception as exc:
             return exc, (time.perf_counter() - started) * 1000.0
 
-    # Exactly one Sarvam request per recording. Non-English translation uses
-    # the existing Groq text fallback after ASR; numbers remain grounded in the
+    # Transcription makes one normal Sarvam request and may make one bounded
+    # retry for a transient provider failure. Non-English normalization uses the
+    # existing Groq text fallback after ASR; numbers remain grounded in the
     # original-language transcript, not the translated text.
     should_translate_audio = False
     transcription, asr_ms = await _call_sarvam("transcribe")
     sarvam_translation, speech_translation_ms = None, 0.0
+
+    # One bounded retry for transient provider capacity/network responses only.
+    # Never retry the Groq item parser or invoice/stock creation from this route.
+    if (
+        isinstance(transcription, SarvamSpeechError)
+        and transcription.status_code in {408, 425, 429, 500, 502, 503, 504}
+    ):
+        logging.info(
+            "Sarvam voice billing transient response; retrying once: status=%s",
+            transcription.status_code,
+        )
+        retry_result, retry_ms = await _call_sarvam("transcribe")
+        asr_ms += retry_ms
+        transcription = retry_result
 
     if isinstance(transcription, Exception):
         exc = transcription
@@ -6145,16 +6165,15 @@ async def parse_voice_billing_audio(
     })
     parsed["timing_ms"] = parse_timing
 
-    modes_attempted = ["transcribe"]
     estimated_cost_inr, cost_status = _voice_billing_estimated_sarvam_cost(
         audio_duration_ms=audio_duration_ms,
-        modes_attempted=modes_attempted,
+        modes_attempted=sarvam_modes_attempted,
     )
     usage_metrics = {
         "audio_duration_ms": audio_duration_ms,
         "audio_size_bytes": len(audio_bytes),
-        "sarvam_modes_attempted": modes_attempted,
-        "sarvam_api_call_count": len(modes_attempted),
+        "sarvam_modes_attempted": list(sarvam_modes_attempted),
+        "sarvam_api_call_count": len(sarvam_modes_attempted),
         "estimated_sarvam_cost_inr": estimated_cost_inr,
         "cost_estimate_status": cost_status,
     }

@@ -98,7 +98,14 @@ def transcribe_with_sarvam(
     except httpx.TimeoutException as exc:
         raise SarvamSpeechError(504, "Sarvam speech recognition timed out") from exc
     except httpx.HTTPStatusError as exc:
-        raise SarvamSpeechError(exc.response.status_code) from exc
+        # Preserve retry-after for transient throttling so API callers can give
+        # a precise retry message without exposing provider response bodies.
+        raise SarvamSpeechError(
+            exc.response.status_code,
+            "Sarvam speech recognition is temporarily busy"
+            if exc.response.status_code in {408, 425, 429, 500, 502, 503, 504}
+            else "Sarvam speech recognition request was rejected",
+        ) from exc
     except (httpx.HTTPError, ValueError) as exc:
         raise SarvamSpeechError(None) from exc
     transcript = str(payload.get("transcript") or "").strip()

@@ -809,6 +809,128 @@ def test_audio_endpoint_ignores_short_client_duration_for_long_media(monkeypatch
     assert "30 seconds" in exc.value.detail
 
 
+def test_audio_endpoint_retries_sarvam_once_on_transient_provider_busy(monkeypatch):
+    import asyncio
+    import io
+    import inventory as inventory_module
+    from fastapi import UploadFile
+    from starlette.datastructures import Headers
+
+    monkeypatch.setenv("SARVAM_API_KEY", "unit-test-key")
+    calls = {"transcribe": 0, "parse": 0}
+
+    def fake_transcribe(**kwargs):
+        calls["transcribe"] += 1
+        if calls["transcribe"] == 1:
+            from sarvam_speech import SarvamSpeechError
+            raise SarvamSpeechError(429)
+        return {
+            "transcript": "2 kg rice 50",
+            "language_code": "en-IN",
+            "request_id": "retry-ok",
+            "model": "saaras:v4",
+            "provider": "Sarvam AI",
+            "mode": "transcribe",
+        }
+
+    def fake_assess(payload, **kwargs):
+        return SimpleNamespace(
+            accepted=True, reason="ok_unscored", text=payload["text"],
+            kept_segments=0, dropped_segments=0, public=lambda: {"accepted": True},
+        )
+
+    async def fake_parse(request, *, user_id, db):
+        calls["parse"] += 1
+        return {"success": True, "items": [], "needs_clarification": False}
+
+    monkeypatch.setattr(inventory_module, "transcribe_with_sarvam", fake_transcribe)
+    monkeypatch.setattr(inventory_module, "_assess_transcription", fake_assess)
+    monkeypatch.setattr(inventory_module, "parse_voice_billing", fake_parse)
+
+    import wave
+    wav_buffer = io.BytesIO()
+    with wave.open(wav_buffer, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(8000)
+        wav_file.writeframes(b"\\x00\\x00" * 8000)
+    audio = UploadFile(
+        filename="voice-billing.wav",
+        file=io.BytesIO(wav_buffer.getvalue()),
+        headers=Headers({"content-type": "audio/wav"}),
+    )
+    result = asyncio.run(
+        inventory_module.parse_voice_billing_audio(
+            audio=audio, language_code="en", user_id=7, db=object(),
+        )
+    )
+    assert result["success"] is True
+    assert calls == {"transcribe": 2, "parse": 1}
+
+
+def test_audio_endpoint_counts_transcription_retry_in_usage_and_estimated_cost(monkeypatch):
+    import asyncio
+    import inventory as inventory_module
+    from sarvam_speech import SarvamSpeechError
+
+    monkeypatch.setenv("SARVAM_API_KEY", "unit-test-key")
+    monkeypatch.setenv("SARVAM_VOICE_BILLING_STT_COST_PER_MINUTE_INR", "0.60")
+    calls = {"transcribe": 0, "parse": 0}
+
+    async def fake_read(*_args, **_kwargs):
+        return b"fake-audio", "voice-billing.wav", "audio/wav", 60000
+
+    def fake_transcribe(**kwargs):
+        calls["transcribe"] += 1
+        assert kwargs["mode"] == "transcribe"
+        if calls["transcribe"] == 1:
+            raise SarvamSpeechError(429)
+        return {
+            "transcript": "2 kg rice 50",
+            "language_code": "en-IN",
+            "request_id": "retry-cost-ok",
+            "model": "saaras:v4",
+            "provider": "Sarvam AI",
+            "mode": "transcribe",
+        }
+
+    def fake_assess(payload, **_kwargs):
+        return SimpleNamespace(
+            accepted=True,
+            reason="ok_unscored",
+            text=payload["text"],
+            kept_segments=1,
+            dropped_segments=0,
+            public=lambda: {"accepted": True},
+        )
+
+    async def fake_parse(_request, *, user_id, db):
+        calls["parse"] += 1
+        return {"success": True, "items": [], "needs_clarification": False}
+
+    monkeypatch.setattr(inventory_module, "read_validated_audio_upload", fake_read)
+    monkeypatch.setattr(inventory_module, "transcribe_with_sarvam", fake_transcribe)
+    monkeypatch.setattr(inventory_module, "_assess_transcription", fake_assess)
+    monkeypatch.setattr(inventory_module, "parse_voice_billing", fake_parse)
+
+    result = asyncio.run(
+        inventory_module.parse_voice_billing_audio(
+            audio=object(),
+            language_code="en",
+            user_id=7,
+            db=object(),
+        )
+    )
+
+    usage = result["usage_metrics"]
+    assert calls == {"transcribe": 2, "parse": 1}
+    assert usage["sarvam_modes_attempted"] == ["transcribe", "transcribe"]
+    assert usage["sarvam_api_call_count"] == 2
+    # One 60-second recording billed at ₹0.60/minute for each provider attempt.
+    assert usage["estimated_sarvam_cost_inr"] == pytest.approx(1.20)
+    assert usage["cost_estimate_status"] == "configured_per_minute_rates"
+
+
 def test_audio_endpoint_uses_sarvam_then_passes_transcript_to_parser(monkeypatch):
     import asyncio
     import io

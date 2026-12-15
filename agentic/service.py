@@ -1294,6 +1294,7 @@ def _confirm_agent_action_inner(
         return confirm_create_worker(
             db, shop_id=shop_id, action_id=action_id,
             supplied_preview_hash=supplied_preview_hash,
+            worker_pin=worker_pin,
         )
     if action_type == "CREATE_PRODUCT":
         from .business_actions import confirm_create_product

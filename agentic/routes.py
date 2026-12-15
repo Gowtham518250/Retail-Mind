@@ -88,7 +88,11 @@ class AgentChatRequest(BaseModel):
 
 class AgentConfirmRequest(BaseModel):
     preview_hash: str = Field(..., min_length=64, max_length=64)
-    worker_pin: Optional[str] = Field(default=None, pattern=r"^[0-9]{4}$")
+    worker_pin: Optional[str] = Field(
+        default=None,
+        pattern=r"^[0-9]{4}$",
+        description="Required only when confirming CREATE_WORKER; enter through the secure owner confirmation form, never AI chat.",
+    )
 
 
 class BillDraftItem(BaseModel):
@@ -863,6 +867,11 @@ class UniversalDraftPatch(BaseModel):
 
 class UniversalDraftExecute(BaseModel):
     idempotency_key: Optional[str] = Field(default=None, max_length=128)
+    worker_pin: Optional[str] = Field(
+        default=None,
+        pattern=r"^[0-9]{4}$",
+        description="Required only for CREATE_WORKER draft execution; supply via the secure owner confirmation form, never AI chat.",
+    )
 
 
 @router.get("/drafts")
@@ -992,6 +1001,7 @@ def execute_agent_draft(
             current_user=current_user,
             draft_id=draft_id,
             idempotency_key=data.idempotency_key if data else None,
+            worker_pin=data.worker_pin if data else None,
         )
     except DraftError as exc:
         raise HTTPException(status_code=422, detail={"message": exc.message, "field_errors": exc.field_errors}) from exc
