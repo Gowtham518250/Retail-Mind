@@ -1245,6 +1245,20 @@ async def cancel_subscription(subscription_id: int, db: Session = Depends(get_db
         logger.exception("Cashfree cancellation failed")
         raise HTTPException(status_code=502, detail="Unable to cancel the Cashfree subscription.")
 
+def _cashfree_webhook_signing_secret() -> str:
+    """Return a dedicated webhook override or Cashfree's API secret.
+
+    Cashfree's documented signature-verification flow uses the merchant secret
+    key. A separate webhook secret may be configured as an override, but the
+    standard CASHFREE_SECRET_KEY remains a valid fallback.
+    """
+    return (
+        os.getenv("CASHFREE_WEBHOOK_SECRET")
+        or os.getenv("CASHFREE_SECRET_KEY")
+        or ""
+    ).strip()
+
+
 def _cashfree_subscription_webhook_event_key(payload: dict, event_type: str, raw: bytes) -> str:
     """Build a durable event key from signed provider payload data.
 
@@ -1302,9 +1316,9 @@ async def cashfree_subscription_webhook(request: Request, db: Session = Depends(
     raw = await request.body()
     signature = request.headers.get("x-webhook-signature", "")
     timestamp = request.headers.get("x-webhook-timestamp", "")
-    # The webhook signing secret is a dedicated Cashfree credential. Do not
-    # silently reuse the API secret; keep the trust boundary explicit.
-    secret = (os.getenv("CASHFREE_WEBHOOK_SECRET") or "").strip()
+    # Prefer a separately provisioned webhook secret; Cashfree's standard
+    # verification flow also supports the merchant API secret as fallback.
+    secret = _cashfree_webhook_signing_secret()
     if not secret or not signature or not timestamp:
         raise HTTPException(status_code=401, detail="Invalid webhook signature.")
     expected = base64.b64encode(
