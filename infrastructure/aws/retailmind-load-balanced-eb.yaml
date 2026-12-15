@@ -54,6 +54,43 @@ Parameters:
     Default: aws-elasticbeanstalk-ec2-role
     AllowedPattern: '^[A-Za-z0-9+=,.@_-]{1,128}$'
 Resources:
+  # Public entry point: HTTPS only. No port 80 rule is created.
+  ApiLoadBalancerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Retail Mind ALB ingress; HTTPS only
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: retailmind-api-alb-https-only
+
+  # Application instances accept the FastAPI target port only from this ALB.
+  # There is deliberately no SSH ingress rule.
+  ApiInstanceSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Retail Mind API targets; ALB-only port 8000 ingress
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8000
+          ToPort: 8000
+          SourceSecurityGroupId: !Ref ApiLoadBalancerSecurityGroup
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: retailmind-api-targets-alb-only
+
   RetailMindLoadBalancedConfiguration:
     Type: AWS::ElasticBeanstalk::ConfigurationTemplate
     Metadata:
@@ -91,6 +128,18 @@ Resources:
         - Namespace: aws:autoscaling:launchconfiguration
           OptionName: IamInstanceProfile
           Value: !Ref InstanceProfileName
+        - Namespace: aws:autoscaling:launchconfiguration
+          OptionName: DisableDefaultEC2SecurityGroup
+          Value: 'true'
+        - Namespace: aws:autoscaling:launchconfiguration
+          OptionName: SecurityGroups
+          Value: !Ref ApiInstanceSecurityGroup
+        - Namespace: aws:autoscaling:launchconfiguration
+          OptionName: SSHSourceRestriction
+          Value: tcp,22,22,127.0.0.1/32
+        - Namespace: aws:elbv2:loadbalancer
+          OptionName: SecurityGroups
+          Value: !Ref ApiLoadBalancerSecurityGroup
         - Namespace: aws:autoscaling:launchconfiguration
           OptionName: DisableIMDSv1
           Value: 'true'
