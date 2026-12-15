@@ -320,57 +320,57 @@ async def run_chat_turn(
                 platform_enabled=is_enabled,
             )
         except Exception as exc:
-        # Record a visible failure turn without exposing provider diagnostics.
-        # Tool code may have rolled the session back, so start a fresh transaction.
-        db.rollback()
-        try:
-            fresh_conversation = db.query(AgentConversation).filter(
-                AgentConversation.id == conversation_id,
-                AgentConversation.user_id == shop_id,
-            ).first()
-            if fresh_conversation:
-                fresh_conversation.updated_at = _utcnow()
-            db.add(AgentMessage(
-                conversation_id=conversation_id,
-                user_id=shop_id,
-                role="assistant",
-                content=(
-                    "I couldn't complete this reply because the assistant service "
-                    "is temporarily unavailable. Your message is saved; please try again."
-                ),
-            ))
-            db.commit()
-        except Exception:
+            # Record a visible failure turn without exposing provider diagnostics.
+            # Tool code may have rolled the session back, so start a fresh transaction.
             db.rollback()
-        # A newly-created conversation must remain attached to the client even
-        # when the provider fails. Otherwise the next message starts a second
-        # thread and the saved user message appears to have vanished.
-        if isinstance(exc, HTTPException):
-            status_code = exc.status_code
-            detail = exc.detail
-            headers = dict(exc.headers or {})
-        else:
-            status_code = 503
-            detail = (
-                "The assistant service is temporarily unavailable. "
-                "Your message is saved; please try again."
-            )
-            headers = {}
-        # Put the identifier in the JSON body as well as a header so Flutter
-        # web can recover it even when cross-origin headers are not exposed.
-        if isinstance(detail, dict):
-            detail = {**detail, "conversation_id": str(conversation_id)}
-        else:
-            detail = {
-                "message": str(detail or "The assistant request failed."),
-                "conversation_id": str(conversation_id),
-            }
-        headers["X-Agent-Conversation-Id"] = str(conversation_id)
-        raise HTTPException(
-            status_code=status_code,
-            detail=detail,
-            headers=headers,
-        ) from exc
+            try:
+                fresh_conversation = db.query(AgentConversation).filter(
+                    AgentConversation.id == conversation_id,
+                    AgentConversation.user_id == shop_id,
+                ).first()
+                if fresh_conversation:
+                    fresh_conversation.updated_at = _utcnow()
+                db.add(AgentMessage(
+                    conversation_id=conversation_id,
+                    user_id=shop_id,
+                    role="assistant",
+                    content=(
+                        "I couldn't complete this reply because the assistant service "
+                        "is temporarily unavailable. Your message is saved; please try again."
+                    ),
+                ))
+                db.commit()
+            except Exception:
+                db.rollback()
+            # A newly-created conversation must remain attached to the client even
+            # when the provider fails. Otherwise the next message starts a second
+            # thread and the saved user message appears to have vanished.
+            if isinstance(exc, HTTPException):
+                status_code = exc.status_code
+                detail = exc.detail
+                headers = dict(exc.headers or {})
+            else:
+                status_code = 503
+                detail = (
+                    "The assistant service is temporarily unavailable. "
+                    "Your message is saved; please try again."
+                )
+                headers = {}
+            # Put the identifier in the JSON body as well as a header so Flutter
+            # web can recover it even when cross-origin headers are not exposed.
+            if isinstance(detail, dict):
+                detail = {**detail, "conversation_id": str(conversation_id)}
+            else:
+                detail = {
+                    "message": str(detail or "The assistant request failed."),
+                    "conversation_id": str(conversation_id),
+                }
+            headers["X-Agent-Conversation-Id"] = str(conversation_id)
+            raise HTTPException(
+                status_code=status_code,
+                detail=detail,
+                headers=headers,
+            ) from exc
 
     answer = str(result.get("answer") or "").strip()[:6000]
     if not answer:
