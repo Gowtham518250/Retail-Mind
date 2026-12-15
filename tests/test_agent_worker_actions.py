@@ -6,7 +6,10 @@ from pydantic import ValidationError
 
 os.environ.setdefault("SECRET_KEY", "retail-mind-agent-ci-only-not-for-production")
 
-from agentic.business_actions import prepare_create_worker
+from fastapi import HTTPException
+
+from agentic import business_actions as business_actions_module
+from agentic.business_actions import confirm_create_worker, prepare_create_worker
 from agentic.tools import CreateWorkerArgs, TOOL_DEFINITIONS
 from models import AgentPendingAction, Worker
 
@@ -70,10 +73,6 @@ def test_worker_creation_rejects_invalid_phone_and_duplicate_name():
             shop_id=42,conversation_id="worker-create-duplicate",
             request_text="Create worker Gangadhar",name="Gangadhar",salary=25000,
         )
-
-
-from agentic import business_actions as business_actions_module
-from fastapi import HTTPException
 
 
 def test_worker_creation_confirmation_rejects_missing_pin_before_locking(monkeypatch):
