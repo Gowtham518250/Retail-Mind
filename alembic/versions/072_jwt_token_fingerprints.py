@@ -32,6 +32,15 @@ def _migrate_token_column(table_name: str, raw_column: str, digest_column: str) 
     if raw_column not in columns:
         raise RuntimeError(f"Required legacy column {table_name}.{raw_column} is missing.")
 
+    # Make the legacy raw column nullable before clearing it. Updating a
+    # NOT-NULL column to NULL first would fail on PostgreSQL.
+    op.alter_column(
+        table_name,
+        raw_column,
+        existing_type=sa.String(length=500),
+        nullable=True,
+    )
+
     table = sa.table(
         table_name,
         sa.column("id", sa.Integer),
