@@ -1076,7 +1076,7 @@ def verify_customer_password_reset_otp(
             detail="Too many incorrect OTP attempts. Request a new OTP.",
         )
 
-    if not hmac.compare_digest(challenge.otp_hash, _customer_reset_token_hash(data.otp))
+    if not hmac.compare_digest(challenge.otp_hash, _customer_reset_token_hash(data.otp)):
         challenge.otp_attempts += 1
         if challenge.otp_attempts >= 5:
             challenge.used = True
