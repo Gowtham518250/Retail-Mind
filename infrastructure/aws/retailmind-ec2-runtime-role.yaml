@@ -64,6 +64,7 @@ Resources:
                 Resource:
                   - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/DATABASE_URL
                   - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/SECRET_KEY
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/OTP_HASH_SECRET
                   - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/REDIS_URL
                   - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/ALLOWED_ORIGINS
                   - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/BREVO_API_KEY
