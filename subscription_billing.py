@@ -1245,6 +1245,58 @@ async def cancel_subscription(subscription_id: int, db: Session = Depends(get_db
         logger.exception("Cashfree cancellation failed")
         raise HTTPException(status_code=502, detail="Unable to cancel the Cashfree subscription.")
 
+def _cashfree_subscription_webhook_event_key(payload: dict, event_type: str, raw: bytes) -> str:
+    """Build a durable event key from signed provider payload data.
+
+    Never trust a caller-supplied idempotency header as the event identity: a
+    client could change that header on every replay. Prefer Cashfree's event
+    identifier, then the payment-attempt identifier, and finally the exact
+    signed raw-body digest for subscription events without a provider event ID.
+    """
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    details = (
+        data.get("subscription_details")
+        or data.get("subscription")
+        or payload.get("subscription_details")
+        or {}
+    )
+    payment = (
+        data.get("payment_details")
+        or data.get("payment")
+        or payload.get("payment_details")
+        or {}
+    )
+    if not isinstance(details, dict):
+        details = {}
+    if not isinstance(payment, dict):
+        payment = {}
+
+    provider_event_id = (
+        payload.get("event_id")
+        or payload.get("cf_event_id")
+        or payload.get("eventId")
+        or data.get("event_id")
+        or data.get("cf_event_id")
+    )
+    payment_attempt_id = (
+        payment.get("cf_payment_id")
+        or payment.get("payment_id")
+        or data.get("cf_payment_id")
+        or data.get("payment_id")
+    )
+
+    if provider_event_id:
+        identity = "event:" + str(provider_event_id).strip()
+    elif payment_attempt_id:
+        # Keep distinct event types for the same payment attempt distinct.
+        identity = "payment:" + str(payment_attempt_id).strip()
+    else:
+        identity = "body:" + hashlib.sha256(raw).hexdigest()
+
+    material = f"cashfree-subscription:v1:{event_type}:{identity}".encode("utf-8")
+    return hashlib.sha256(material).hexdigest()
+
+
 @router.post("/api/billing/cashfree/webhook")
 async def cashfree_subscription_webhook(request: Request, db: Session = Depends(get_db)):
     raw = await request.body()
@@ -1270,7 +1322,7 @@ async def cashfree_subscription_webhook(request: Request, db: Session = Depends(
         raise HTTPException(status_code=400, detail="Invalid webhook payload.")
 
     event_type = str(payload.get("type") or payload.get("event_type") or "UNKNOWN").strip().upper()
-    event_key = request.headers.get("x-idempotency-key") or hashlib.sha256(raw).hexdigest()
+    event_key = _cashfree_subscription_webhook_event_key(payload, event_type, raw)
     inserted = db.execute(text("""
         INSERT INTO rm_subscription_webhook_events(event_key,event_type,payload)
         VALUES(:key,:type,CAST(:payload AS jsonb)) ON CONFLICT(event_key) DO NOTHING RETURNING id
