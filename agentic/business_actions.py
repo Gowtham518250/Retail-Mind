@@ -959,13 +959,23 @@ def confirm_create_worker(
     if existing_action is None:
         raise HTTPException(status_code=404, detail="Worker creation preview not found.")
     if existing_action.status == "COMPLETED" and existing_action.result:
-        action, prior = _lock_and_verify_action(
-            db, shop_id=shop_id, action_id=action_id,
-            action_type="CREATE_WORKER", supplied_preview_hash=supplied_preview_hash,
-            subject="Worker creation",
+        expected_hash = _digest(
+            existing_action.id,
+            int(shop_id),
+            existing_action.preview or {},
+            existing_action.payload or {},
         )
-        if prior is not None:
-            return prior
+        if (
+            not hmac.compare_digest(existing_action.preview_hash, expected_hash)
+            or not hmac.compare_digest(
+                str(supplied_preview_hash or ""), existing_action.preview_hash
+            )
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="The worker preview changed or did not match. Prepare a new preview.",
+            )
+        return existing_action.result
 
     # Validate before locking/changing a pending action so a missing PIN
     # does not leave the preview stuck in EXECUTING.
