@@ -217,6 +217,9 @@ class ResetWorkerPinRequest(BaseModel):
     new_pin: str
 
 
+class VerifyWorkerPinRequest(BaseModel):
+    pin: str = Field(..., min_length=4, max_length=4)
+
 
 class StoreResetOTPRequestLegacy(BaseModel):
     email: str
@@ -511,6 +514,80 @@ def reset_worker_pin(
     return {
         "message": "Worker attendance PIN reset successfully",
         "worker_id": worker.id,
+    }
+
+
+
+def _active_worker_pin_matches(workers, supplied_pin: str):
+    """Return active shop workers whose stored PIN matches, without exposing PINs."""
+    matches = []
+    for worker in workers:
+        raw_status = getattr(worker, "status", None)
+        worker_status = (
+            str(raw_status or "active")
+            .strip()
+            .upper()
+            .replace(" ", "_")
+            .replace("-", "_")
+        )
+        if worker_status not in {"ACTIVE", "ON_LEAVE"}:
+            continue
+
+        stored_pin = str(getattr(worker, "pin", None) or "").strip()
+        if (
+            __import__("re").fullmatch(r"[0-9]{4}", stored_pin)
+            and secrets.compare_digest(stored_pin, supplied_pin)
+        ):
+            matches.append(worker)
+    return matches
+
+
+@router.post("/verify-worker-pin")
+@rate_limit_endpoint(max_requests=5, window_seconds=60)
+def verify_worker_pin(
+    pin_request: VerifyWorkerPinRequest,
+    request: Request,
+    current_user: int = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Verify a staff PIN against active workers belonging to the signed-in owner."""
+    supplied_pin = pin_request.pin
+    if not __import__("re").fullmatch(r"[0-9]{4}", supplied_pin):
+        raise HTTPException(status_code=400, detail="Worker PIN must be exactly 4 digits")
+
+    owner = db.query(User).filter(User.id == current_user).first()
+    if not owner:
+        raise HTTPException(status_code=401, detail="Authenticated owner not found")
+    if not bool(owner.is_active):
+        raise HTTPException(status_code=403, detail="Owner account is inactive")
+    if str(owner.user_type or "").strip().upper() != ROLE_OWNER:
+        raise HTTPException(status_code=403, detail="Only the shop owner can verify a staff PIN")
+
+    # Tenant scope is enforced in the database query. PINs from another shop
+    # can never be considered for this owner's Staff Mode login.
+    workers = (
+        db.query(Worker)
+        .filter(Worker.shopkeeper_id == owner.id)
+        .all()
+    )
+    matches = _active_worker_pin_matches(workers, supplied_pin)
+
+    if not matches:
+        # 403 deliberately avoids triggering the mobile client's 401 token-refresh flow.
+        raise HTTPException(status_code=403, detail="Invalid Staff PIN")
+    if len(matches) > 1:
+        raise HTTPException(
+            status_code=409,
+            detail="This PIN is assigned to multiple active staff accounts. Ask the owner to assign unique PINs.",
+        )
+
+    worker = matches[0]
+    return {
+        "verified": True,
+        "worker": {
+            "id": worker.id,
+            "name": worker.name or "Staff",
+        },
     }
 
 
