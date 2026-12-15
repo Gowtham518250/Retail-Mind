@@ -367,6 +367,46 @@ def customer_only(current_user: dict = Depends(require_role(ROLE_CUSTOMER))):
 def worker_or_owner(current_user: dict = Depends(require_role(ROLE_OWNER, ROLE_WORKER))):
     return current_user
 
+def platform_admin_only(
+    current_user: dict = Depends(get_current_user_dict),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Require an explicitly provisioned platform-admin membership.
+
+    A token role, owner account, or public registration is never sufficient.
+    The allowlist lives in a separate database table that app registration and
+    normal account-management routes do not write.
+    """
+    if (
+        not isinstance(current_user, dict)
+        or current_user.get("role") != ROLE_OWNER
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Platform administrator access is required.",
+        )
+
+    try:
+        user_id = int(current_user.get("user_id"))
+    except (TypeError, ValueError):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid platform administrator identity.",
+        )
+
+    from models import PlatformAdmin
+    membership = db.query(PlatformAdmin).filter(
+        PlatformAdmin.user_id == user_id,
+        PlatformAdmin.is_active.is_(True),
+    ).first()
+    if membership is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Platform administrator access is required.",
+        )
+    return current_user
+
+
 def resolve_shop_id(current_user) -> int:
     """Extract the tenant shop ID from an authenticated RBAC context."""
     if isinstance(current_user, dict):
