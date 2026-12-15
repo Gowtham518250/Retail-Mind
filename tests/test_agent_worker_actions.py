@@ -9,7 +9,7 @@ os.environ.setdefault("SECRET_KEY", "retail-mind-agent-ci-only-not-for-productio
 from fastapi import HTTPException
 
 from agentic import business_actions as business_actions_module
-from agentic.business_actions import confirm_create_worker, prepare_create_worker
+from agentic.business_actions import prepare_create_worker
 from agentic.tools import CreateWorkerArgs, TOOL_DEFINITIONS
 from models import AgentPendingAction, Worker
 
@@ -34,6 +34,8 @@ def test_worker_tool_accepts_name_salary_and_forbids_shop_id():
     assert parsed.name=="Gangadhar" and parsed.salary==Decimal("25000")
     with pytest.raises(ValidationError):
         CreateWorkerArgs.model_validate({"name":"Gangadhar","salary":25000,"shop_id":9})
+    with pytest.raises(ValidationError):
+        CreateWorkerArgs.model_validate({"name":"Gangadhar","salary":25000,"pin":"4831"})
 
 def test_worker_tool_allows_missing_salary_for_editable_draft():
     assert CreateWorkerArgs.model_validate({"name":"Gangadhar"}).salary is None
@@ -55,6 +57,7 @@ def test_worker_creation_prepares_confirmation_preview_without_writing_worker():
     assert result["preview"]["salary_monthly"]==25000.0
     assert result["preview"]["position"]=="Staff"
     assert result["preview"]["confirmation_required"] is True
+    assert result["preview"]["worker_pin_required"] is True
     assert "PIN" in result["preview"]["warning"]
     assert len(db.added)==1
     assert db.added[0].action_type=="CREATE_WORKER"
