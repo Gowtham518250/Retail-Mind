@@ -21,10 +21,13 @@ class _Query:
         return self.result
 
 class _Db:
-    def __init__(self, worker=None): self.worker=worker; self.added=[]
+    def __init__(self, worker=None, action=None):
+        self.worker=worker
+        self.action=action
+        self.added=[]
     def query(self, model):
         if model is Worker: return _Query(self.worker)
-        if model is AgentPendingAction: return _Query(None)
+        if model is AgentPendingAction: return _Query(self.action)
         raise AssertionError(f"Unexpected query model: {model}")
     def add(self, item): self.added.append(item)
     def flush(self): return None
@@ -83,9 +86,10 @@ def test_worker_creation_confirmation_rejects_missing_pin_before_locking(monkeyp
         pytest.fail("A missing worker PIN must be rejected before locking the action")
 
     monkeypatch.setattr(business_actions_module, "_lock_and_verify_action", should_not_lock)
+    pending_action = SimpleNamespace(status="PENDING")
     with pytest.raises(HTTPException) as exc:
         business_actions_module.confirm_create_worker(
-            _Db(), shop_id=42, action_id="worker-action",
+            _Db(action=pending_action), shop_id=42, action_id="worker-action",
             supplied_preview_hash="a" * 64, worker_pin=None,
         )
     assert exc.value.status_code == 422
@@ -109,7 +113,7 @@ def test_worker_creation_confirmation_saves_separate_pin_without_returning_it(mo
         business_actions_module, "_finish_action",
         lambda _db, _action, result: result,
     )
-    db = _Db()
+    db = _Db(action=action)
 
     result = business_actions_module.confirm_create_worker(
         db, shop_id=42, action_id=action.id,
@@ -121,3 +125,17 @@ def test_worker_creation_confirmation_saves_separate_pin_without_returning_it(mo
     assert "pin" not in action.payload
     assert "pin" not in result
     assert "4831" not in result["message"]
+
+
+def test_completed_worker_confirmation_retry_does_not_require_pin(monkeypatch):
+    prior = {"success": True, "worker_id": 77, "message": "Worker already created."}
+    completed = SimpleNamespace(status="COMPLETED", result=prior)
+    monkeypatch.setattr(
+        business_actions_module, "_lock_and_verify_action",
+        lambda *_args, **_kwargs: (None, prior),
+    )
+    result = business_actions_module.confirm_create_worker(
+        _Db(action=completed), shop_id=42, action_id="worker-action",
+        supplied_preview_hash="a" * 64, worker_pin=None,
+    )
+    assert result == prior
