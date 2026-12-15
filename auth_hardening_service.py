@@ -563,7 +563,7 @@ def _update_session_token(
 ):
     """Rotate the exact device session associated with the consumed refresh token."""
     refresh_record = db.query(RefreshToken).filter(
-        RefreshToken.token == new_refresh_token,
+        RefreshToken.token_hash == token_fingerprint(new_refresh_token),
         RefreshToken.user_id == user_id,
     ).first()
     if refresh_record is None:
