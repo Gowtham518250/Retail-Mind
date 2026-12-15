@@ -387,8 +387,8 @@ def test_persistent_draft_json_fields_normalize_nested_decimal_values(db):
 
 def test_explicit_khata_dispatch_persists_editable_draft_before_pending_action(db, monkeypatch):
     from agentic.tools import dispatch_tool
-
     import agentic.tools as agent_tools
+
     monkeypatch.setattr(agent_tools, "_record_tool_execution", lambda *args, **kwargs: None)
     monkeypatch.setattr(agent_tools.time, "perf_counter", lambda: 1.0)
     result = asyncio.run(dispatch_tool(
