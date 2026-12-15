@@ -69,3 +69,19 @@ def test_cashfree_webhook_does_not_use_untrusted_idempotency_header():
     assert 'request.headers.get("x-idempotency-key")' not in route
     assert "_cashfree_subscription_webhook_event_key(payload, event_type, raw)" in route
     assert "ON CONFLICT(event_key) DO NOTHING RETURNING id" in route
+
+
+
+def test_cashfree_webhook_secret_prefers_override_and_falls_back_to_api_secret(monkeypatch):
+    from subscription_billing import _cashfree_webhook_signing_secret
+
+    monkeypatch.setenv("CASHFREE_SECRET_KEY", "merchant-api-secret")
+    monkeypatch.delenv("CASHFREE_WEBHOOK_SECRET", raising=False)
+    assert _cashfree_webhook_signing_secret() == "merchant-api-secret"
+
+    monkeypatch.setenv("CASHFREE_WEBHOOK_SECRET", "dedicated-webhook-secret")
+    assert _cashfree_webhook_signing_secret() == "dedicated-webhook-secret"
+
+    monkeypatch.delenv("CASHFREE_SECRET_KEY", raising=False)
+    monkeypatch.setenv("CASHFREE_WEBHOOK_SECRET", "  ")
+    assert _cashfree_webhook_signing_secret() == ""
