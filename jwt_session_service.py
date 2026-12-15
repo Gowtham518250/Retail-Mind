@@ -11,7 +11,7 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from models import User, RefreshToken, SessionToken
-from security import VALID_ROLES, create_access_token, create_refresh_token, decode_token
+from security import VALID_ROLES, create_access_token, create_refresh_token, decode_token, token_fingerprint
 
 
 def _expiry_from_payload(payload: dict) -> datetime:
@@ -35,7 +35,7 @@ def persist_jwt_session(
 
     refresh_record = RefreshToken(
         user_id=user_id,
-        token=refresh_token,
+        token_hash=token_fingerprint(refresh_token),
         expires_at=_expiry_from_payload(payload),
         is_valid=True,
     )
@@ -45,7 +45,7 @@ def persist_jwt_session(
     db.add(
         SessionToken(
             user_id=user_id,
-            access_token=access_token,
+            access_token_hash=token_fingerprint(access_token),
             refresh_token_id=refresh_record.id,
             device_id=(device_id or "unknown")[:200],
             is_active=True,
@@ -83,7 +83,7 @@ def rotate_jwt_refresh_token(db: Session, refresh_token: str) -> dict[str, Any]:
 
     old_record = (
         db.query(RefreshToken)
-        .filter(RefreshToken.token == token)
+        .filter(RefreshToken.token_hash == token_fingerprint(token))
         .with_for_update()
         .first()
     )
@@ -106,7 +106,7 @@ def rotate_jwt_refresh_token(db: Session, refresh_token: str) -> dict[str, Any]:
         db.add(
             RefreshToken(
                 user_id=user_id,
-                token=token,
+                token_hash=token_fingerprint(token),
                 expires_at=_expiry_from_payload(payload),
                 is_valid=False,
             )
