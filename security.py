@@ -47,6 +47,17 @@ ROLE_CUSTOMER = "CUSTOMER"
 ROLE_WORKER = "WORKER"
 VALID_ROLES = {ROLE_OWNER, ROLE_CUSTOMER, ROLE_WORKER}
 
+
+def token_fingerprint(token: str) -> str:
+    """Return a one-way SHA-256 fingerprint for a high-entropy JWT/opaque token.
+
+    Session credentials are generated with cryptographically secure randomness;
+    storing their digest permits exact lookup without retaining bearer credentials.
+    """
+    if not isinstance(token, str) or not token:
+        raise ValueError("A non-empty token is required.")
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
 # =====================
 # PASSWORD HASHING
 # =====================
@@ -70,7 +81,7 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -
         expires_delta or timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     )
     # A per-token identifier prevents identical JWTs when the same user gets
-    # two tokens in the same second; SessionToken.access_token is unique.
+    # two tokens in the same second; SessionToken.access_token_hash is unique.
     to_encode.setdefault("type", "access")
     to_encode.setdefault("jti", secrets.token_urlsafe(32))
     to_encode.update({"exp": expire, "iat": datetime.now(timezone.utc)})
@@ -175,7 +186,7 @@ def _require_active_access_session(
             .join(User, User.id == SessionToken.user_id)
             .filter(
                 SessionToken.user_id == user_id,
-                SessionToken.access_token == access_token,
+                SessionToken.access_token_hash == token_fingerprint(access_token),
                 SessionToken.is_active == True,
                 User.is_active == True,
             )
