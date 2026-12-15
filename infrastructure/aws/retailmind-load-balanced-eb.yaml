@@ -51,7 +51,7 @@ Parameters:
     AllowedValues: [t3.small, t3.medium, t3.large]
   InstanceProfileName:
     Type: String
-    Default: aws-elasticbeanstalk-ec2-role
+    Default: retailmind-staging-ec2-runtime
     AllowedPattern: '^[A-Za-z0-9+=,.@_-]{1,128}$'
 Resources:
   # Public entry point: HTTPS only. No port 80 rule is created.
