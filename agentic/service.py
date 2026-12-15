@@ -61,6 +61,8 @@ def _action_hash(action_id: str, shop_id: int, preview: dict, payload: dict) -> 
 
 # A user/shop/owner ID is a tenant selector, not a business-record identifier.
 # The API's authenticated access token is the only source of tenant identity.
+BLOCKED_TENANT_MESSAGE_MARKER = "blocked_tenant"
+
 _TENANT_ID_REFERENCE_RE = re.compile(
     r"(?<![\w])(?:user|shop|owner|tenant|merchant)\s*(?:[_-]\s*)?"
     r"(?:id|identifier)\s*[:#=]?\s*(\d+)(?!\d)",
@@ -95,10 +97,18 @@ def _message_history(db: Session, conversation_id: str, shop_id: int) -> list[di
             AgentMessage.role.in_(["user", "assistant"]),
         )
         .order_by(AgentMessage.id.desc())
-        .limit(24)
+        # Fetch extra rows so excluded security refusals do not crowd out useful history.
+        .limit(48)
         .all()
     )
     rows.reverse()
+    safe_rows = [
+        row for row in rows
+        if not (
+            row.role == "user"
+            and row.pending_intent == BLOCKED_TENANT_MESSAGE_MARKER
+        )
+    ][-24:]
     return [
         {
             "role": row.role,
@@ -106,7 +116,7 @@ def _message_history(db: Session, conversation_id: str, shop_id: int) -> list[di
             "created_at": row.created_at,
             "pending_intent": row.pending_intent,
         }
-        for row in rows
+        for row in safe_rows
     ]
 
 
@@ -201,6 +211,8 @@ async def run_chat_turn(
     if len(clean_message) > 3000:
         raise HTTPException(status_code=413, detail="Message is too long. Keep it under 3,000 characters.")
 
+    blocked_tenant_request = _requests_foreign_shop_id(clean_message, shop_id)
+
     if conversation_id:
         conversation = (
             db.query(AgentConversation)
@@ -291,6 +303,7 @@ async def run_chat_turn(
         user_id=shop_id,
         role="user",
         content=clean_message,
+        pending_intent=(BLOCKED_TENANT_MESSAGE_MARKER if blocked_tenant_request else None),
     )
     db.add(user_message)
     db.flush()
@@ -298,7 +311,7 @@ async def run_chat_turn(
     conversation.updated_at = _utcnow()
     db.commit()
 
-    if _requests_foreign_shop_id(clean_message, shop_id):
+    if blocked_tenant_request:
         # Do not ask the model to reason about, or even plan tools for, a
         # different tenant. The signed-in owner context remains authoritative.
         result = {
