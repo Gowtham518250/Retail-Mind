@@ -2652,7 +2652,11 @@ async def dispatch_tool(tool_name: str, raw_arguments: str, context: dict) -> di
 
     # Persist any generated draft (or bill_draft) so users can resume across restarts.
     source_channel = str(context.get("source_channel") or "text")[:20]
-    if isinstance(result, dict) and not result.get("draft", {}).get("draft_id") if isinstance(result.get("draft"), dict) else isinstance(result, dict) and not result.get("success"):
+    needs_persist = isinstance(result, dict) and (
+        (isinstance(result.get("bill_draft"), dict) and not result["bill_draft"].get("draft_id"))
+        or (isinstance(result.get("draft"), dict) and not result["draft"].get("draft_id"))
+    )
+    if needs_persist:
         try:
             from .drafts import WORKFLOW_BUILDERS, persist_draft_payload
             if isinstance(result.get("bill_draft"), dict) and not result["bill_draft"].get("draft_id"):
