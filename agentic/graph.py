@@ -523,18 +523,19 @@ def _forced_action_tool(state: AgentState) -> str | None:
         return "prepare_bill_from_current_message"
 
     khata_terms = (
-        "khata", "udhar", "credit ledger", "ಖಾತೆ", "ఖాతా", "खाता",
-        "கணக்கு", "খাতা", "ખાતું", "ਖਾਤਾ", "ഖാത",
+        "khata", "udhar", "udhaar", "credit ledger", "ఖాతా", "खाता",
+        "கணக்கு", "খাতা", "ખાતું", "ਖਾਤਾ", "ഖാത", "ಖಾತೆ",
     )
     khata_action = re.search(
         r"\b(?:add|create|open|put|record|credit|lend|give|enter|repay|paid|payment|"
-        r"return|received|collect|jama|jamaa|daalo|dalo|jodo|likho|rakho)\b",
+        r"return|received|collect|jama|jamaa|daalo|dalo|jodo|likho|rakho|"
+        r"write|note|save|start)\b",
         message,
     ) or any(
         term in message
         for term in (
-            "జమ", "చేర్చు", "వేయి", "రాయు", "డిపాజిట్",
-            "जमा", "डालो", "जोड़ो", "लिखो", "रखो",
+            "జమ", "చేర్చు", "వేయి", "రాయు", "డిపాజిట్", "నమోదు",
+            "जमा", "डालो", "जोड़ो", "लिखो", "रखो", "दर्ज",
             "சேர்", "பதிவு", "எழுது", "சேர்க்க",
             "ಸೇರಿಸು", "ಬರೆಯು", "ನಮೂದಿಸು",
             "ചേർക്കു", "എഴുതു", "രേഖപ്പെടുത്തു",
@@ -542,12 +543,29 @@ def _forced_action_tool(state: AgentState) -> str | None:
         )
     )
     has_khata = any(term in message for term in khata_terms)
+    khata_tutorial_or_read = bool(re.match(
+        r"^(?:how\s+(?:do\s+i|can\s+i|to)|steps\s+to|explain|what\s+is|"
+        r"show|list|check|view|read|"
+        r"ఎలా\s+(?:చేయాలి|సృష్టించాలి)|कैसे\s+(?:करें|बनाएं))\b",
+        message,
+    )) or bool(re.search(
+        r"\b(?:balance|history|summary|total|outstanding|how much|show me)\b",
+        message,
+    ))
+    khata_negative = bool(re.search(
+        r"\b(?:don't|do not|never|cancel|stop|avoid|without)\b|చేయొద్దు|చేయకండి",
+        message,
+    ))
     if (
         "prepare_khata_ledger_movement" in available
         and has_khata
         and khata_action
-        and has_bill_amount
+        and not khata_tutorial_or_read
+        and not khata_negative
     ):
+        # Route explicit write intent even when amount/customer is missing.
+        # The server-owned draft builder will expose every missing field;
+        # never invent values or create a ledger action at this stage.
         return "prepare_khata_ledger_movement"
 
     # An explicit new bill/Khata request above wins. Otherwise, a short
