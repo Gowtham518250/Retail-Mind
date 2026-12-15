@@ -1973,3 +1973,32 @@ def test_voice_billing_item_evidence_matches_singular_product_names_in_plural_sp
     )
 
     assert evidence == ("2 soaps 30",)
+
+
+def test_voice_billing_audio_reports_missing_sarvam_key_as_configuration_error(monkeypatch):
+    import asyncio
+    import inventory as inventory_module
+    from sarvam_speech import SarvamSpeechError
+
+    async def fake_read(*_args, **_kwargs):
+        return b"fake-audio", "audio.wav", "audio/wav", 1000
+
+    def fake_transcribe(**_kwargs):
+        raise SarvamSpeechError(None, "SARVAM_API_KEY is not configured")
+
+    monkeypatch.setattr(inventory_module, "read_validated_audio_upload", fake_read)
+    monkeypatch.setattr(inventory_module, "transcribe_with_sarvam", fake_transcribe)
+
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(
+            inventory_module.parse_voice_billing_audio(
+                audio=object(),
+                language_code="en",
+                audio_duration_ms=None,
+                user_id=9,
+                db=object(),
+            )
+        )
+
+    assert exc.value.status_code == 503
+    assert "SARVAM_API_KEY" in str(exc.value.detail)
