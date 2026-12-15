@@ -929,9 +929,10 @@ def prepare_create_worker(
         "assigned_work": clean_work,
         "phone_last4": normalized_phone[-4:] if normalized_phone else None,
         "confirmation_required": True,
+        "worker_pin_required": True,
         "warning": (
-            "This creates an active worker record after confirmation. "
-            "No attendance PIN is generated; set the worker PIN in Worker Management."
+            "A 4-digit attendance PIN is required in the separate owner-only confirmation field. "
+            "The PIN is never included in the AI prompt, chat history, or pending preview."
         ),
     }
     return _persist_pending_action(
@@ -947,7 +948,49 @@ def confirm_create_worker(
     shop_id: int,
     action_id: str,
     supplied_preview_hash: str,
+    worker_pin: str | None = None,
 ) -> dict:
+    # Keep successful confirmations idempotent: a retry of an already-created
+    # worker can return its prior result without asking the owner to re-enter PIN.
+    existing_action = db.query(AgentPendingAction).filter(
+        AgentPendingAction.id == str(action_id),
+        AgentPendingAction.user_id == int(shop_id),
+        AgentPendingAction.action_type == "CREATE_WORKER",
+    ).first()
+    if existing_action is None:
+        raise HTTPException(status_code=404, detail="Worker creation preview not found.")
+    if existing_action.status == "COMPLETED" and existing_action.result:
+        expected_hash = _digest(
+            existing_action.id,
+            int(shop_id),
+            existing_action.preview or {},
+            existing_action.payload or {},
+        )
+        if (
+            not hmac.compare_digest(existing_action.preview_hash, expected_hash)
+            or not hmac.compare_digest(
+                str(supplied_preview_hash or ""), existing_action.preview_hash
+            )
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="The worker preview changed or did not match. Prepare a new preview.",
+            )
+        return existing_action.result
+
+    # Validate before locking/changing a pending action so a missing PIN
+    # does not leave the preview stuck in EXECUTING.
+    normalized_pin = str(worker_pin or "").strip()
+    if (
+        len(normalized_pin) != 4
+        or not normalized_pin.isascii()
+        or not normalized_pin.isdigit()
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="Enter a 4-digit attendance PIN in the confirmation form before creating this worker.",
+        )
+
     action, prior = _lock_and_verify_action(
         db, shop_id=shop_id, action_id=action_id,
         action_type="CREATE_WORKER", supplied_preview_hash=supplied_preview_hash,
@@ -978,7 +1021,9 @@ def confirm_create_worker(
         phone=payload.get("phone") or "", address=payload.get("address") or "",
         salary=Decimal(str(payload["salary"])),
         assigned_work=payload.get("assigned_work") or "",
-        position=payload.get("position") or "Staff", status="active",
+        position=payload.get("position") or "Staff",
+        pin=normalized_pin,
+        status="active",
     )
     db.add(worker)
     db.flush()
@@ -988,7 +1033,7 @@ def confirm_create_worker(
         "position": str(worker.position or "Staff"),
         "message": (
             f"Created active worker '{worker.name}' with monthly salary "
-            f"₹{Decimal(str(worker.salary or 0)):.2f}. Set an attendance PIN in Worker Management."
+            f"₹{Decimal(str(worker.salary or 0)):.2f}. A 4-digit attendance PIN was set during confirmation."
         ),
     }
     return _finish_action(db, action, result)

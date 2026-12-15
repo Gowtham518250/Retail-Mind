@@ -1987,7 +1987,8 @@ class AgentMessage(Base):
     user_id = Column(Integer, ForeignKey("user_details.id", ondelete="CASCADE"), nullable=False, index=True)
     role = Column(String(20), nullable=False)
     content = Column(Text, nullable=False)
-    # A marker on assistant clarifications only; values are "bill" or "khata".
+    # Assistant clarifications use "bill"/"khata"; blocked tenant-request user
+    # messages use "blocked_tenant" so they remain visible but never re-enter LLM history.
     pending_intent = Column(String(20), nullable=True)
     # Unique action key prevents confirmation/cancellation retries duplicating chat outcomes.
     action_id = Column(String(36), nullable=True)

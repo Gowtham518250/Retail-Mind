@@ -6339,25 +6339,44 @@ async def parse_voice_billing_audio(
     if http_request is not None:
         http_request.state.ai_provider_started = True
 
+    sarvam_modes_called: list[str] = []
+
     async def _call_sarvam(mode: str):
-        """Run one Saaras v4 output mode without blocking the async route."""
-        started = time.perf_counter()
-        try:
-            result = await run_in_threadpool(
-                transcribe_with_sarvam,
-                audio_bytes=audio_bytes,
-                filename=audio_filename,
-                content_type=content_type,
-                language_code=language_code,
-                # Keep keyterms empty until measured testing proves catalog hints
-                # do not cause an unrelated spoken word to become a shop product.
-                keyterms=[],
-                api_key=api_key,
-                mode=mode,
+        """Run a Saaras v4 output mode without blocking; retry transient provider failures once."""
+        async def _call_once():
+            started = time.perf_counter()
+            try:
+                result = await run_in_threadpool(
+                    transcribe_with_sarvam,
+                    audio_bytes=audio_bytes,
+                    filename=audio_filename,
+                    content_type=content_type,
+                    language_code=language_code,
+                    # Keep keyterms empty until measured testing proves catalog hints
+                    # do not cause an unrelated spoken word to become a shop product.
+                    keyterms=[],
+                    api_key=api_key,
+                    mode=mode,
+                )
+                return result, (time.perf_counter() - started) * 1000.0
+            except Exception as exc:
+                return exc, (time.perf_counter() - started) * 1000.0
+
+        sarvam_modes_called.append(mode)
+        result, elapsed_ms = await _call_once()
+        if (
+            isinstance(result, SarvamSpeechError)
+            and result.status_code in {408, 425, 429, 500, 502, 503, 504}
+        ):
+            logging.info(
+                "Sarvam voice billing transient response; retrying once: mode=%s status=%s",
+                mode,
+                result.status_code,
             )
-            return result, (time.perf_counter() - started) * 1000.0
-        except Exception as exc:
-            return exc, (time.perf_counter() - started) * 1000.0
+            sarvam_modes_called.append(mode)
+            retry_result, retry_ms = await _call_once()
+            return retry_result, elapsed_ms + retry_ms
+        return result, elapsed_ms
 
     # Accuracy-first, two-pass Saaras verification. Saaras v4 codemix preserves
     # Telugu-English utterances; standard transcribe produces a second, number-
@@ -6429,7 +6448,7 @@ async def parse_voice_billing_audio(
             "speech_verification": round(verification_ms, 1),
             "audio_endpoint_total": round((time.perf_counter() - audio_started) * 1000.0, 1),
         }
-        modes_attempted = ["codemix", "transcribe"]
+        modes_attempted = list(sarvam_modes_called)
         estimated_cost_inr, cost_status = _voice_billing_estimated_sarvam_cost(
             audio_duration_ms=audio_duration_ms, modes_attempted=modes_attempted,
         )
@@ -6488,7 +6507,7 @@ async def parse_voice_billing_audio(
     )
     parsed["transcript"] = transcript
     parse_timing = parsed.get("timing_ms") if isinstance(parsed.get("timing_ms"), dict) else {}
-    modes_attempted = ["codemix", "transcribe"]
+    modes_attempted = list(sarvam_modes_called)
     parse_timing.update({
         "speech_recognition": round(asr_ms, 1),
         "speech_translation": 0.0,

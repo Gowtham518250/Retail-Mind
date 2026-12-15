@@ -19,7 +19,10 @@ from agentic.graph import (
 )
 from agentic.registry import list_capabilities
 from fastapi import HTTPException
-from agentic.service import _action_hash, run_chat_turn, get_conversation_messages
+from agentic.service import (
+    BLOCKED_TENANT_MESSAGE_MARKER, _action_hash, _message_history,
+    _requests_foreign_shop_id, run_chat_turn, get_conversation_messages,
+)
 from agentic.tools import (
     CustomerSearchArgs,
     InventorySearchArgs,
@@ -77,6 +80,51 @@ def test_tool_arguments_cannot_supply_a_tenant_or_unexpected_fields():
         InventorySearchArgs.model_validate({"query": "rice", "shop_id": 77})
     with pytest.raises(ValidationError):
         CustomerSearchArgs.model_validate({"query": "Ravi", "user_id": 77})
+
+
+def test_agent_rejects_explicit_foreign_shop_ids_before_tool_execution():
+    assert _requests_foreign_shop_id("provide user id 3 details", 42)
+    assert _requests_foreign_shop_id("show shop_id=3 details", 42)
+    assert _requests_foreign_shop_id("get owner-id: 3 records", 42)
+    assert not _requests_foreign_shop_id("show user ID 42 details", 42)
+    assert not _requests_foreign_shop_id("show invoice id 3 details", 42)
+    assert not _requests_foreign_shop_id("show customer id 3 details", 42)
+    assert not _requests_foreign_shop_id("show worker id 3 details", 42)
+
+def test_blocked_tenant_request_stays_visible_but_is_excluded_from_future_model_history():
+    # Query results are newest-first, matching _message_history's DB order.
+    rows = [
+        SimpleNamespace(role="user", content="go ahead", created_at=None, pending_intent=None),
+        SimpleNamespace(role="assistant", content="I can only access the signed-in shop.", created_at=None, pending_intent=None),
+        SimpleNamespace(role="user", content="provide user id 3 details", created_at=None, pending_intent=BLOCKED_TENANT_MESSAGE_MARKER),
+        SimpleNamespace(role="user", content="show my sales today", created_at=None, pending_intent=None),
+    ]
+
+    class Query:
+        def filter(self, *_args):
+            return self
+
+        def order_by(self, *_args):
+            return self
+
+        def limit(self, *_args):
+            return self
+
+        def all(self):
+            return rows
+
+    class DB:
+        def query(self, *_args):
+            return Query()
+
+    history = _message_history(DB(), "conversation-1", 42)
+    contents = [row["content"] for row in history]
+
+    assert "provide user id 3 details" not in contents
+    assert "go ahead" in contents
+    assert "show my sales today" in contents
+    # The refusal itself remains available as safe conversational context.
+    assert "I can only access the signed-in shop." in contents
 
 
 def test_inventory_query_always_filters_by_authenticated_shop():
