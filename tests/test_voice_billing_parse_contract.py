@@ -854,7 +854,7 @@ def test_audio_endpoint_retries_sarvam_once_on_transient_provider_busy(monkeypat
         wav_file.setnchannels(1)
         wav_file.setsampwidth(2)
         wav_file.setframerate(8000)
-        wav_file.writeframes(b"\\x00\\x00" * 8000)
+        wav_file.writeframes(b"\x00\x00" * 8000)
     audio = UploadFile(
         filename="voice-billing.wav",
         file=io.BytesIO(wav_buffer.getvalue()),
