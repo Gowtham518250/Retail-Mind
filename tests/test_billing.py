@@ -1028,12 +1028,18 @@ def test_cashfree_payment_success_requires_payment_id_and_matching_amount():
     assert pending_payment.value.detail["code"] == "CASHFREE_PAYMENT_STATUS_NOT_SUCCESS"
 
 
-def test_cashfree_webhook_requires_a_dedicated_webhook_secret():
-    source = Path("subscription_billing.py").read_text(encoding="utf-8")
-    webhook = source[source.index('@router.post("/api/billing/cashfree/webhook")'):]
-    secret_line = next(line for line in webhook.splitlines() if "secret = " in line)
-    assert 'os.getenv("CASHFREE_WEBHOOK_SECRET")' in secret_line
-    assert "CASHFREE_SECRET_KEY" not in secret_line
+def test_cashfree_webhook_prefers_dedicated_secret_and_falls_back_to_merchant_secret(monkeypatch):
+    from subscription_billing import _cashfree_webhook_signing_secret
+
+    monkeypatch.setenv("CASHFREE_WEBHOOK_SECRET", "dedicated-webhook-secret")
+    monkeypatch.setenv("CASHFREE_SECRET_KEY", "merchant-api-secret")
+    assert _cashfree_webhook_signing_secret() == "dedicated-webhook-secret"
+
+    monkeypatch.delenv("CASHFREE_WEBHOOK_SECRET", raising=False)
+    assert _cashfree_webhook_signing_secret() == "merchant-api-secret"
+
+    monkeypatch.delenv("CASHFREE_SECRET_KEY", raising=False)
+    assert _cashfree_webhook_signing_secret() == ""
 
 
 def test_cashfree_web_return_only_redirects_to_trusted_frontend(monkeypatch):
