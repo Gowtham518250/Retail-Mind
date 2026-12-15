@@ -327,6 +327,14 @@ def validate_read_only_tenant_sql(
         return False, "missing_select"
 
     allowed_tables = _catalog_table_names(catalog)
+    for cte in root.find_all(exp.CTE):
+        cte_name = str(cte.alias_or_name or "").casefold()
+        # A CTE may reuse a physical tenant-table name. The old name-only skip
+        # could then hide both the base-table reference and the CTE reference.
+        # Reject this ambiguous pattern instead of skipping the tenant check.
+        if cte_name in allowed_tables and cte_name in _DIRECT_TENANT_COLUMNS:
+            return False, "cte_shadows_tenant_table"
+
     cte_names = {
         str(cte.alias_or_name or "").casefold()
         for cte in root.find_all(exp.CTE)
