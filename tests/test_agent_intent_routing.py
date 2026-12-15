@@ -31,3 +31,22 @@ def test_worker_creation_request_routes_to_owner_confirmed_preview():
 
 def test_worker_creation_tutorial_does_not_force_a_write():
     assert _forced_action_tool(_state("How do I create a worker?")) is None
+
+ 
+def test_khata_create_with_missing_amount_routes_to_editable_draft():
+    assert _forced_action_tool(_state("Create a Khata entry for Raju")) == "prepare_khata_ledger_movement"
+
+
+def test_romanized_udhaar_create_with_missing_customer_routes_to_draft():
+    assert _forced_action_tool(_state("Add udhaar credit 500 rupees")) == "prepare_khata_ledger_movement"
+
+
+def test_khata_read_or_tutorial_does_not_force_a_write():
+    assert _forced_action_tool(_state("Show my Khata balance")) is None
+    assert _forced_action_tool(_state("How do I create a Khata entry?")) is None
+
+
+def test_explicit_invoice_request_still_precedes_khata_or_debt_terms():
+    assert _forced_action_tool(_state(
+        "Create an invoice for Raju with ₹500 pending in Khata"
+    )) == "prepare_bill_from_current_message"
