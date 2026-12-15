@@ -1,0 +1,164 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Candidate least-privilege Retail Mind staging EC2 runtime role and instance
+  profile. This template creates a replacement; it does not modify the current
+  Elastic Beanstalk role or detach PowerUserAccess.
+
+Parameters:
+  RoleName:
+    Type: String
+    Default: retailmind-staging-ec2-runtime
+    AllowedPattern: '^[A-Za-z0-9+=,.@_-]{1,64}$'
+  InstanceProfileName:
+    Type: String
+    Default: retailmind-staging-ec2-runtime
+    AllowedPattern: '^[A-Za-z0-9+=,.@_-]{1,128}$'
+  ApplicationName:
+    Type: String
+    Default: RetailMindBackend
+  EnvironmentName:
+    Type: String
+    Default: retailmind-api-staging
+  ArtifactBucketName:
+    Type: String
+    Default: retailmind-staging-backgr-persistentartifactsbucke-5pmbarvdafyh
+  BackgroundQueueName:
+    Type: String
+    Default: retailmind-staging-background-services-BackgroundJobsQueue-hsHb2Uzz4RnM
+
+Resources:
+  RetailMindStagingEc2RuntimeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref RoleName
+      Description: Retail Mind staging EC2 runtime role; no PowerUserAccess.
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      # Elastic Beanstalk's web-tier baseline supports its platform log and
+      # diagnostic workflow. App-specific access below remains resource-scoped.
+      # Revisit this AWS-managed policy after CloudTrail proves which platform
+      # actions are required in this exact EB environment.
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AWSElasticBeanstalkWebTier
+      Policies:
+        - PolicyName: RetailMindStagingApplicationRuntime
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadOnlyNamedStagingParameters
+                Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource:
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/DATABASE_URL
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/SECRET_KEY
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/REDIS_URL
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/ALLOWED_ORIGINS
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/BREVO_API_KEY
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/BREVO_SENDER_NAME
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/CASHFREE_API_VERSION
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/CASHFREE_AUTHORIZATION_AMOUNT
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/CASHFREE_ENV
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/EMAIL_PROVIDER
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/FAISS_INDEX_PATH
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/FIREBASE_CREDENTIALS_JSON
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/GROQ_API_KEY
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/GROQ_MODEL
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/HF_HOME
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/INDIC_SPEECH_SERVICE_API_KEY
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/INDIC_SPEECH_SERVICE_URL
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/Internal_Database_URL
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/ONLINE_ORDER_UPI_RESERVATION_MINUTES
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/password
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/PAYMENT_INTENT_TTL_MINUTES
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/PAYMENT_VERIFICATION_PROVIDER
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/PORT
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/REALTIME_REDIS_CHANNEL
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/REALTIME_TICKET_TTL_SECONDS
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/REDIS_RETRY_INTERVAL_SECONDS
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/RETAIL_MIND_AGENT_ENABLED
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/RETAIL_MIND_AGENT_ENABLED_OWNER_EMAILS
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/RETAIL_MIND_AGENT_ENABLED_OWNER_IDS
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/RETAIL_MIND_BUSINESS_DEFAULT_EMAILS
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/RETAIL_MIND_BUSINESS_DEFAULT_OWNER_IDS
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/SARVAM_API_KEY
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/SENDER_EMAIL
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/SERPAPI_API_KEY
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/TABLE_CATALOG_PATH
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/BREVO_SENDER_EMAIL
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/CASHFREE_APP_ID
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/CASHFREE_SECRET_KEY
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/CASHFREE_WEBHOOK_SECRET
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/CASHFREE_SUBSCRIPTION_RETURN_URL
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/retailmind/staging/CASHFREE_SUBSCRIPTION_FRONTEND_RETURN_URL
+
+              - Sid: ListOnlyRetailMindArtifactPrefixes
+                Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource: !Sub arn:aws:s3:::${ArtifactBucketName}
+                Condition:
+                  StringLike:
+                    s3:prefix:
+                      - indexes/*
+                      - rag/*
+                      - jobs/*
+
+              - Sid: ReadArtifactBucketLocation
+                Effect: Allow
+                Action:
+                  - s3:GetBucketLocation
+                Resource: !Sub arn:aws:s3:::${ArtifactBucketName}
+
+              - Sid: ReadWriteOnlyRetailMindArtifacts
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource:
+                  - !Sub arn:aws:s3:::${ArtifactBucketName}/indexes/*
+                  - !Sub arn:aws:s3:::${ArtifactBucketName}/rag/*
+                  - !Sub arn:aws:s3:::${ArtifactBucketName}/jobs/*
+
+              - Sid: PublishOnlyToRetailMindBackgroundQueue
+                Effect: Allow
+                Action:
+                  - sqs:SendMessage
+                  - sqs:GetQueueAttributes
+                  - sqs:GetQueueUrl
+                Resource: !Sub arn:aws:sqs:${AWS::Region}:${AWS::AccountId}:${BackgroundQueueName}
+
+              - Sid: PublishBeanstalkEnhancedHealthForThisApplication
+                Effect: Allow
+                Action:
+                  - elasticbeanstalk:PutInstanceStatistics
+                Resource:
+                  - !Sub arn:aws:elasticbeanstalk:${AWS::Region}:${AWS::AccountId}:application/${ApplicationName}
+                  - !Sub arn:aws:elasticbeanstalk:${AWS::Region}:${AWS::AccountId}:environment/${ApplicationName}/${EnvironmentName}
+      Tags:
+        - Key: Project
+          Value: RetailMind
+        - Key: Environment
+          Value: staging
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  RetailMindStagingEc2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Ref InstanceProfileName
+      Roles:
+        - !Ref RetailMindStagingEc2RuntimeRole
+
+Outputs:
+  RuntimeRoleArn:
+    Description: Replacement EC2 role ARN. Attach only after staging permission validation.
+    Value: !GetAtt RetailMindStagingEc2RuntimeRole.Arn
+  InstanceProfileName:
+    Description: Set aws:autoscaling:launchconfiguration IamInstanceProfile to this output.
+    Value: !Ref RetailMindStagingEc2InstanceProfile
