@@ -7,10 +7,15 @@ import os
 import json
 import gzip
 import shutil
+import hashlib
+import hmac
+import re
+import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
 from sqlalchemy.orm import Session
 from sqlalchemy import Column, Integer, String, DateTime, Float, Boolean, Text
+from sqlalchemy.engine import make_url
 from sqlalchemy.sql import func
 from db import Base, engine
 import subprocess
@@ -34,6 +39,7 @@ class BackupRecord(Base):
     error_message = Column(Text, nullable=True)
     created_at = Column(DateTime, server_default=func.now())
     expires_at = Column(DateTime)
+    sha256_checksum = Column(String(64), nullable=True)
     
     def to_dict(self):
         return {
@@ -57,9 +63,31 @@ class BackupService:
     
     @classmethod
     def ensure_backup_dir(cls):
-        """Create backup directory if it doesn't exist"""
+        """Create backup directory if it doesn't exist."""
         cls.BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-    
+
+    @classmethod
+    def _resolve_backup_path(cls, stored_path: str) -> Path:
+        """Resolve a stored backup path and reject traversal/symlink escape."""
+        root = cls.BACKUP_DIR.expanduser().resolve()
+        candidate = Path(str(stored_path or "")).expanduser()
+        resolved = candidate.resolve()
+        try:
+            resolved.relative_to(root)
+        except ValueError as exc:
+            raise ValueError("Backup path is outside the configured backup directory.") from exc
+        if resolved == root:
+            raise ValueError("Backup path must identify a file inside the backup directory.")
+        return resolved
+
+    @staticmethod
+    def _sha256_file(path: Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
     @classmethod
     def create_backup(
         cls,
@@ -85,8 +113,13 @@ class BackupService:
             if not backup_name:
                 timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
                 backup_name = f"backup_{backup_type.lower()}_{timestamp}"
-            
-            backup_path = cls.BACKUP_DIR / f"{backup_name}.sql"
+            if (
+                not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}", str(backup_name))
+                or ".." in str(backup_name)
+            ):
+                raise ValueError("Backup name must contain only letters, digits, hyphens, and underscores.")
+
+            backup_path = cls.BACKUP_DIR.expanduser().resolve() / f"{backup_name}.sql"
             
             # Get database connection string from engine
             db_url = str(engine.url)
@@ -114,8 +147,9 @@ class BackupService:
             backup_record = BackupRecord(
                 backup_name=backup_name,
                 backup_type=backup_type,
-                backup_path=str(backup_path),
+                backup_path=str(backup_path.resolve()),
                 backup_size_mb=round(backup_size_mb, 2),
+                sha256_checksum=cls._sha256_file(backup_path),
                 total_records=total_records,
                 is_compressed=cls.ENABLE_COMPRESSION,
                 status="COMPLETED",
@@ -147,15 +181,20 @@ class BackupService:
                         "backup_name": backup_record.backup_name,
                         "size_mb": backup_record.backup_size_mb,
                         "records": backup_record.total_records,
-                        "verified": True,
+                        "file_integrity_verified": True,
+                        "restore_tested": False,
+                        "sha256_checksum": backup_record.sha256_checksum,
                     },
-                    description=f"Verified database backup created: {backup_record.backup_name}",
+                    description=f"Backup archive integrity verified (restore test pending): {backup_record.backup_name}",
                 )
             except Exception as audit_error:
                 logger.warning("Backup audit logging failed: %s", audit_error)
 
             logger.info(
-                f"Backup created and verified: {backup_name} ({backup_size_mb:.2f} MB)"
+                "Backup archive integrity verified; isolated restore test is still required "
+                "for backup_name=%s size_mb=%.2f",
+                backup_name,
+                backup_size_mb,
             )
             return backup_record
         
@@ -222,56 +261,104 @@ class BackupService:
     def restore_backup(
         cls,
         db: Session,
-        backup_id: int
+        backup_id: int,
+        target_db_url: str = None,
     ) -> bool:
+        """Restore only into an explicitly configured isolated recovery target.
+
+        The application database is never selected implicitly. A restore target
+        must be supplied by an operator or BACKUP_RESTORE_TARGET_DATABASE_URL.
         """
-        Restore from backup
-        
-        Args:
-            db: Database session
-            backup_id: ID of backup to restore
-            
-        Returns:
-            True if successful
-        """
+        temp_path = None
         try:
             backup = db.query(BackupRecord).filter(
                 BackupRecord.id == backup_id
             ).first()
-            
             if not backup:
                 raise ValueError(f"Backup {backup_id} not found")
-            
-            backup_path = Path(backup.backup_path)
-            
-            if not backup_path.exists():
-                raise FileNotFoundError(f"Backup file not found: {backup_path}")
-            
-            # Decompress if needed
+            if str(backup.status or "").upper() != "COMPLETED":
+                raise ValueError("Only completed backups can be restored.")
+
+            backup_path = cls._resolve_backup_path(backup.backup_path)
+            if not backup_path.is_file() or backup_path.stat().st_size <= 0:
+                raise FileNotFoundError("Backup file is missing or empty.")
+
+            if not isinstance(backup.sha256_checksum, str) or not re.fullmatch(
+                r"[0-9a-f]{64}", backup.sha256_checksum
+            ):
+                raise ValueError(
+                    "Backup integrity checksum is missing or invalid; create a new verified backup before restoring."
+                )
+            actual_checksum = cls._sha256_file(backup_path)
+            if not hmac.compare_digest(actual_checksum, backup.sha256_checksum):
+                raise ValueError("Backup checksum verification failed.")
+
+            # A PostgreSQL restore target is deliberately separate from the
+            # application database; never run psql against the production URL
+            # merely because a backup ID was supplied.
+            configured_target = (
+                target_db_url
+                or os.getenv("BACKUP_RESTORE_TARGET_DATABASE_URL")
+                or ""
+            ).strip()
+            if not configured_target:
+                raise RuntimeError(
+                    "Restore is disabled until an isolated BACKUP_RESTORE_TARGET_DATABASE_URL is configured."
+                )
+
             if backup_path.suffix == ".gz":
-                decomp_path = backup_path.with_suffix("")
-                with gzip.open(backup_path, 'rb') as f_in:
-                    with open(decomp_path, 'wb') as f_out:
-                        shutil.copyfileobj(f_in, f_out)
-                backup_path = decomp_path
-            
-            # Restore based on database type
-            db_url = str(engine.url)
-            if "postgresql" in db_url:
-                cls._restore_postgresql(db_url, backup_path)
+                fd, temp_name = tempfile.mkstemp(
+                    prefix="restore_", suffix=".sql", dir=cls.BACKUP_DIR.expanduser().resolve()
+                )
+                temp_path = Path(temp_name)
+                with os.fdopen(fd, "wb") as target:
+                    with gzip.open(backup_path, "rb") as source:
+                        shutil.copyfileobj(source, target)
+                restore_path = temp_path
             else:
-                cls._restore_sqlite(backup_path)
-            
-            logger.info(f"Backup restored: {backup.backup_name}")
+                restore_path = backup_path
+
+            source_url = make_url(str(engine.url))
+            if source_url.drivername.startswith("postgresql"):
+                destination_url = make_url(configured_target)
+                if not destination_url.drivername.startswith("postgresql"):
+                    raise ValueError("A PostgreSQL backup requires a PostgreSQL recovery target.")
+                same_database = (
+                    source_url.host == destination_url.host
+                    and source_url.port == destination_url.port
+                    and source_url.database == destination_url.database
+                )
+                if same_database:
+                    raise ValueError("Refusing to restore into the application database.")
+                cls._restore_postgresql(configured_target, restore_path)
+            else:
+                # For SQLite, the explicit target is a filesystem path, not a
+                # database URL. It must still be outside the active source file.
+                source_file = Path(str(engine.url.database)).resolve()
+                target_file = Path(configured_target).expanduser().resolve()
+                if source_file == target_file:
+                    raise ValueError("Refusing to overwrite the active SQLite database.")
+                cls._restore_sqlite(restore_path, target_file)
+
+            logger.warning(
+                "Backup restored into the configured recovery target; operator validation is required. backup_id=%s",
+                backup_id,
+            )
             return True
-        
-        except Exception as e:
-            logger.error(f"Restore failed: {e}")
+        except Exception:
+            logger.exception("Backup restore failed.")
             raise
+        finally:
+            if temp_path and temp_path.exists():
+                try:
+                    temp_path.unlink()
+                except Exception:
+                    logger.warning("Unable to remove temporary restore file.")
+
     
     @classmethod
     def _restore_postgresql(cls, db_url: str, backup_path: Path):
-        """Restore PostgreSQL database"""
+        """Restore PostgreSQL backup into the supplied recovery database."""
         import urllib.parse
         url = urllib.parse.urlparse(db_url)
         
@@ -281,6 +368,9 @@ class BackupService:
             f"--port={url.port or 5432}",
             f"--username={url.username}",
             f"--dbname={url.path.lstrip('/')}",
+            "--no-psqlrc",
+            "--set=ON_ERROR_STOP=1",
+            "--single-transaction",
             f"--file={backup_path}",
         ]
         
@@ -291,10 +381,10 @@ class BackupService:
         subprocess.run(cmd, env=env, check=True)
     
     @classmethod
-    def _restore_sqlite(cls, backup_path: Path):
-        """Restore SQLite database"""
-        db_file = "./grocery_analytics.db"
-        shutil.copy2(backup_path, db_file)
+    def _restore_sqlite(cls, backup_path: Path, target_path: Path):
+        """Copy a verified SQLite backup to an explicit recovery target."""
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(backup_path, target_path)
     
     @classmethod
     def _estimate_record_count(cls, db: Session) -> int:
@@ -319,8 +409,17 @@ class BackupService:
         if not backup:
             raise ValueError(f"Backup {backup_id} not found")
 
-        backup_path = Path(backup.backup_path)
-        if not backup_path.exists() or backup_path.stat().st_size <= 0:
+        try:
+            backup_path = cls._resolve_backup_path(backup.backup_path)
+        except (OSError, ValueError) as exc:
+            return {
+                "verified": False,
+                "backup_id": backup_id,
+                "name": backup.backup_name,
+                "reason": str(exc),
+            }
+
+        if not backup_path.is_file() or backup_path.stat().st_size <= 0:
             return {
                 "verified": False,
                 "backup_id": backup_id,
@@ -328,13 +427,36 @@ class BackupService:
                 "reason": "Backup file is missing or empty",
             }
 
+        if not isinstance(backup.sha256_checksum, str) or not re.fullmatch(
+            r"[0-9a-f]{64}", backup.sha256_checksum
+        ):
+            return {
+                "verified": False,
+                "backup_id": backup_id,
+                "name": backup.backup_name,
+                "reason": "Backup has no valid recorded SHA-256 checksum",
+            }
+
         temp_path = None
         try:
+            actual_checksum = cls._sha256_file(backup_path)
+            if not hmac.compare_digest(actual_checksum, backup.sha256_checksum):
+                return {
+                    "verified": False,
+                    "backup_id": backup_id,
+                    "name": backup.backup_name,
+                    "reason": "Backup checksum does not match the recorded checksum",
+                }
+
             candidate = backup_path
             if backup_path.suffix == ".gz":
-                temp_path = backup_path.with_suffix(".verify.tmp")
-                with gzip.open(backup_path, "rb") as source, open(temp_path, "wb") as target:
-                    shutil.copyfileobj(source, target)
+                fd, temp_name = tempfile.mkstemp(
+                    prefix="verify_", suffix=".sql", dir=cls.BACKUP_DIR.expanduser().resolve()
+                )
+                temp_path = Path(temp_name)
+                with os.fdopen(fd, "wb") as target:
+                    with gzip.open(backup_path, "rb") as source:
+                        shutil.copyfileobj(source, target)
                 candidate = temp_path
 
             with open(candidate, "rb") as handle:
@@ -368,8 +490,15 @@ class BackupService:
 
             return {
                 "verified": True,
+                "verification_level": (
+                    "checksum_and_readable_archive"
+                    if backup.sha256_checksum
+                    else "readable_archive_legacy_without_checksum"
+                ),
+                "restore_tested": False,
                 "backup_id": backup_id,
                 "name": backup.backup_name,
+                "sha256_checksum": backup.sha256_checksum, 
                 "size_mb": backup.backup_size_mb,
                 "created_at": backup.created_at.isoformat() if backup.created_at else None,
                 "records": backup.total_records,
@@ -379,7 +508,7 @@ class BackupService:
                 try:
                     temp_path.unlink()
                 except Exception:
-                    logger.warning("Unable to remove temporary backup verification file: %s", temp_path)
+                    logger.warning("Unable to remove temporary backup verification file.")
 
     @classmethod
     def cleanup_old_backups(cls, db: Session):
@@ -390,11 +519,15 @@ class BackupService:
             ).all()
             
             for backup in expired_backups:
-                # Delete file
-                if Path(backup.backup_path).exists():
-                    Path(backup.backup_path).unlink()
-                
-                # Delete record
+                # Delete only paths contained in the configured backup directory.
+                # An invalid/malicious path is retained for operator review.
+                try:
+                    backup_path = cls._resolve_backup_path(backup.backup_path)
+                except (OSError, ValueError):
+                    logger.error("Skipping cleanup of backup record with unsafe path: id=%s", backup.id)
+                    continue
+                if backup_path.exists():
+                    backup_path.unlink()
                 db.delete(backup)
             
             db.commit()

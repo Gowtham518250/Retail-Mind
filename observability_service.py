@@ -18,7 +18,7 @@ import os
 from db import get_db
 from models import User, Product, Invoice
 from sales_recognition import recognized_invoice_filters
-from security import get_current_user as check_current_user, owner_only
+from security import get_current_user as check_current_user, owner_only, platform_admin_only
 
 router = APIRouter(prefix="/api/observability", tags=["observability"])
 
@@ -115,7 +115,7 @@ def readiness_check(db: Session = Depends(get_db)):
 
 
 @router.get("/metrics")
-def get_metrics(db: Session = Depends(get_db), current_user: dict = Depends(owner_only)):
+def get_metrics(db: Session = Depends(get_db), current_user: dict = Depends(platform_admin_only)):
     """Application metrics endpoint."""
     try:
         metrics = {}
@@ -195,7 +195,7 @@ def log_error(error_data: Dict[str, Any], current_user: dict = Depends(owner_onl
 # ==================== PERFORMANCE MONITORING ====================
 
 @router.get("/performance/summary")
-def get_performance_summary(db: Session = Depends(get_db), current_user: dict = Depends(owner_only)):
+def get_performance_summary(db: Session = Depends(get_db), current_user: dict = Depends(platform_admin_only)):
     try:
         summary = {}
         try:
@@ -220,7 +220,7 @@ def get_performance_summary(db: Session = Depends(get_db), current_user: dict = 
 
 
 @router.get("/performance/database")
-def get_database_performance(db: Session = Depends(get_db), current_user: dict = Depends(owner_only)):
+def get_database_performance(db: Session = Depends(get_db), current_user: dict = Depends(platform_admin_only)):
     try:
         metrics = {}
         tables = ['user_details', 'products', 'invoices', 'customers']

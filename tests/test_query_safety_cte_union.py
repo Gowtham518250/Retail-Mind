@@ -49,3 +49,29 @@ def test_non_shadowing_cte_with_scoped_base_table_remains_valid():
         "SELECT id FROM scoped"
     )
     assert validate_read_only_tenant_sql(sql, CATALOG) == (True, "ok")
+
+
+def test_cte_cannot_shadow_an_indirect_tenant_table():
+    # The CTE name previously caused the physical table reference below to be
+    # skipped by the validator's global CTE-name set.
+    sql = (
+        "WITH invoice_line_items AS ("
+        "SELECT li.id, li.invoice_id FROM invoice_line_items li"
+        ") SELECT item.id FROM invoice_line_items item"
+    )
+    valid, reason = validate_read_only_tenant_sql(sql, CATALOG)
+    assert valid is False
+    assert reason == "cte_shadows_tenant_table"
+
+
+def test_nested_cte_cannot_shadow_an_indirect_tenant_table():
+    sql = (
+        "SELECT nested.id FROM ("
+        "WITH invoice_line_items AS ("
+        "SELECT li.id FROM invoice_line_items li"
+        ") SELECT id FROM invoice_line_items"
+        ") AS nested"
+    )
+    valid, reason = validate_read_only_tenant_sql(sql, CATALOG)
+    assert valid is False
+    assert reason == "cte_shadows_tenant_table"

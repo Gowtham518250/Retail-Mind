@@ -327,12 +327,20 @@ def validate_read_only_tenant_sql(
         return False, "missing_select"
 
     allowed_tables = _catalog_table_names(catalog)
+    # CTE names are visible to the SQL parser at different scopes. A global
+    # name-only skip below is safe only when no CTE can shadow a known physical
+    # relation. Include indirect and global relations, not only direct-tenant
+    # tables: otherwise a CTE named invoice_line_items can hide an unscoped
+    # physical invoice_line_items reference from the validator.
+    known_physical_tables = (
+        allowed_tables
+        | set(_DIRECT_TENANT_COLUMNS)
+        | set(_INDIRECT_TENANT_RELATIONS)
+        | set(_GLOBAL_TABLES)
+    )
     for cte in root.find_all(exp.CTE):
-        cte_name = str(cte.alias_or_name or "").casefold()
-        # A CTE may reuse a physical tenant-table name. The old name-only skip
-        # could then hide both the base-table reference and the CTE reference.
-        # Reject this ambiguous pattern instead of skipping the tenant check.
-        if cte_name in allowed_tables and cte_name in _DIRECT_TENANT_COLUMNS:
+        cte_name = str(cte.alias_or_name or "").strip().casefold()
+        if cte_name in known_physical_tables:
             return False, "cte_shadows_tenant_table"
 
     cte_names = {

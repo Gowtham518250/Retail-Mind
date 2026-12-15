@@ -22,6 +22,7 @@ import secrets
 from datetime import timedelta
 from models import PasswordReset
 from jwt import InvalidTokenError as JWTError  # Preserve refresh-token validation handling
+from otp_security import otp_fingerprint
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -234,8 +235,9 @@ PASSWORD_RESET_OTP_PURPOSE = "PASSWORD_RESET_OTP"
 OWNER_VERIFICATION_OTP_PURPOSE = "OWNER_VERIFICATION_OTP"
 
 
-def _hash_otp(otp: str) -> str:
-    return hashlib.sha256(otp.strip().encode()).hexdigest()
+def _hash_otp(otp: str, purpose: str = "generic") -> str:
+    """Return a peppered, purpose-bound digest; never persist a six-digit OTP."""
+    return otp_fingerprint(otp, purpose=purpose)
 
 
 def _new_otp() -> str:
@@ -273,7 +275,7 @@ def _store_db_otp(db: Session, user_id: int, otp: str, purpose: str, minutes: in
     db.add(
         PasswordReset(
             user_id=user_id,
-            token_hash=_hash_otp(otp),
+            token_hash=_hash_otp(otp, purpose=purpose),
             expires_at=datetime.utcnow() + timedelta(minutes=minutes),
             description=purpose,
         )
@@ -295,7 +297,7 @@ def _find_db_otp(db: Session, user_id: int, otp: str, purpose: str):
         db.commit()
         return None
 
-    supplied_hash = _hash_otp(otp)
+    supplied_hash = _hash_otp(otp, purpose=purpose)
     if not secrets.compare_digest(record.token_hash, supplied_hash):
         record.attempts += 1
         if record.attempts >= 5:
@@ -356,7 +358,7 @@ def send_otp(
     challenge = EmailOtpChallenge(
         email=normalized_email,
         purpose=purpose,
-        otp_hash=_hash_otp(otp_code),
+        otp_hash=_hash_otp(otp_code, purpose=purpose),
         expires_at=now + timedelta(minutes=10),
         attempts=0,
     )
@@ -437,7 +439,7 @@ def verify_otp(
     is_valid_format = bool(__import__("re").fullmatch(r"\d{6}", supplied_otp))
     matches = is_valid_format and secrets.compare_digest(
         record.otp_hash,
-        _hash_otp(supplied_otp),
+        _hash_otp(supplied_otp, purpose=record.purpose),
     )
     if not matches:
         record.attempts += 1

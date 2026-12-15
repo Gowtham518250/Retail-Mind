@@ -61,6 +61,7 @@ from security import (
     owner_only, customer_only, get_current_user, get_current_user_dict, sanitize_input,
     check_rate_limit, SECRET_KEY,
 )
+from otp_security import otp_fingerprint
 try:
     from email_notifications import EmailNotificationService
 except ImportError:
@@ -947,7 +948,9 @@ def _generate_customer_reset_otp() -> str:
 
 
 def _customer_reset_token_hash(value: str) -> str:
-    return hashlib.sha256(value.strip().encode("utf-8")).hexdigest()
+    # Used for six-digit OTPs and high-entropy reset proof tokens. HMAC protects
+    # OTPs from offline guessing if the database is exposed.
+    return otp_fingerprint(value, purpose="customer-password-reset")
 
 
 @router.post("/customer/request-password-reset-otp")
@@ -1073,7 +1076,7 @@ def verify_customer_password_reset_otp(
             detail="Too many incorrect OTP attempts. Request a new OTP.",
         )
 
-    if challenge.otp_hash != _customer_reset_token_hash(data.otp):
+    if not hmac.compare_digest(challenge.otp_hash, _customer_reset_token_hash(data.otp)):
         challenge.otp_attempts += 1
         if challenge.otp_attempts >= 5:
             challenge.used = True
