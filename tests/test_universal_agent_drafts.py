@@ -388,15 +388,9 @@ def test_persistent_draft_json_fields_normalize_nested_decimal_values(db):
 def test_explicit_khata_dispatch_persists_editable_draft_before_pending_action(db, monkeypatch):
     from agentic.tools import dispatch_tool
 
-    class FakeExecution:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-
-    monkeypatch.setattr("agentic.tools._record_tool_execution", lambda *args, **kwargs: None)
-    monkeypatch.setattr("agentic.tools.time.perf_counter", lambda: 1.0)
     import agentic.tools as agent_tools
     monkeypatch.setattr(agent_tools, "_record_tool_execution", lambda *args, **kwargs: None)
-    monkeypatch.setattr(agent_tools, "time", type("Clock", (), {"perf_counter": staticmethod(lambda: 1.0)})())
+    monkeypatch.setattr(agent_tools.time, "perf_counter", lambda: 1.0)
     result = asyncio.run(dispatch_tool(
         "prepare_khata_ledger_movement",
         json.dumps({"operation": "CREDIT", "customer_name": "Raju", "amount": 500}),
