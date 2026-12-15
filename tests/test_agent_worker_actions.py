@@ -151,3 +151,50 @@ def test_completed_worker_confirmation_retry_does_not_require_pin(monkeypatch):
             supplied_preview_hash="b" * 64, worker_pin=None,
         )
     assert exc.value.status_code == 409
+
+
+def test_persistent_worker_draft_execution_passes_pin_to_confirmation(monkeypatch):
+    from agentic import drafts as drafts_module
+
+    draft = SimpleNamespace(
+        id="draft-1", user_id=42, status="approved", pending_action_id="action-1",
+        execution_result=None, execution_idempotency_key=None,
+        workflow="create_worker", draft_type="CREATE_WORKER",
+        fields={}, items=None, steps=None, missing_fields=[], ambiguous_fields=[],
+        validation_errors=[], requires_confirmation=True, source_channel="text",
+        expires_at=None, approved_at=None, executed_at=None, cancelled_at=None,
+        created_at=None, updated_at=None, note=None, title="New worker",
+    )
+    pending = SimpleNamespace(id="action-1", preview_hash="a" * 64, action_type="CREATE_WORKER")
+    captured = {}
+
+    class Query:
+        def __init__(self, model): self.model=model
+        def filter(self, *_args, **_kwargs): return self
+        def with_for_update(self): return self
+        def first(self):
+            if self.model is drafts_module.AgentDraft: return draft
+            if self.model is AgentPendingAction: return pending
+            return None
+
+    class Db:
+        def query(self, model): return Query(model)
+        def commit(self): return None
+        def rollback(self): return None
+
+    def fake_confirm(_db, **kwargs):
+        captured.update(kwargs)
+        return {"success": True, "worker_id": 123}
+
+    monkeypatch.setattr(drafts_module, "serialize_draft", lambda *_a, **_k: {"draft_id":"draft-1","status":"executed"})
+    monkeypatch.setattr(drafts_module, "_expire_if_needed", lambda *_a: False)
+    monkeypatch.setattr(drafts_module, "_record_draft_audit", lambda *_a, **_k: None)
+    import agentic.service as service_module
+    monkeypatch.setattr(service_module, "confirm_agent_action", fake_confirm)
+
+    result = drafts_module.execute_persistent_draft(
+        Db(), shop_id=42, current_user={"id":42}, draft_id="draft-1",
+        idempotency_key="test-key", worker_pin="4831",
+    )
+    assert captured["worker_pin"] == "4831"
+    assert result["success"] is True
