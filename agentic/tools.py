@@ -2462,19 +2462,52 @@ async def dispatch_tool(tool_name: str, raw_arguments: str, context: dict) -> di
                 notes=parsed.notes,
             )
         elif tool_name == "prepare_khata_ledger_movement":
-            parsed = KhataLedgerMovementArgs.model_validate(args)
-            from .khata_actions import prepare_khata_ledger_movement
-            result = prepare_khata_ledger_movement(
+            # Always begin Khata writes with a persistent editable draft. This
+            # makes missing/ambiguous slots visible to the owner and avoids
+            # creating a pending ledger action before the form has been reviewed.
+            from .drafts import build_draft_for_tool, persist_draft_payload
+            from .khata_actions import _extract_spoken_khata_customer_name
+
+            draft_args = dict(args)
+            request_text = str(context.get("user_text") or "")
+            if not draft_args.get("customer_name"):
+                spoken_name = _extract_spoken_khata_customer_name(request_text)
+                if spoken_name:
+                    draft_args["customer_name"] = spoken_name
+            if not draft_args.get("operation"):
+                lower_request = request_text.casefold()
+                draft_args["operation"] = (
+                    "REPAYMENT"
+                    if re.search(r"\\b(?:repay|paid back|payment received|returned|jama)\\b", lower_request)
+                    else "CREDIT"
+                )
+            draft_payload = build_draft_for_tool(
+                db, shop_id, tool_name, draft_args
+            )
+            if not draft_payload:
+                raise ValueError("Could not prepare the Khata form safely")
+            persisted_draft = persist_draft_payload(
                 db,
                 shop_id=shop_id,
                 conversation_id=conversation_id,
-                request_text=str(context.get("user_text") or ""),
-                operation=parsed.operation,
-                customer_phone=parsed.customer_phone,
-                amount=parsed.amount,
-                customer_name=parsed.customer_name,
-                description=parsed.description,
+                draft_payload=draft_payload,
+                source_channel=str(context.get("source_channel") or "text")[:20],
             )
+            missing = list(persisted_draft.get("missing_fields") or [])
+            ambiguous = list(persisted_draft.get("ambiguous_fields") or [])
+            validation_errors = list(persisted_draft.get("validation_errors") or [])
+            needs_input = bool(missing or ambiguous or validation_errors)
+            result = {
+                "success": True,
+                "needs_clarification": needs_input,
+                "draft": persisted_draft,
+                "message": (
+                    "I prepared an editable Khata draft. Please complete the highlighted "
+                    "fields and review it. No Khata balance has changed."
+                    if needs_input
+                    else "Your Khata draft is ready. Review or edit the customer, entry type, amount and note, then validate and approve it. No Khata balance has changed."
+                ),
+            }
         elif tool_name == "prepare_invoice_update":
             parsed = InvoiceUpdateArgs.model_validate(args)
             from .business_actions import prepare_invoice_update
