@@ -206,7 +206,7 @@ class SessionService:
                         RefreshToken.id == session.refresh_token_id
                     ).update({"is_valid": False}, synchronize_session=False)
                 db.commit()
-                logger.info(f"User logged out successfully for token: {access_token[:10]}...")
+                logger.info("User logged out successfully.")
                 return True
             return False
         except SQLAlchemyError as e:
