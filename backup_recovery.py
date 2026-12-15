@@ -314,8 +314,8 @@ class BackupService:
                 restore_path = backup_path
 
             source_url = make_url(str(engine.url))
-            destination_url = make_url(configured_target)
             if source_url.drivername.startswith("postgresql"):
+                destination_url = make_url(configured_target)
                 if not destination_url.drivername.startswith("postgresql"):
                     raise ValueError("A PostgreSQL backup requires a PostgreSQL recovery target.")
                 same_database = (
