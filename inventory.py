@@ -6049,8 +6049,9 @@ async def parse_voice_billing_audio(
         except Exception as exc:
             return exc, (time.perf_counter() - started) * 1000.0
 
-    # Exactly one Sarvam request per recording. Non-English translation uses
-    # the existing Groq text fallback after ASR; numbers remain grounded in the
+    # Transcription makes one normal Sarvam request and may make one bounded
+    # retry for a transient provider failure. Non-English normalization uses the
+    # existing Groq text fallback after ASR; numbers remain grounded in the
     # original-language transcript, not the translated text.
     should_translate_audio = False
     transcription, asr_ms = await _call_sarvam("transcribe")
