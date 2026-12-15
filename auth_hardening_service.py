@@ -21,7 +21,7 @@ from models import User, RefreshToken, SessionToken, ShopProfile
 from security import (
     verify_password, hash_password, get_current_user,
     ROLE_OWNER, VALID_ROLES, check_login_lockout,
-    record_login_failure, record_login_success,
+    record_login_failure, record_login_success, token_fingerprint,
 )
 from rate_limiter import rate_limit_endpoint, get_client_ip, ip_rate_limiter
 
@@ -281,7 +281,7 @@ def refresh_token(
     try:
         # Validate refresh token
         refresh_token_record = db.query(RefreshToken).filter(
-            RefreshToken.token == token_request.refresh_token,
+            RefreshToken.token_hash == token_fingerprint(token_request.refresh_token),
             RefreshToken.is_valid == True
         ).with_for_update().first()
         
@@ -368,7 +368,7 @@ def logout_user(
     try:
         # Invalidate session token
         session = db.query(SessionToken).filter(
-            SessionToken.access_token == token,
+            SessionToken.access_token_hash == token_fingerprint(token),
             SessionToken.is_active == True
         ).first()
         
@@ -525,7 +525,7 @@ def _store_refresh_token(db: Session, user_id: int, token: str):
     
     refresh_token_record = RefreshToken(
         user_id=user_id,
-        token=token,
+        token_hash=token_fingerprint(token),
         expires_at=expires_at,
         is_valid=True
     )
@@ -540,12 +540,12 @@ def _create_session_token(db: Session, user_id: int, access_token: str, refresh_
     """Create session token linking access and refresh tokens"""
     # Get refresh token record
     refresh_record = db.query(RefreshToken).filter(
-        RefreshToken.token == refresh_token
+        RefreshToken.token_hash == token_fingerprint(refresh_token)
     ).first()
     
     session_token = SessionToken(
         user_id=user_id,
-        access_token=access_token,
+        access_token_hash=token_fingerprint(access_token),
         refresh_token_id=refresh_record.id if refresh_record else None,
         device_id=secrets.token_hex(8),
         is_active=True
@@ -576,7 +576,7 @@ def _update_session_token(
     ).with_for_update().first()
 
     if session:
-        session.access_token = new_access_token
+        session.access_token_hash = token_fingerprint(new_access_token)
         session.refresh_token_id = refresh_record.id
         session.last_activity = datetime.utcnow()
     else:
