@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -58,6 +59,29 @@ def _action_hash(action_id: str, shop_id: int, preview: dict, payload: dict) -> 
     material = {"action_id": action_id, "shop_id": int(shop_id), "preview": preview, "payload": payload}
     return hashlib.sha256(_canonical_json(material).encode("utf-8")).hexdigest()
 
+# A user/shop/owner ID is a tenant selector, not a business-record identifier.
+# The API's authenticated access token is the only source of tenant identity.
+BLOCKED_TENANT_MESSAGE_MARKER = "blocked_tenant"
+
+_TENANT_ID_REFERENCE_RE = re.compile(
+    r"(?<![\w])(?:user|shop|owner|tenant|merchant)\s*(?:[_-]\s*)?"
+    r"(?:id|identifier)\s*[:#=]?\s*(\d+)(?!\d)",
+    re.IGNORECASE,
+)
+
+
+def _requests_foreign_shop_id(message: str, authenticated_shop_id: int) -> bool:
+    """Detect an explicit request for a different tenant before the LLM runs."""
+    try:
+        current_id = int(authenticated_shop_id)
+    except (TypeError, ValueError):
+        return True
+    requested_ids = {
+        int(match.group(1))
+        for match in _TENANT_ID_REFERENCE_RE.finditer(str(message or ""))
+    }
+    return any(requested_id != current_id for requested_id in requested_ids)
+
 
 def _message_history(db: Session, conversation_id: str, shop_id: int) -> list[dict[str, Any]]:
     rows = (
@@ -73,10 +97,18 @@ def _message_history(db: Session, conversation_id: str, shop_id: int) -> list[di
             AgentMessage.role.in_(["user", "assistant"]),
         )
         .order_by(AgentMessage.id.desc())
-        .limit(24)
+        # Fetch extra rows so excluded security refusals do not crowd out useful history.
+        .limit(48)
         .all()
     )
     rows.reverse()
+    safe_rows = [
+        row for row in rows
+        if not (
+            row.role == "user"
+            and row.pending_intent == BLOCKED_TENANT_MESSAGE_MARKER
+        )
+    ][-24:]
     return [
         {
             "role": row.role,
@@ -84,7 +116,7 @@ def _message_history(db: Session, conversation_id: str, shop_id: int) -> list[di
             "created_at": row.created_at,
             "pending_intent": row.pending_intent,
         }
-        for row in rows
+        for row in safe_rows
     ]
 
 
@@ -179,6 +211,8 @@ async def run_chat_turn(
     if len(clean_message) > 3000:
         raise HTTPException(status_code=413, detail="Message is too long. Keep it under 3,000 characters.")
 
+    blocked_tenant_request = _requests_foreign_shop_id(clean_message, shop_id)
+
     if conversation_id:
         conversation = (
             db.query(AgentConversation)
@@ -269,6 +303,7 @@ async def run_chat_turn(
         user_id=shop_id,
         role="user",
         content=clean_message,
+        pending_intent=(BLOCKED_TENANT_MESSAGE_MARKER if blocked_tenant_request else None),
     )
     db.add(user_message)
     db.flush()
@@ -276,65 +311,79 @@ async def run_chat_turn(
     conversation.updated_at = _utcnow()
     db.commit()
 
-    try:
-        result = await invoke_agent(
-            messages,
-            context,
-            allow_actions=allow_actions,
-            platform_enabled=is_enabled,
-        )
-    except Exception as exc:
-        # Record a visible failure turn without exposing provider diagnostics.
-        # Tool code may have rolled the session back, so start a fresh transaction.
-        db.rollback()
+    if blocked_tenant_request:
+        # Do not ask the model to reason about, or even plan tools for, a
+        # different tenant. The signed-in owner context remains authoritative.
+        result = {
+            "answer": (
+                "I can only access records for the shop currently signed in to "
+                "this session. I cannot retrieve another shop's information by "
+                "user or shop ID. Please sign in to that shop's own account to "
+                "view its records."
+            ),
+            "tool_outputs": [],
+            "tool_rounds": 0,
+        }
+    else:
         try:
-            fresh_conversation = db.query(AgentConversation).filter(
-                AgentConversation.id == conversation_id,
-                AgentConversation.user_id == shop_id,
-            ).first()
-            if fresh_conversation:
-                fresh_conversation.updated_at = _utcnow()
-            db.add(AgentMessage(
-                conversation_id=conversation_id,
-                user_id=shop_id,
-                role="assistant",
-                content=(
-                    "I couldn't complete this reply because the assistant service "
-                    "is temporarily unavailable. Your message is saved; please try again."
-                ),
-            ))
-            db.commit()
-        except Exception:
-            db.rollback()
-        # A newly-created conversation must remain attached to the client even
-        # when the provider fails. Otherwise the next message starts a second
-        # thread and the saved user message appears to have vanished.
-        if isinstance(exc, HTTPException):
-            status_code = exc.status_code
-            detail = exc.detail
-            headers = dict(exc.headers or {})
-        else:
-            status_code = 503
-            detail = (
-                "The assistant service is temporarily unavailable. "
-                "Your message is saved; please try again."
+            result = await invoke_agent(
+                messages,
+                context,
+                allow_actions=allow_actions,
+                platform_enabled=is_enabled,
             )
-            headers = {}
-        # Put the identifier in the JSON body as well as a header so Flutter
-        # web can recover it even when cross-origin headers are not exposed.
-        if isinstance(detail, dict):
-            detail = {**detail, "conversation_id": str(conversation_id)}
-        else:
-            detail = {
-                "message": str(detail or "The assistant request failed."),
-                "conversation_id": str(conversation_id),
-            }
-        headers["X-Agent-Conversation-Id"] = str(conversation_id)
-        raise HTTPException(
-            status_code=status_code,
-            detail=detail,
-            headers=headers,
-        ) from exc
+        except Exception as exc:
+            # Record a visible failure turn without exposing provider diagnostics.
+            # Tool code may have rolled the session back, so start a fresh transaction.
+            db.rollback()
+            try:
+                fresh_conversation = db.query(AgentConversation).filter(
+                    AgentConversation.id == conversation_id,
+                    AgentConversation.user_id == shop_id,
+                ).first()
+                if fresh_conversation:
+                    fresh_conversation.updated_at = _utcnow()
+                db.add(AgentMessage(
+                    conversation_id=conversation_id,
+                    user_id=shop_id,
+                    role="assistant",
+                    content=(
+                        "I couldn't complete this reply because the assistant service "
+                        "is temporarily unavailable. Your message is saved; please try again."
+                    ),
+                ))
+                db.commit()
+            except Exception:
+                db.rollback()
+            # A newly-created conversation must remain attached to the client even
+            # when the provider fails. Otherwise the next message starts a second
+            # thread and the saved user message appears to have vanished.
+            if isinstance(exc, HTTPException):
+                status_code = exc.status_code
+                detail = exc.detail
+                headers = dict(exc.headers or {})
+            else:
+                status_code = 503
+                detail = (
+                    "The assistant service is temporarily unavailable. "
+                    "Your message is saved; please try again."
+                )
+                headers = {}
+            # Put the identifier in the JSON body as well as a header so Flutter
+            # web can recover it even when cross-origin headers are not exposed.
+            if isinstance(detail, dict):
+                detail = {**detail, "conversation_id": str(conversation_id)}
+            else:
+                detail = {
+                    "message": str(detail or "The assistant request failed."),
+                    "conversation_id": str(conversation_id),
+                }
+            headers["X-Agent-Conversation-Id"] = str(conversation_id)
+            raise HTTPException(
+                status_code=status_code,
+                detail=detail,
+                headers=headers,
+            ) from exc
 
     answer = str(result.get("answer") or "").strip()[:6000]
     if not answer:
