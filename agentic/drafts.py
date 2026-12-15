@@ -722,7 +722,7 @@ def _create_worker_draft(db: Session, shop_id: int, args: dict) -> dict:
     ]
     return _draft(
         "CREATE_WORKER", "New worker", fields,
-        note="A worker is created only after owner confirmation. Set the attendance PIN later in Worker Management.",
+        note="A worker is created only after owner confirmation with a separate 4-digit attendance PIN. Do not enter the PIN in chat or draft fields.",
     )
 
 
@@ -1715,6 +1715,7 @@ def execute_persistent_draft(
     current_user: dict,
     draft_id: str,
     idempotency_key: Optional[str] = None,
+    worker_pin: Optional[str] = None,
 ) -> dict:
     row = db.query(AgentDraft).filter(
         AgentDraft.id == str(draft_id),
@@ -1768,6 +1769,7 @@ def execute_persistent_draft(
             current_user=current_user,
             action_id=pending.id,
             supplied_preview_hash=pending.preview_hash,
+            worker_pin=worker_pin if pending.action_type == "CREATE_WORKER" else None,
         )
     except HTTPException:
         raise
