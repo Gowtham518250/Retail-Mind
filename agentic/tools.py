@@ -2652,7 +2652,7 @@ async def dispatch_tool(tool_name: str, raw_arguments: str, context: dict) -> di
 
     # Persist any generated draft (or bill_draft) so users can resume across restarts.
     source_channel = str(context.get("source_channel") or "text")[:20]
-    if isinstance(result, dict) and not result.get("success"):
+    if isinstance(result, dict) and not result.get("draft", {}).get("draft_id") if isinstance(result.get("draft"), dict) else isinstance(result, dict) and not result.get("success"):
         try:
             from .drafts import WORKFLOW_BUILDERS, persist_draft_payload
             if isinstance(result.get("bill_draft"), dict) and not result["bill_draft"].get("draft_id"):
@@ -2676,8 +2676,20 @@ async def dispatch_tool(tool_name: str, raw_arguments: str, context: dict) -> di
                     draft_payload=result["draft"], source_channel=source_channel,
                 )
                 result["draft"] = persisted
-        except Exception:
-            pass
+        except Exception as exc:
+            # Never return an apparently editable draft that is not durable.
+            db.rollback()
+            import logging
+            logging.getLogger(__name__).exception(
+                "Could not persist agent draft tool_name=%s error=%s",
+                tool_name, type(exc).__name__,
+            )
+            result = {
+                "success": False,
+                "error_code": "DRAFT_PERSIST_FAILED",
+                "message": "I understood the request but could not safely save its editable draft. No business data was changed; please retry.",
+            }
+            error_code = error_code or "DRAFT_PERSIST_FAILED"
 
     audit_success = bool(result.get("success", error_code is None))
     try:
