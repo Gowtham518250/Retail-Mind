@@ -29,7 +29,10 @@ class _Db:
         if model is Worker: return _Query(self.worker)
         if model is AgentPendingAction: return _Query(self.action)
         raise AssertionError(f"Unexpected query model: {model}")
-    def add(self, item): self.added.append(item)
+    def add(self, item):
+        if isinstance(item, Worker) and item.id is None:
+            item.id = 123
+        self.added.append(item)
     def flush(self): return None
 
 def test_worker_tool_accepts_name_salary_and_forbids_shop_id():
@@ -99,6 +102,7 @@ def test_worker_creation_confirmation_rejects_missing_pin_before_locking(monkeyp
 def test_worker_creation_confirmation_saves_separate_pin_without_returning_it(monkeypatch):
     action = SimpleNamespace(
         id="worker-action",
+        status="PENDING",
         payload={
             "name": "Gangadhar", "salary": "25000.00", "phone": None,
             "address": None, "assigned_work": "Billing", "position": "Cashier",
@@ -129,13 +133,21 @@ def test_worker_creation_confirmation_saves_separate_pin_without_returning_it(mo
 
 def test_completed_worker_confirmation_retry_does_not_require_pin(monkeypatch):
     prior = {"success": True, "worker_id": 77, "message": "Worker already created."}
-    completed = SimpleNamespace(status="COMPLETED", result=prior)
-    monkeypatch.setattr(
-        business_actions_module, "_lock_and_verify_action",
-        lambda *_args, **_kwargs: (None, prior),
+    completed = SimpleNamespace(
+        id="worker-action", status="COMPLETED", result=prior,
+        preview={"operation": "CREATE_WORKER"}, payload={},
+        preview_hash="a" * 64,
     )
+    monkeypatch.setattr(business_actions_module, "_digest", lambda *_args: "a" * 64)
     result = business_actions_module.confirm_create_worker(
         _Db(action=completed), shop_id=42, action_id="worker-action",
         supplied_preview_hash="a" * 64, worker_pin=None,
     )
     assert result == prior
+
+    with pytest.raises(HTTPException) as exc:
+        business_actions_module.confirm_create_worker(
+            _Db(action=completed), shop_id=42, action_id="worker-action",
+            supplied_preview_hash="b" * 64, worker_pin=None,
+        )
+    assert exc.value.status_code == 409
