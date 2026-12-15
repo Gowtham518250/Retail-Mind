@@ -79,3 +79,48 @@ def test_backup_path_resolver_rejects_symlink_escape(tmp_path, monkeypatch):
     monkeypatch.setattr(BackupService, "BACKUP_DIR", root)
     with pytest.raises(ValueError, match="outside the configured backup directory"):
         BackupService._resolve_backup_path(str(link))
+
+
+def test_restore_refuses_legacy_backup_without_integrity_checksum(tmp_path, monkeypatch):
+    root = tmp_path / "backups"
+    root.mkdir()
+    backup_path = root / "legacy.sql"
+    backup_path.write_text("SELECT 1;")
+    monkeypatch.setattr(BackupService, "BACKUP_DIR", root)
+
+    record = BackupRecord(
+        id=8,
+        backup_name="legacy",
+        backup_type="FULL",
+        backup_path=str(backup_path),
+        status="COMPLETED",
+        sha256_checksum=None,
+    )
+
+    with pytest.raises(ValueError, match="integrity checksum is missing or invalid"):
+        BackupService.restore_backup(
+            _DB(record),
+            8,
+            target_db_url="postgresql://recovery_user:password@localhost/recovery_db",
+        )
+
+
+def test_backup_verification_fails_closed_without_integrity_checksum(tmp_path, monkeypatch):
+    root = tmp_path / "backups"
+    root.mkdir()
+    backup_path = root / "legacy.sql"
+    backup_path.write_text("SELECT 1;")
+    monkeypatch.setattr(BackupService, "BACKUP_DIR", root)
+
+    record = BackupRecord(
+        id=9,
+        backup_name="legacy",
+        backup_type="FULL",
+        backup_path=str(backup_path),
+        status="COMPLETED",
+        sha256_checksum=None,
+    )
+
+    result = BackupService.verify_backup(_DB(record), 9)
+    assert result["verified"] is False
+    assert result["reason"] == "Backup has no valid recorded SHA-256 checksum"
