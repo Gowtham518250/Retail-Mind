@@ -2462,19 +2462,52 @@ async def dispatch_tool(tool_name: str, raw_arguments: str, context: dict) -> di
                 notes=parsed.notes,
             )
         elif tool_name == "prepare_khata_ledger_movement":
-            parsed = KhataLedgerMovementArgs.model_validate(args)
-            from .khata_actions import prepare_khata_ledger_movement
-            result = prepare_khata_ledger_movement(
+            # Always begin Khata writes with a persistent editable draft. This
+            # makes missing/ambiguous slots visible to the owner and avoids
+            # creating a pending ledger action before the form has been reviewed.
+            from .drafts import build_draft_for_tool, persist_draft_payload
+            from .khata_actions import _extract_spoken_khata_customer_name
+
+            draft_args = dict(args)
+            request_text = str(context.get("user_text") or "")
+            if not draft_args.get("customer_name"):
+                spoken_name = _extract_spoken_khata_customer_name(request_text)
+                if spoken_name:
+                    draft_args["customer_name"] = spoken_name
+            if not draft_args.get("operation"):
+                lower_request = request_text.casefold()
+                draft_args["operation"] = (
+                    "REPAYMENT"
+                    if re.search(r"\b(?:repay|paid back|payment received|returned|jama|received payment|paid the due)\b", lower_request)
+                    else "CREDIT"
+                )
+            draft_payload = build_draft_for_tool(
+                db, shop_id, tool_name, draft_args
+            )
+            if not draft_payload:
+                raise ValueError("Could not prepare the Khata form safely")
+            persisted_draft = persist_draft_payload(
                 db,
                 shop_id=shop_id,
                 conversation_id=conversation_id,
-                request_text=str(context.get("user_text") or ""),
-                operation=parsed.operation,
-                customer_phone=parsed.customer_phone,
-                amount=parsed.amount,
-                customer_name=parsed.customer_name,
-                description=parsed.description,
+                draft_payload=draft_payload,
+                source_channel=str(context.get("source_channel") or "text")[:20],
             )
+            missing = list(persisted_draft.get("missing_fields") or [])
+            ambiguous = list(persisted_draft.get("ambiguous_fields") or [])
+            validation_errors = list(persisted_draft.get("validation_errors") or [])
+            needs_input = bool(missing or ambiguous or validation_errors)
+            result = {
+                "success": True,
+                "needs_clarification": needs_input,
+                "draft": persisted_draft,
+                "message": (
+                    "I prepared an editable Khata draft. Please complete the highlighted "
+                    "fields and review it. No Khata balance has changed."
+                    if needs_input
+                    else "Your Khata draft is ready. Review or edit the customer, entry type, amount and note, then validate and approve it. No Khata balance has changed."
+                ),
+            }
         elif tool_name == "prepare_invoice_update":
             parsed = InvoiceUpdateArgs.model_validate(args)
             from .business_actions import prepare_invoice_update
@@ -2619,7 +2652,11 @@ async def dispatch_tool(tool_name: str, raw_arguments: str, context: dict) -> di
 
     # Persist any generated draft (or bill_draft) so users can resume across restarts.
     source_channel = str(context.get("source_channel") or "text")[:20]
-    if isinstance(result, dict) and not result.get("success"):
+    needs_persist = isinstance(result, dict) and (
+        (isinstance(result.get("bill_draft"), dict) and not result["bill_draft"].get("draft_id"))
+        or (isinstance(result.get("draft"), dict) and not result["draft"].get("draft_id"))
+    )
+    if needs_persist:
         try:
             from .drafts import WORKFLOW_BUILDERS, persist_draft_payload
             if isinstance(result.get("bill_draft"), dict) and not result["bill_draft"].get("draft_id"):
@@ -2643,8 +2680,20 @@ async def dispatch_tool(tool_name: str, raw_arguments: str, context: dict) -> di
                     draft_payload=result["draft"], source_channel=source_channel,
                 )
                 result["draft"] = persisted
-        except Exception:
-            pass
+        except Exception as exc:
+            # Never return an apparently editable draft that is not durable.
+            db.rollback()
+            import logging
+            logging.getLogger(__name__).exception(
+                "Could not persist agent draft tool_name=%s error=%s",
+                tool_name, type(exc).__name__,
+            )
+            result = {
+                "success": False,
+                "error_code": "DRAFT_PERSIST_FAILED",
+                "message": "I understood the request but could not safely save its editable draft. No business data was changed; please retry.",
+            }
+            error_code = error_code or "DRAFT_PERSIST_FAILED"
 
     audit_success = bool(result.get("success", error_code is None))
     try:

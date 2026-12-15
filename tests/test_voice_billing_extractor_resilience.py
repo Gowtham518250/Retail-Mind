@@ -125,12 +125,25 @@ def test_client_error_does_not_retry(monkeypatch):
     assert len(calls) == 1
 
 
-def test_rate_limit_without_fallback_returns_429(monkeypatch):
+def test_rate_limit_retries_once_then_returns_429(monkeypatch):
     calls = install_fake_client(monkeypatch, [("status", 429)])
+    async def no_wait(_seconds):
+        return None
+    monkeypatch.setattr(inv.asyncio, "sleep", no_wait)
     with pytest.raises(HTTPException) as error:
         call_extractor()
     assert error.value.status_code == 429
-    assert len(calls) == 1
+    assert len(calls) == 2
+
+
+def test_rate_limit_transient_retry_recovers_without_busy_error(monkeypatch):
+    calls = install_fake_client(monkeypatch, [("status", 429), ("ok", json.dumps(GOOD))])
+    async def no_wait(_seconds):
+        return None
+    monkeypatch.setattr(inv.asyncio, "sleep", no_wait)
+    parsed, items = call_extractor()
+    assert items and parsed["items"][0]["product_name_en"] == "rice"
+    assert len(calls) == 2
 
 
 def test_rate_limit_uses_configured_fallback(monkeypatch):

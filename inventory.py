@@ -4670,8 +4670,19 @@ async def _voice_billing_call_extractor_attempts(
                     if response.status_code == 429:
                         last_error = HTTPException(
                             status_code=429,
-                            detail="Voice billing AI is busy. Please retry in a moment.",
+                            detail="The voice-billing provider rate-limited this attempt. Please retry shortly.",
                         )
+                        if attempt == 1:
+                            # One bounded retry avoids turning a short transient
+                            # quota window into an immediate generic "busy" error.
+                            # Keep the wait inside the existing 40-second budget.
+                            retry_after = 0.0
+                            try:
+                                retry_after = float(response.headers.get("Retry-After") or 0)
+                            except (AttributeError, TypeError, ValueError):
+                                retry_after = 0.0
+                            await asyncio.sleep(min(max(retry_after, 0.2), 1.0))
+                            continue
                         break
                     response.raise_for_status()
                     payload = response.json()
