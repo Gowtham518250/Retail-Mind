@@ -1676,6 +1676,7 @@ def execute_persistent_draft(
     current_user: dict,
     draft_id: str,
     idempotency_key: Optional[str] = None,
+    worker_pin: Optional[str] = None,
 ) -> dict:
     row = db.query(AgentDraft).filter(
         AgentDraft.id == str(draft_id),
@@ -1729,6 +1730,7 @@ def execute_persistent_draft(
             current_user=current_user,
             action_id=pending.id,
             supplied_preview_hash=pending.preview_hash,
+            worker_pin=worker_pin if pending.action_type == "CREATE_WORKER" else None,
         )
     except HTTPException:
         raise
