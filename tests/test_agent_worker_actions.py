@@ -70,3 +70,52 @@ def test_worker_creation_rejects_invalid_phone_and_duplicate_name():
             shop_id=42,conversation_id="worker-create-duplicate",
             request_text="Create worker Gangadhar",name="Gangadhar",salary=25000,
         )
+
+
+from agentic import business_actions as business_actions_module
+from fastapi import HTTPException
+
+
+def test_worker_creation_confirmation_rejects_missing_pin_before_locking(monkeypatch):
+    def should_not_lock(*_args, **_kwargs):
+        pytest.fail("A missing worker PIN must be rejected before locking the action")
+
+    monkeypatch.setattr(business_actions_module, "_lock_and_verify_action", should_not_lock)
+    with pytest.raises(HTTPException) as exc:
+        business_actions_module.confirm_create_worker(
+            _Db(), shop_id=42, action_id="worker-action",
+            supplied_preview_hash="a" * 64, worker_pin=None,
+        )
+    assert exc.value.status_code == 422
+    assert "4-digit attendance PIN" in exc.value.detail
+
+
+def test_worker_creation_confirmation_saves_separate_pin_without_returning_it(monkeypatch):
+    action = SimpleNamespace(
+        id="worker-action",
+        payload={
+            "name": "Gangadhar", "salary": "25000.00", "phone": None,
+            "address": None, "assigned_work": "Billing", "position": "Cashier",
+        },
+        preview={"operation": "CREATE_WORKER"},
+    )
+    monkeypatch.setattr(
+        business_actions_module, "_lock_and_verify_action",
+        lambda *_args, **_kwargs: (action, None),
+    )
+    monkeypatch.setattr(
+        business_actions_module, "_finish_action",
+        lambda _db, _action, result: result,
+    )
+    db = _Db()
+
+    result = business_actions_module.confirm_create_worker(
+        db, shop_id=42, action_id=action.id,
+        supplied_preview_hash="a" * 64, worker_pin="4831",
+    )
+
+    created = next(item for item in db.added if isinstance(item, Worker))
+    assert created.pin == "4831"
+    assert "pin" not in action.payload
+    assert "pin" not in result
+    assert "4831" not in result["message"]
