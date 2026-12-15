@@ -327,7 +327,6 @@ class BackupService:
                     source_url.host == destination_url.host
                     and source_url.port == destination_url.port
                     and source_url.database == destination_url.database
-                    and source_url.username == destination_url.username
                 )
                 if same_database:
                     raise ValueError("Refusing to restore into the application database.")
