@@ -6024,8 +6024,13 @@ async def parse_voice_billing_audio(
     if http_request is not None:
         http_request.state.ai_provider_started = True
 
+    # Record every actual provider attempt, including a retry of the same mode.
+    # Repeated modes are intentional: the cost estimator charges each request.
+    sarvam_modes_attempted: list[str] = []
+
     async def _call_sarvam(mode: str):
         """Run one Saaras v4 output mode without blocking the async route."""
+        sarvam_modes_attempted.append(mode)
         started = time.perf_counter()
         try:
             result = await run_in_threadpool(
@@ -6159,16 +6164,15 @@ async def parse_voice_billing_audio(
     })
     parsed["timing_ms"] = parse_timing
 
-    modes_attempted = ["transcribe"]
     estimated_cost_inr, cost_status = _voice_billing_estimated_sarvam_cost(
         audio_duration_ms=audio_duration_ms,
-        modes_attempted=modes_attempted,
+        modes_attempted=sarvam_modes_attempted,
     )
     usage_metrics = {
         "audio_duration_ms": audio_duration_ms,
         "audio_size_bytes": len(audio_bytes),
-        "sarvam_modes_attempted": modes_attempted,
-        "sarvam_api_call_count": len(modes_attempted),
+        "sarvam_modes_attempted": list(sarvam_modes_attempted),
+        "sarvam_api_call_count": len(sarvam_modes_attempted),
         "estimated_sarvam_cost_inr": estimated_cost_inr,
         "cost_estimate_status": cost_status,
     }
