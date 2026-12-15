@@ -6051,6 +6051,20 @@ async def parse_voice_billing_audio(
     transcription, asr_ms = await _call_sarvam("transcribe")
     sarvam_translation, speech_translation_ms = None, 0.0
 
+    # One bounded retry for transient provider capacity/network responses only.
+    # Never retry the Groq item parser or invoice/stock creation from this route.
+    if (
+        isinstance(transcription, SarvamSpeechError)
+        and transcription.status_code in {408, 425, 429, 500, 502, 503, 504}
+    ):
+        logging.info(
+            "Sarvam voice billing transient response; retrying once: status=%s",
+            transcription.status_code,
+        )
+        retry_result, retry_ms = await _call_sarvam("transcribe")
+        asr_ms += retry_ms
+        transcription = retry_result
+
     if isinstance(transcription, Exception):
         exc = transcription
         logging.warning(
