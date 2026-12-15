@@ -2478,7 +2478,7 @@ async def dispatch_tool(tool_name: str, raw_arguments: str, context: dict) -> di
                 lower_request = request_text.casefold()
                 draft_args["operation"] = (
                     "REPAYMENT"
-                    if re.search(r"\\b(?:repay|paid back|payment received|returned|jama)\\b", lower_request)
+                    if re.search(r"\b(?:repay|paid back|payment received|returned|jama|received payment|paid the due)\b", lower_request)
                     else "CREDIT"
                 )
             draft_payload = build_draft_for_tool(
