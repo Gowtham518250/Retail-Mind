@@ -6044,9 +6044,10 @@ async def parse_voice_billing_audio(
         except Exception as exc:
             return exc, (time.perf_counter() - started) * 1000.0
 
-    # Exactly one Sarvam request per recording. Non-English translation uses
-    # the existing Groq text fallback after ASR; numbers remain grounded in the
-    # original-language transcript, not the translated text.
+    # One normal Sarvam request, with at most one bounded retry for a
+    # transient provider response. Non-English translation uses the existing
+    # Groq text fallback after ASR; numbers remain grounded in the original
+    # transcript, not the translated text.
     should_translate_audio = False
     transcription, asr_ms = await _call_sarvam("transcribe")
     sarvam_translation, speech_translation_ms = None, 0.0
@@ -6071,6 +6072,15 @@ async def parse_voice_billing_audio(
             "Sarvam voice billing transcription failed: status=%s",
             exc.status_code if isinstance(exc, SarvamSpeechError) and exc.status_code else "network",
         )
+        if (
+            isinstance(exc, SarvamSpeechError)
+            and exc.status_code is None
+            and "not configured" in str(exc).lower()
+        ):
+            raise HTTPException(
+                status_code=503,
+                detail="Voice billing speech recognition is not configured. Set SARVAM_API_KEY on the backend.",
+            )
         if isinstance(exc, SarvamSpeechError) and exc.status_code == 504:
             raise HTTPException(status_code=504, detail="Speech recognition timed out. Please record a shorter phrase.")
         if isinstance(exc, SarvamSpeechError) and exc.status_code == 429:
