@@ -799,7 +799,9 @@ class RefreshToken(Base):
     
     id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey("user_details.id", ondelete="CASCADE"), nullable=False)
-    token = Column(String(500), unique=True, nullable=False)
+    # Legacy plaintext column is nullable for schema-transition compatibility; new code never writes it.
+    token = Column(String(500), unique=True, nullable=True)
+    token_hash = Column(String(64), nullable=False, unique=True)
     expires_at = Column(DateTime, nullable=False)  # 7 days from creation
     is_valid = Column(Boolean, default=True)
 
@@ -810,7 +812,9 @@ class SessionToken(Base):
     
     id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey("user_details.id", ondelete="CASCADE"), nullable=False)
-    access_token = Column(String(500), unique=True, nullable=False)
+    # Legacy plaintext column is nullable for schema-transition compatibility; new code never writes it.
+    access_token = Column(String(500), unique=True, nullable=True)
+    access_token_hash = Column(String(64), nullable=False, unique=True)
     refresh_token_id = Column(Integer, ForeignKey("refresh_tokens.id", ondelete="CASCADE"))
     device_id = Column(String(200))  # For multi-device tracking
     is_active = Column(Boolean, default=True)
