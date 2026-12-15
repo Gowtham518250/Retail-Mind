@@ -88,7 +88,11 @@ class AgentChatRequest(BaseModel):
 
 class AgentConfirmRequest(BaseModel):
     preview_hash: str = Field(..., min_length=64, max_length=64)
-    worker_pin: Optional[str] = Field(default=None, pattern=r"^[0-9]{4}$")
+    worker_pin: Optional[str] = Field(
+        default=None,
+        pattern=r"^[0-9]{4}$",
+        description="Required only when confirming CREATE_WORKER; enter through the secure owner confirmation form, never AI chat.",
+    )
 
 
 class BillDraftItem(BaseModel):
