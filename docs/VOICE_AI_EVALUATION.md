@@ -138,3 +138,7 @@ recording, and the configured STT cost rate is applied to both attempts.
 ## Synchronous recording length
 
 The voice-billing, Ask Query transcribe/voice, and agent voice upload routes inspect the uploaded media and enforce the 30-second ceiling before calling Sarvam. The limit is based on the parsed media duration, not a client-reported form value. The shared validator also enforces each endpoint's existing byte-size limit and rejects files whose media duration cannot be verified. Longer audio is not silently truncated or sent through an unsupported REST request; it requires a separately implemented Batch or Realtime integration before the UI should offer longer recordings.
+
+## Extractor resilience
+
+Voice billing uses tolerant JSON extraction, a single guided retry, optional explicitly configured model fallback and a hard 40-second end-to-end request deadline. Five prompt examples cover price interpretation, missing quantities, Romanized Hindi, Telugu and missing product names. These examples are not measured accuracy gains; evaluate using consented and reviewed recordings.
