@@ -317,7 +317,7 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "prepare_create_worker",
-            "description": "Prepare a shop-scoped owner-confirmed worker creation preview. The worker name and monthly salary are required before confirmation; if either is missing, the app shows an editable draft rather than guessing. Phone, address, assigned work and position are optional. Does not create a worker or generate a PIN until owner confirmation.",
+            "description": "Prepare a shop-scoped owner-confirmed worker creation preview. The worker name and monthly salary are required before confirmation; if either is missing, the app shows an editable draft rather than guessing. Phone, address, assigned work and position are optional. A 4-digit attendance PIN is collected separately in the secure owner confirmation form, never in AI tool arguments or chat.",
             "parameters": {
                 "type": "object",
                 "properties": {
