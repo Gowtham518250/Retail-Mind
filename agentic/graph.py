@@ -529,7 +529,7 @@ def _forced_action_tool(state: AgentState) -> str | None:
     khata_action = re.search(
         r"\b(?:add|create|open|put|record|credit|lend|give|enter|repay|paid|payment|"
         r"return|received|collect|jama|jamaa|daalo|dalo|jodo|likho|rakho|"
-        r"write|note|save|start)\b",
+        r"write|note|save|start|udhaar)\b",
         message,
     ) or any(
         term in message
