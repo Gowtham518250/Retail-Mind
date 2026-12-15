@@ -14,6 +14,7 @@ import json
 import logging
 from fastapi import HTTPException
 from contextlib import contextmanager, nullcontext
+from security import token_fingerprint
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +58,7 @@ class SessionService:
                 refresh_value = secrets.token_urlsafe(64)
                 refresh_record = RefreshToken(
                     user_id=user_id,
-                    token=refresh_value,
+                    token_hash=token_fingerprint(refresh_value),
                     expires_at=datetime.utcnow() + timedelta(days=7),
                     is_valid=True,
                 )
@@ -74,7 +75,7 @@ class SessionService:
                 db.add(
                     SessionToken(
                         user_id=user_id,
-                        access_token=access_token,
+                        access_token_hash=token_fingerprint(access_token),
                         refresh_token_id=refresh_record.id,
                         device_id=device_id or "unknown",
                         is_active=True,
@@ -108,7 +109,7 @@ class SessionService:
                 token_record = (
                     db.query(RefreshToken)
                     .filter(
-                        RefreshToken.token == token_value,
+                        RefreshToken.token_hash == token_fingerprint(token_value),
                         RefreshToken.is_valid == True,
                     )
                     .with_for_update(of=RefreshToken)
@@ -149,7 +150,7 @@ class SessionService:
                 rotated_refresh_value = secrets.token_urlsafe(64)
                 rotated_refresh_record = RefreshToken(
                     user_id=user.id,
-                    token=rotated_refresh_value,
+                    token_hash=token_fingerprint(rotated_refresh_value),
                     expires_at=datetime.utcnow() + timedelta(days=7),
                     is_valid=True,
                 )
@@ -166,7 +167,7 @@ class SessionService:
                 db.add(
                     SessionToken(
                         user_id=user.id,
-                        access_token=new_access_token,
+                        access_token_hash=token_fingerprint(new_access_token),
                         refresh_token_id=rotated_refresh_record.id,
                         device_id=device_id or "unknown",
                         is_active=True,
@@ -197,7 +198,7 @@ class SessionService:
     def logout(db: Session, access_token: str) -> bool:
         """Logout: invalidate session"""
         try:
-            session = db.query(SessionToken).filter_by(access_token=access_token).first()
+            session = db.query(SessionToken).filter_by(access_token_hash=token_fingerprint(access_token)).first()
             if session:
                 session.is_active = False
                 if session.refresh_token_id:
@@ -266,7 +267,7 @@ class SessionService:
         """Verify if access token is valid"""
         try:
             session = db.query(SessionToken).filter_by(
-                access_token=access_token,
+                access_token_hash=token_fingerprint(access_token),
                 is_active=True
             ).first()
             
