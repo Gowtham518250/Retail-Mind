@@ -237,6 +237,7 @@ jobs:
           pytest -q tests/test_query_safety_cross_shop_isolation.py
           pytest -q tests/test_otp_security.py
           pytest -q tests/test_cashfree_webhook_idempotency.py
+          pytest -q tests/test_platform_admin_observability.py
           pytest -q tests/test_query_top_selling_quantity.py
           pytest -q tests/test_support_chat_contract.py
           pytest -q tests/test_support_chat_retrieval.py
