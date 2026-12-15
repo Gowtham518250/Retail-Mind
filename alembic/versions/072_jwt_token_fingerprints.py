@@ -58,6 +58,10 @@ def _migrate_token_column(table_name: str, raw_column: str, digest_column: str) 
     if remaining:
         raise RuntimeError(f"{table_name}.{digest_column} backfill is incomplete.")
 
+    # Clear every remaining raw credential too. This covers interrupted or
+    # manually partially backfilled environments where a digest already exists.
+    bind.execute(table.update().where(table.c[raw_column].is_not(None)).values({raw_column: None}))
+
     op.alter_column(
         table_name, raw_column,
         existing_type=sa.String(length=500),
@@ -68,9 +72,24 @@ def _migrate_token_column(table_name: str, raw_column: str, digest_column: str) 
         existing_type=sa.String(length=64),
         nullable=False,
     )
-    op.create_unique_constraint(
-        f"uq_{table_name}_{digest_column}", table_name, [digest_column]
+
+    # A previous staged attempt may already have created the uniqueness
+    # constraint/index. Avoid a duplicate DDL failure while keeping the digest
+    # unique in all supported starting states.
+    inspector = sa.inspect(bind)
+    unique_column_sets = {
+        tuple(item.get("column_names") or [])
+        for item in inspector.get_unique_constraints(table_name)
+    }
+    unique_column_sets.update(
+        tuple(item.get("column_names") or [])
+        for item in inspector.get_indexes(table_name)
+        if item.get("unique")
     )
+    if (digest_column,) not in unique_column_sets:
+        op.create_unique_constraint(
+            f"uq_{table_name}_{digest_column}", table_name, [digest_column]
+        )
 
 
 def upgrade() -> None:
