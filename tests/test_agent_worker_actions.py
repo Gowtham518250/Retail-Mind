@@ -189,7 +189,6 @@ def test_persistent_worker_draft_execution_passes_pin_to_confirmation(monkeypatc
     monkeypatch.setattr(drafts_module, "serialize_draft", lambda *_a, **_k: {"draft_id":"draft-1","status":"executed"})
     monkeypatch.setattr(drafts_module, "_expire_if_needed", lambda *_a: False)
     monkeypatch.setattr(drafts_module, "_record_draft_audit", lambda *_a, **_k: None)
-    monkeypatch.setattr(drafts_module, "confirm_agent_action", fake_confirm, raising=False)
     import agentic.service as service_module
     monkeypatch.setattr(service_module, "confirm_agent_action", fake_confirm)
 
