@@ -704,7 +704,7 @@ def _create_worker_draft(db: Session, shop_id: int, args: dict) -> dict:
     ]
     return _draft(
         "CREATE_WORKER", "New worker", fields,
-        note="A worker is created only after owner confirmation. Set the attendance PIN later in Worker Management.",
+        note="A worker is created only after owner confirmation with a separate 4-digit attendance PIN. Do not enter the PIN in chat or draft fields.",
     )
 
 
