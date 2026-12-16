@@ -12,10 +12,16 @@ from pathlib import Path
 # .ebextensions option, which forces a CloudFormation configuration update.
 if Path("/opt/elasticbeanstalk").exists():
     os.environ.setdefault("TRUSTED_PROXY_HOPS", "1")
+    # Do not use per-worker in-memory security counters in the production
+    # Elastic Beanstalk deployment. An explicit SSM value may override this.
+    os.environ.setdefault("REQUIRE_DISTRIBUTED_RATE_LIMITING", "true")
 
 from aws_runtime_config import load_aws_runtime_parameters
 
 load_aws_runtime_parameters()
+# Production must never expose diagnostic routers, even if an environment
+# variable or SSM parameter was accidentally set to true.
+os.environ["ENABLE_DEBUG_ROUTES"] = "false"
 os.environ["RETAIL_MIND_BOOTSTRAP_COMPLETE"] = "1"
 
 from production_boot import _patch_routes, _start_attendance_auto_checkout  # noqa: E402
