@@ -118,7 +118,19 @@ def test_untracked_legacy_jwt_is_upgraded_once_then_replay_is_rejected(monkeypat
 
 
 def test_customer_role_cannot_use_shop_refresh_rotation():
-    token = create_refresh_token(123, "CUSTOMER")
+    import jwt
+
+    token = jwt.encode(
+        {
+            "sub": "123",
+            "role": "CUSTOMER",
+            "type": "refresh",
+            "jti": "customer-refresh-test",
+            "exp": datetime.now(timezone.utc) + timedelta(days=7),
+        },
+        SECRET_KEY,
+        algorithm=ALGORITHM,
+    )
     with pytest.raises(HTTPException) as error:
         rotate_jwt_refresh_token(None, token)
     assert error.value.status_code == 401
