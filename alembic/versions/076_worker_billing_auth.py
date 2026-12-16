@@ -66,7 +66,7 @@ def upgrade():
                 nullable=False,
             ),
             sa.Column("token_hash", sa.String(length=64), nullable=False, unique=True),
-            sa.Column("offline_attribution_hash", sa.String(length=64), nullable=True, unique=True),
+            sa.Column("offline_attribution_hash", sa.String(length=64), nullable=True),
             sa.Column("offline_attribution_expires_at", sa.DateTime(), nullable=True),
             sa.Column("device_id", sa.String(length=100), nullable=True),
             sa.Column("expires_at", sa.DateTime(), nullable=False),
