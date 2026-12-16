@@ -62,15 +62,6 @@ def test_purchase_cost_helpers_reject_invalid_line_discount():
         })
 
 
-def test_purchase_cost_helpers_reject_invalid_line_discount():
-    import pytest
-    from fastapi import HTTPException
-    from purchase_orders import _net_purchase_unit_cost
-
-    with pytest.raises(HTTPException):
-        _net_purchase_unit_cost("10", "101", "10")
-
-
 def test_reviewed_purchase_invoice_contract_accepts_owner_corrections():
     from retail_enhancements import PurchaseInvoiceConfirmRequest
 
