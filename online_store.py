@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo
 from decimal import Decimal
 from uuid import uuid4
 
-from datetime_utils import is_after_utc, is_before_utc
+from datetime_utils import is_after_utc, is_before_utc, utc_now_naive
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Header
 from pydantic import BaseModel, Field, field_validator
@@ -103,7 +103,7 @@ def _decrypt_delivery_otp(ciphertext: Optional[str]) -> Optional[str]:
 def get_active_discount(db: Session, shop_id: int, category: str) -> float:
     try:
         from models import FlashSale
-        now = datetime.utcnow()
+        now = utc_now_naive()
         active = db.query(FlashSale).filter(
             FlashSale.user_id == shop_id,
             FlashSale.category == category,
@@ -128,7 +128,7 @@ def get_active_discounts(
 
     try:
         from models import FlashSale
-        now = datetime.utcnow()
+        now = utc_now_naive()
         rows = db.query(FlashSale).filter(
             FlashSale.user_id == shop_id,
             FlashSale.category.in_(clean_categories),
@@ -295,7 +295,7 @@ def _cleanup_online_order_financials(
             amount=float(received_amount),
             reference_id=invoice_numbers[0] if invoice_numbers else f"ONL-{order.id}-PAYMENT",
             description=f"Refund required for cancelled online order #{order.id}",
-            tx_date=getattr(order, "payment_confirmed_at", None) or datetime.utcnow(),
+            tx_date=getattr(order, "payment_confirmed_at", None) or utc_now_naive(),
         ))
     if received_amount > Decimal("0"):
         order.payment_status = "REFUND_REQUIRED"
@@ -1012,7 +1012,7 @@ def request_customer_password_reset_otp(
         return generic_response
 
     # The customer row lock serializes parallel requests for this account.
-    now = datetime.utcnow()
+    now = utc_now_naive()
     recent_otp_count = db.query(CustomerPasswordResetOtp).filter(
         CustomerPasswordResetOtp.customer_id == user.id,
         CustomerPasswordResetOtp.created_at >= now - timedelta(minutes=10),
@@ -1031,7 +1031,7 @@ def request_customer_password_reset_otp(
     challenge = CustomerPasswordResetOtp(
         customer_id=user.id,
         otp_hash=_customer_reset_token_hash(otp),
-        otp_expires_at=datetime.utcnow() + timedelta(minutes=10),
+        otp_expires_at=utc_now_naive() + timedelta(minutes=10),
         otp_attempts=0,
         verified_at=None,
         reset_token_hash=None,
@@ -1091,7 +1091,7 @@ def verify_customer_password_reset_otp(
     challenge = db.query(CustomerPasswordResetOtp).filter(
         CustomerPasswordResetOtp.customer_id == user.id,
         CustomerPasswordResetOtp.used == False,
-        CustomerPasswordResetOtp.otp_expires_at > datetime.utcnow(),
+        CustomerPasswordResetOtp.otp_expires_at > utc_now_naive(),
     ).order_by(CustomerPasswordResetOtp.id.desc()).with_for_update().first()
 
     if not challenge:
@@ -1120,8 +1120,8 @@ def verify_customer_password_reset_otp(
 
     reset_token = secrets.token_urlsafe(48)
     challenge.reset_token_hash = _customer_reset_token_hash(reset_token)
-    challenge.reset_token_expires_at = datetime.utcnow() + timedelta(minutes=10)
-    challenge.verified_at = datetime.utcnow()
+    challenge.reset_token_expires_at = utc_now_naive() + timedelta(minutes=10)
+    challenge.verified_at = utc_now_naive()
     challenge.otp_attempts = challenge.otp_attempts
     db.commit()
 
@@ -1145,7 +1145,7 @@ def reset_customer_password(
         CustomerPasswordResetOtp.reset_token_hash == token_hash,
         CustomerPasswordResetOtp.used == False,
         CustomerPasswordResetOtp.verified_at.isnot(None),
-        CustomerPasswordResetOtp.reset_token_expires_at > datetime.utcnow(),
+        CustomerPasswordResetOtp.reset_token_expires_at > utc_now_naive(),
     ).with_for_update().first()
 
     if not challenge:
@@ -2645,7 +2645,7 @@ def track_order(
                 OnlineOrderDeliveryOtp.order_id == order.id,
                 OnlineOrderDeliveryOtp.customer_id == uid,
                 OnlineOrderDeliveryOtp.used == False,
-                OnlineOrderDeliveryOtp.otp_expires_at > datetime.utcnow(),
+                OnlineOrderDeliveryOtp.otp_expires_at > utc_now_naive(),
             )
             .order_by(OnlineOrderDeliveryOtp.id.desc())
             .first()
@@ -2714,7 +2714,7 @@ def guest_track_order(
         .filter(
             OnlineOrderDeliveryOtp.order_id == order.id,
             OnlineOrderDeliveryOtp.used == False,
-            OnlineOrderDeliveryOtp.otp_expires_at > datetime.utcnow(),
+            OnlineOrderDeliveryOtp.otp_expires_at > utc_now_naive(),
         )
         .order_by(OnlineOrderDeliveryOtp.id.desc())
         .first()
@@ -3020,7 +3020,7 @@ def match_online_order_payment_from_notification(
     order.payment_confirmation_source = "OWNER_DEVICE_NOTIFICATION_MATCH"
     order.payment_reference = reference
     order.payment_detection_key = detection_key
-    order.payment_confirmed_at = datetime.utcnow()
+    order.payment_confirmed_at = utc_now_naive()
 
     order_payment_event = append_sync_event(db, {
         "event_id": str(uuid4()),
@@ -3286,7 +3286,7 @@ def request_order_delivery_otp(
         or customer_email.startswith("guest_")
     )
 
-    now = datetime.utcnow()
+    now = utc_now_naive()
     latest = db.query(OnlineOrderDeliveryOtp).filter(
         OnlineOrderDeliveryOtp.order_id == order.id,
         OnlineOrderDeliveryOtp.customer_id == customer.id,
@@ -3502,7 +3502,7 @@ def update_order_status(
                 Payment.idempotency_key == payment_key,
             ).first()
             if existing_payment is None:
-                payment_date = order.payment_confirmed_at or datetime.utcnow()
+                payment_date = order.payment_confirmed_at or utc_now_naive()
                 db.add(Payment(
                     invoice_id=invoice.id,
                     payment_method=PaymentMethod.ONLINE,
@@ -3548,7 +3548,7 @@ def update_order_status(
             OnlineOrderDeliveryOtp.order_id == order.id,
             OnlineOrderDeliveryOtp.customer_id == order.customer_id,
             OnlineOrderDeliveryOtp.used == False,
-            OnlineOrderDeliveryOtp.otp_expires_at > datetime.utcnow(),
+            OnlineOrderDeliveryOtp.otp_expires_at > utc_now_naive(),
         ).order_by(OnlineOrderDeliveryOtp.id.desc()).with_for_update().first()
 
         if not challenge:
@@ -3586,7 +3586,7 @@ def update_order_status(
 
         # Consume the challenge in the same transaction as the delivery update.
         challenge.used = True
-        challenge.verified_at = datetime.utcnow()
+        challenge.verified_at = utc_now_naive()
 
         # Delivery OTP verifies fulfilment, not a UPI transfer. COD is
         # settled at hand-off; UPI is settled by the notification matcher.
@@ -3597,7 +3597,7 @@ def update_order_status(
         ).first()
         if (order.payment_method or "COD").upper() == "COD":
             order.payment_status = "PAID"
-            order.payment_confirmed_at = datetime.utcnow()
+            order.payment_confirmed_at = utc_now_naive()
             
     # Delivery is the accounting settlement point for online orders.
     # Reconcile the canonical sale/invoice records here as well as at ACCEPT so
@@ -3725,7 +3725,7 @@ def update_order_status(
                             reference_id=f"ONL-{order.id}-COD",
                             idempotency_key=cod_payment_key,
                             source="ONLINE_ORDER_COD_DELIVERY",
-                            timestamp=(order.payment_confirmed_at or datetime.utcnow()).isoformat(),
+                            timestamp=(order.payment_confirmed_at or utc_now_naive()).isoformat(),
                             notes=f"Cash collected at delivery for online order #{order.id}",
                         ),
                         db=db,
