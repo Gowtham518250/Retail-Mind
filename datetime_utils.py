@@ -8,6 +8,11 @@ from datetime import datetime, timezone
 from typing import Optional
 
 
+def utc_now_naive() -> datetime:
+    """Return current UTC time as naive UTC for legacy DB DateTime columns."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
 def as_utc_aware(value: Optional[datetime]) -> Optional[datetime]:
     """Return a datetime normalized to UTC with timezone information.
 
