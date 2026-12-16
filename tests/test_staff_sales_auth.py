@@ -131,7 +131,7 @@ def test_invoice_attribution_marks_only_server_verified_workers():
     assert 'seller_attribution_source=(' in manual
     assert 'seller_attribution_source=(' in offline
     assert '"AUTHENTICATED_WORKER" if current_user.get("worker_id") else "OWNER"' in manual
-    assert '"AUTHENTICATED_WORKER" if current_user.get("worker_id") else "OWNER"' in offline
+    assert '"AUTHENTICATED_WORKER" if seller_worker_id else "OWNER"' in offline
     assert 'sold_by_worker_id=seller_worker_id' in offline
     assert 'sold_by_worker_id=current_user.get("worker_id")' not in offline
 
@@ -174,7 +174,7 @@ def test_billing_actor_accepts_only_owner_or_registered_cashier_session():
     assert "WorkerBillingSession.revoked_at.is_(None)" in validator
     assert "WorkerBillingSession.expires_at > now" in validator
     assert "worker.billing_auth_version" in validator
-    assert "worker.shopkeeper_id == shop_id" in validator
+    assert "Worker.shopkeeper_id == shop_id" in validator
 
 
 def test_worker_public_payload_never_exposes_pin_or_salary():
