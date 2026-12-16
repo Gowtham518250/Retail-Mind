@@ -8,6 +8,7 @@ import os
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
+from datetime_utils import utc_now_naive
 from decimal import Decimal
 from typing import Any
 
@@ -140,7 +141,7 @@ def _detect_continuation_intent(
         return None
     created = last.get("created_at")
     if isinstance(created, datetime):
-        now = datetime.now(created.tzinfo) if created.tzinfo else datetime.utcnow()
+        now = datetime.now(created.tzinfo) if created.tzinfo else utc_now_naive()
         if now - created > _CONTINUATION_MAX_AGE:
             return None
     return intent
