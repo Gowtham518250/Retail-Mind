@@ -12,6 +12,7 @@ import json
 import base64
 import os
 from datetime import datetime
+from datetime_utils import utc_now_naive
 from fastapi.responses import FileResponse, Response
 
 from db import get_db
@@ -539,7 +540,7 @@ def upload_logo(
         profile.logo_file_path = None
         profile.logo_version = int(getattr(profile, "logo_version", 0) or 0) + 1
         profile.logo_url = f"/api/shop/logo/{profile.shop_id}?v={profile.logo_version}"
-        profile.updated_at = datetime.utcnow()
+        profile.updated_at = utc_now_naive()
 
         try:
             db.commit()
