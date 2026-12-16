@@ -23,6 +23,13 @@ new_testing.py
 test_*.py
 *_test.py
 *_probe.py
+debug_*.py
+!debug_routes.py
+grep_*.py
+print_*.py
+scratch_*.py
+*_inspect.py
+*_dump.py
 
 # Local scratch, migration, and simulation scripts (not runtime dependencies)
 fix_*.py
