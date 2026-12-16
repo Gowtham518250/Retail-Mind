@@ -610,6 +610,9 @@ class Invoice(Base):
     # Owner-created invoices remain unattributed unless an audited manager flow
     # explicitly assigns a seller.
     sold_by_worker_id = Column(Integer, ForeignKey("workers.id", ondelete="SET NULL"), nullable=True, index=True)
+    # AUTHENTICATED_WORKER is only written by a validated cashier session.
+    # Legacy seller IDs without this marker are unverified historical data.
+    seller_attribution_source = Column(String(32), nullable=True)
     notes = Column(Text)
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
