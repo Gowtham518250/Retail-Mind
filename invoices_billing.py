@@ -2735,6 +2735,7 @@ def delete_invoice(
     db: Session = Depends(get_db),
     current_user: dict = Depends(owner_only),
 ):
+    """Void an unpaid invoice while retaining the permanent financial record."""
     shop_id = resolve_shop_id(current_user)
     invoice = db.query(Invoice).filter(
         Invoice.id == invoice_id,
@@ -2743,12 +2744,21 @@ def delete_invoice(
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice not found")
 
-    # Online-order stock was deducted at checkout, not invoice creation.
-    # Order cancellation/rejection owns the complete stock/payment reversal.
+    current_status = getattr(invoice.status, "value", invoice.status)
+    if str(current_status).upper() == "CANCELLED":
+        return {
+            "message": "Invoice is already voided.",
+            "status": "CANCELLED",
+            "already_voided": True,
+            "stock_restored": 0,
+            "financial_history_retained": True,
+        }
+
+    # Online-order stock/payment reversals belong to the order cancellation flow.
     if str(invoice.source or "").upper() == "ONLINE_ORDER":
         raise HTTPException(
             status_code=409,
-            detail="Online-order invoices cannot be deleted independently. Cancel or reject the linked order so stock and payment records are reversed together.",
+            detail="Online-order invoices cannot be voided independently. Cancel or reject the linked order so stock and payment records are reversed together.",
         )
 
     recorded_payment = db.query(Payment.id).filter(
@@ -2757,11 +2767,18 @@ def delete_invoice(
     if recorded_payment or Decimal(str(invoice.paid_amount or 0)) > Decimal("0.00"):
         raise HTTPException(
             status_code=409,
-            detail="This invoice has recorded payments. Reverse or reconcile those payments before deleting the invoice.",
+            detail="This invoice has recorded payments. Reverse or reconcile those payments before voiding the invoice.",
         )
 
-    # Restore only stock supported by a persisted outbound movement.
-    # Every restoration writes the matching inbound movement in this transaction.
+    old_values = {
+        "status": str(current_status),
+        "total_amount": float(invoice.total_amount or 0),
+        "paid_amount": float(invoice.paid_amount or 0),
+        "invoice_number": invoice.invoice_number,
+    }
+
+    # Restore only quantities backed by persisted outbound movements.
+    # Each stock reversal has a stable key, so retrying a void cannot double-add stock.
     outbound_movements = (
         db.query(StockMovement)
         .join(Product, Product.id == StockMovement.product_id)
@@ -2785,7 +2802,7 @@ def delete_invoice(
         if product is None:
             continue
 
-        reversal_key = f"invoice-delete:{shop_id}:{invoice.id}:{movement.id}"
+        reversal_key = f"invoice-void:{shop_id}:{invoice.id}:{movement.id}"
         already_reversed = db.query(StockMovement.id).filter(
             StockMovement.idempotency_key == reversal_key
         ).first()
@@ -2799,7 +2816,7 @@ def delete_invoice(
             product_id=product.id,
             movement_type="IN",
             quantity=quantity,
-            reason="Invoice deletion stock reversal",
+            reason="Voided invoice stock reversal",
             reference_id=invoice.invoice_number,
             idempotency_key=reversal_key,
         ))
@@ -2810,52 +2827,75 @@ def delete_invoice(
             "current_stock": float(product.current_stock),
         })
 
-    # Payment rows are protected above. Remove the linked sale-loss adjustment
-    # and journal entries so deleted unpaid invoices do not leave stale expenses.
-    db.query(ShopExpense).filter(
-        ShopExpense.shop_id == shop_id,
-        ShopExpense.category == "SALE_LOSS",
-        ShopExpense.reference_id == invoice.invoice_number,
-    ).delete(synchronize_session=False)
-    db.query(UniversalTransaction).filter(
-        UniversalTransaction.shop_id == shop_id,
-        UniversalTransaction.reference_id == invoice.invoice_number,
-    ).delete(synchronize_session=False)
+    # Do not delete invoices, line items, stock movements, expenses, or journal rows.
+    # The status and void metadata preserve the business history for audit/export.
+    now = datetime.utcnow()
+    invoice.status = InvoiceStatus.CANCELLED
+    invoice.voided_at = now
+    invoice.voided_by_user_id = shop_id
+    invoice.void_reason = "Voided by shop owner; unpaid invoice"
+    invoice.updated_at = now
 
-    deleted_event = {
+    void_event = {
         "event_id": str(uuid.uuid4()),
-        "type": "invoice.deleted",
+        "type": "invoice.updated",
         "shop_id": shop_id,
         "invoice_id": invoice.id,
         "invoice_number": invoice.invoice_number,
+        "status": "CANCELLED",
+        "change": "invoice_voided",
+        "voided_at": now.isoformat() + "Z",
+        "financial_history_retained": True,
     }
-    inv_changed_event = (
+    inventory_event = (
         {
             "event_id": str(uuid.uuid4()),
             "type": "inventory.changed",
             "shop_id": shop_id,
-            "reference_type": "INVOICE_DELETED",
+            "reference_type": "INVOICE_VOIDED",
             "reference_id": str(invoice.id),
             "changes": restored_changes,
         }
         if restored_changes
         else None
     )
+
     try:
-        db.delete(invoice)
-        append_sync_event(db, deleted_event)
-        if inv_changed_event is not None:
-            append_sync_event(db, inv_changed_event)
+        append_sync_event(db, void_event)
+        if inventory_event is not None:
+            append_sync_event(db, inventory_event)
         db.commit()
     except Exception:
         db.rollback()
-        logger.exception("Failed to delete invoice")
-        raise HTTPException(status_code=500, detail="Failed to delete invoice. Please try again.")
+        logger.exception("Failed to void invoice")
+        raise HTTPException(status_code=500, detail="Invoice void failed. Please retry.")
 
-    publish_realtime_event(deleted_event)
-    if inv_changed_event is not None:
-        publish_realtime_event(inv_changed_event)
+    # Audit is independent and best-effort after the financial transaction commits.
+    AuditService.log_action(
+        db=db,
+        user_id=shop_id,
+        action=AuditAction.UPDATE,
+        table_name="invoices",
+        record_id=invoice.id,
+        old_values=old_values,
+        new_values={
+            "status": "CANCELLED",
+            "voided_at": now.isoformat() + "Z",
+            "voided_by_user_id": shop_id,
+            "void_reason": invoice.void_reason,
+            "stock_restored": restored_changes,
+            "financial_history_retained": True,
+        },
+        description=f"Invoice {invoice.invoice_number} voided; original financial records retained.",
+    )
+
+    publish_realtime_event(void_event)
+    if inventory_event is not None:
+        publish_realtime_event(inventory_event)
     return {
-        "message": "Invoice deleted securely.",
+        "message": "Invoice voided. Original invoice and financial history were retained.",
+        "status": "CANCELLED",
+        "already_voided": False,
         "stock_restored": len(restored_changes),
+        "financial_history_retained": True,
     }
