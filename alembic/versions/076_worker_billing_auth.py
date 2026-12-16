@@ -53,6 +53,7 @@ def upgrade():
                 nullable=False,
             ),
             sa.Column("token_hash", sa.String(length=64), nullable=False, unique=True),
+            sa.Column("device_id", sa.String(length=100), nullable=True),
             sa.Column("expires_at", sa.DateTime(), nullable=False),
             sa.Column("revoked_at", sa.DateTime(), nullable=True),
             sa.Column("created_at", sa.DateTime(), nullable=False, server_default=sa.func.now()),
