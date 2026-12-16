@@ -1,0 +1,212 @@
+"""Security and contract regressions for individual staff billing sessions."""
+
+from inspect import getsource, signature
+from pathlib import Path
+
+import pytest
+from fastapi import HTTPException
+from pydantic import ValidationError
+
+from invoices_billing import (
+    InvoiceSyncCreate,
+    create_invoice,
+    create_invoice_payment,
+    create_verified_payment_intent,
+    get_next_bill_number,
+    sync_offline_invoice,
+    update_invoice_payment,
+)
+from models import Worker, WorkerBillingSession
+from security import _validated_access_user_id
+from staff_sales import (
+    WORKER_BILLING_SESSION_HOURS,
+    WORKER_BILLING_TOKEN_TYPE,
+    WorkerBillingLoginRequest,
+    WorkerBillingPinUpdate,
+    _worker_public,
+    get_billing_actor,
+    get_staff_sales_leaderboard,
+    resolve_billing_worker_token,
+    set_worker_billing_pin,
+    disable_worker_billing_pin,
+    deactivate_staff_sales_worker,
+)
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def read_source(path: str) -> str:
+    return (ROOT / path).read_text(encoding="utf-8")
+
+
+def _route_dependency(function, parameter: str):
+    item = signature(function).parameters[parameter].default
+    return getattr(item, "dependency", None)
+
+
+def test_worker_billing_credentials_are_separate_from_attendance_pin():
+    worker_columns = set(Worker.__table__.columns.keys())
+    assert "pin" in worker_columns
+    assert "billing_pin_hash" in worker_columns
+    assert "billing_auth_version" in worker_columns
+    assert "billing_pin_failed_attempts" in worker_columns
+    assert "billing_pin_locked_until" in worker_columns
+
+
+def test_worker_billing_session_is_persisted_and_revocable():
+    columns = set(WorkerBillingSession.__table__.columns.keys())
+    assert {
+        "worker_id",
+        "shop_id",
+        "token_hash",
+        "device_id",
+        "expires_at",
+        "revoked_at",
+        "created_at",
+        "last_seen_at",
+    } <= columns
+    assert WORKER_BILLING_SESSION_HOURS == 8
+    assert WORKER_BILLING_TOKEN_TYPE == "billing_worker_access"
+
+
+def test_billing_pin_requires_six_to_eight_digits():
+    assert WorkerBillingLoginRequest(worker_id=1, pin="123456")
+    assert WorkerBillingPinUpdate(pin="12345678")
+    for bad_pin in ("1234", "12345", "123456789", "12ab56"):
+        with pytest.raises(ValidationError):
+            WorkerBillingLoginRequest(worker_id=1, pin=bad_pin)
+
+
+def test_custom_cashier_token_is_not_a_general_api_access_token():
+    with pytest.raises(HTTPException) as exc:
+        _validated_access_user_id({
+            "sub": "1",
+            "role": "BILLING_WORKER",
+            "type": WORKER_BILLING_TOKEN_TYPE,
+        })
+    assert exc.value.status_code == 401
+
+
+def test_billing_actor_accepts_only_owner_or_registered_cashier_session():
+    source = getsource(get_billing_actor)
+    validator = getsource(resolve_billing_worker_token)
+    assert "get_current_user_dict(credentials, db)" in source
+    assert 'current_user.get("role") != "OWNER"' in source
+    assert "WorkerBillingSession.token_hash == token_fingerprint(token)" in validator
+    assert "WorkerBillingSession.revoked_at.is_(None)" in validator
+    assert "WorkerBillingSession.expires_at > now" in validator
+    assert "worker.billing_auth_version" in validator
+    assert "worker.shopkeeper_id == shop_id" in validator
+
+
+def test_worker_public_payload_never_exposes_pin_or_salary():
+    payload = _worker_public(type("WorkerStub", (), {
+        "id": 1,
+        "name": "Cashier",
+        "position": "Staff",
+        "status": "active",
+        "billing_pin_hash": "do-not-return",
+        "pin": "legacy-pin",
+        "salary": 10000,
+    })())
+    assert set(payload) == {"id", "name", "position", "status"}
+    assert "pin" not in payload
+    assert "billing_pin_hash" not in payload
+    assert "salary" not in payload
+
+
+def test_owner_controls_set_reset_disable_and_revoke_worker_billing_sessions():
+    assert _route_dependency(set_worker_billing_pin, "current_user") is not None
+    assert _route_dependency(disable_worker_billing_pin, "current_user") is not None
+    set_source = getsource(set_worker_billing_pin)
+    disable_source = getsource(disable_worker_billing_pin)
+    deactivate_source = getsource(deactivate_staff_sales_worker)
+    assert "hash_password(data.pin)" in set_source
+    assert "billing_auth_version" in set_source
+    assert "WorkerBillingSession" in set_source
+    assert "revoked_at" in set_source
+    assert "billing_pin_hash = None" in disable_source
+    assert "WorkerBillingSession" in disable_source
+    assert 'worker.status = "inactive"' in deactivate_source
+    assert "billing_pin_hash = None" in deactivate_source
+    assert "WorkerBillingSession" in deactivate_source
+
+
+def test_invoice_write_routes_accept_restricted_billing_actor():
+    for function in (
+        sync_offline_invoice,
+        get_next_bill_number,
+        create_invoice,
+        create_verified_payment_intent,
+        create_invoice_payment,
+        update_invoice_payment,
+    ):
+        assert _route_dependency(function, "current_user").__name__ == "get_billing_actor"
+
+
+def test_clients_cannot_submit_seller_identity():
+    fields = getattr(InvoiceSyncCreate, "model_fields", None) or InvoiceSyncCreate.__fields__
+    assert "sold_by_worker_id" not in fields
+    manual = getsource(create_invoice)
+    offline = getsource(sync_offline_invoice)
+    assert 'sold_by_worker_id=seller_worker_id' in manual
+    assert 'seller_worker_id = current_user.get("worker_id")' in manual
+    assert 'sold_by_worker_id=current_user.get("worker_id")' in offline
+    assert "data.sold_by_worker_id" not in manual
+    assert "data.sold_by_worker_id" not in offline
+
+
+def test_staff_catalog_is_shop_scoped_and_does_not_disclose_cost_or_customer_email():
+    source = read_source("staff_sales.py")
+    product_route = source.split('@router.get("/catalog/products")', 1)[1].split('@router.get("/catalog/customers")', 1)[0]
+    customer_route = source.split('@router.get("/catalog/customers")', 1)[1].split('@router.get("/leaderboard")', 1)[0]
+    assert "Product.user_id == shop_id" in product_route
+    assert "Product.is_active.is_(True)" in product_route
+    assert "purchase_price" not in product_route
+    assert "Customer.user_id == shop_id" in customer_route
+    assert "Customer.is_active.is_(True)" in customer_route
+    assert '"email":' not in customer_route
+
+
+def test_leaderboard_is_owner_only_and_excludes_cancelled_or_draft_invoices():
+    assert _route_dependency(get_staff_sales_leaderboard, "current_user") is not None
+    source = getsource(get_staff_sales_leaderboard)
+    assert "InvoiceStatus.CANCELLED" in source
+    assert "InvoiceStatus.DRAFT" in source
+    assert "recognized_invoice_filters()" in source
+    assert "items_sold" in source
+    assert "total_sales" in source
+
+
+def test_attendance_worker_delete_preserves_historical_identity():
+    attendance_source = read_source("attendance.py")
+    delete = attendance_source.split('@router.delete("/workers/{worker_id}")', 1)[1].split("# ==================== PYDANTIC MODELS", 1)[0]
+    assert 'worker.status = "inactive"' in delete
+    assert "db.delete(worker)" not in delete
+    assert "WorkerBillingSession" in delete
+    assert "billing_auth_version" in delete
+
+
+def test_subscription_middleware_validates_cashier_session_before_mutations():
+    source = read_source("app.py")
+    assert "is_billing_worker_session" in source
+    assert "resolve_billing_worker_token(db, token, payload)" in source
+    assert "/api/staff-sales/logout" in source
+
+
+def test_worker_billing_migration_is_forward_only_and_linked_to_current_head():
+    migration = read_source("alembic/versions/076_worker_billing_auth.py")
+    assert 'revision = "076_worker_billing_auth"' in migration
+    assert 'down_revision = "075_merge_transaction_integrity_heads"' in migration
+    for name in (
+        "billing_pin_hash",
+        "billing_auth_version",
+        "billing_pin_failed_attempts",
+        "billing_pin_locked_until",
+        "worker_billing_sessions",
+        "token_hash",
+        "device_id",
+        "revoked_at",
+    ):
+        assert name in migration
