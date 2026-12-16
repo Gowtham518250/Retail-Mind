@@ -10,6 +10,7 @@ Prevents duplicate sales, invoices, and stock deductions.
 import logging
 from functools import wraps
 from datetime import datetime, timedelta
+from datetime_utils import utc_now_naive
 from typing import Any, Dict, Callable
 import json
 import hashlib
@@ -54,7 +55,7 @@ class IdempotencyManager:
         cache_key = IdempotencyManager.get_cache_key(idempotency_key, operation_type)
         cached_data = {
             'response': response,
-            'timestamp': datetime.utcnow().isoformat(),
+            'timestamp': utc_now_naive().isoformat(),
             'ttl': IdempotencyManager.CACHE_EXPIRY
         }
         
@@ -218,7 +219,7 @@ class OfflineIdempotencyManager:
             invoice = db.query(Invoice).filter(Invoice.id == invoice_id).first()
             if invoice:
                 invoice.sync_status = 'SYNCED'
-                invoice.synced_at = datetime.utcnow()
+                invoice.synced_at = utc_now_naive()
                 db.commit()
                 return True
         except Exception as e:
@@ -362,9 +363,9 @@ async def sync_invoice_production_safe(
             paid_amount=payload.paid_amount,
             tax_amount=payload.tax or 0.0,
             payment_status=_determine_payment_status(payload.paid_amount, payload.total_amount),
-            invoice_date=datetime.utcnow(),
+            invoice_date=utc_now_naive(),
             shop_id=current_user.shop_id,
-            created_at=datetime.utcnow(),
+            created_at=utc_now_naive(),
         )
         
         db.add(invoice)
@@ -384,7 +385,7 @@ async def sync_invoice_production_safe(
                     quantity_change=-item.quantity,
                     reference_id=f"{invoice.offline_id}_{item.product_id}",
                     operation_type="SALE",
-                    created_at=datetime.utcnow()
+                    created_at=utc_now_naive()
                 )
                 db.add(stock_log)
                 
