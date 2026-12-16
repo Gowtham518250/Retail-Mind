@@ -599,6 +599,52 @@ def _scoped_payment_key(shop_id: int, raw_key: Optional[str]) -> Optional[str]:
     return f"p:{digest}"
 
 
+def _build_initial_invoice_payment(
+    *,
+    invoice: Invoice,
+    shop_id: int,
+    amount,
+    payment_method: Optional[str],
+    happened_at: Optional[datetime],
+    source: str,
+) -> Optional[Payment]:
+    """Persist owner-reported money received at invoice creation in the payment ledger.
+
+    This is deliberately not provider-verified. Only the signed webhook path may
+    set PROVIDER_VERIFIED; an offline/mobile declaration remains OWNER_RECORDED.
+    """
+    value = Decimal(str(amount or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if not value.is_finite() or value <= Decimal("0.00"):
+        return None
+
+    method_name = _normalize_invoice_payment_method(payment_method)
+    method = PaymentMethod.__members__.get(method_name, PaymentMethod.CASH)
+    stable_key = _scoped_payment_key(shop_id, f"initial-invoice:{invoice.id}")
+    fingerprint = {
+        "kind": "initial_invoice_receipt",
+        "shop_id": int(shop_id),
+        "invoice_id": int(invoice.id),
+        "amount": str(value),
+        "payment_method": method.value,
+        "source": source,
+    }
+    payload_hash = hashlib.sha256(
+        json.dumps(fingerprint, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return Payment(
+        invoice_id=invoice.id,
+        payment_method=method,
+        amount=value,
+        payment_date=happened_at or datetime.utcnow(),
+        reference_number=None,
+        notes=f"Initial owner-reported receipt when invoice was created ({source}).",
+        idempotency_key=stable_key,
+        idempotency_payload_hash=payload_hash,
+        source=source,
+        verification_status="OWNER_RECORDED",
+    )
+
+
 def _payment_request_fingerprint(data: PaymentWriteRequest, mode: str) -> str:
     payload = {
         "mode": mode,
@@ -642,6 +688,7 @@ def _apply_payment_write(
     shop_id: int,
     mode: str,
     commit_transaction: bool = True,
+    verified_provider: bool = False,
 ):
     """Record a payment; callers may join it to a larger atomic transaction."""
     if data.amount is None and data.paid_amount is None:
@@ -786,6 +833,8 @@ def _apply_payment_write(
         ),
         idempotency_key=idempotency_key,
         idempotency_payload_hash=payment_payload_hash if idempotency_key else None,
+        source="VERIFIED_PROVIDER_WEBHOOK" if verified_provider else "OWNER_REPORTED",
+        verification_status="PROVIDER_VERIFIED" if verified_provider else "OWNER_RECORDED",
     )
     db.add(payment)
 
@@ -1214,6 +1263,18 @@ def sync_offline_invoice(
         )
         db.add(invoice)
         db.flush()
+
+        # Every receipt declared at the counter must have a durable payment row.
+        # This stays OWNER_RECORDED until a provider callback independently verifies it.
+        if resolved_paid_amount > 0:
+            db.add(_build_initial_invoice_payment(
+                invoice=invoice,
+                shop_id=shop_id,
+                amount=resolved_paid_amount,
+                payment_method=data.payment_method,
+                happened_at=client_timestamp or invoice.created_at,
+                source="OFFLINE_SYNC",
+            ))
 
         inventory_changes = []
         sale_loss_total = Decimal("0.00")
@@ -1752,6 +1813,20 @@ def create_invoice(
     _normalize_new_invoice_payment_state(invoice)
     db.add(invoice)
     db.flush()
+
+    # Keep the initial cash/UPI/card receipt in the same atomic transaction
+    # as the invoice. Client-declared UPI remains owner-reported, not verified.
+    initial_payment = _build_initial_invoice_payment(
+        invoice=invoice,
+        shop_id=shop_id,
+        amount=data.paid_amount,
+        payment_method=data.payment_method,
+        happened_at=invoice.created_at,
+        source="AI_ASSISTANT" if ai_assistant_invoice else "MANUAL_ENTRY",
+    )
+    if initial_payment is not None:
+        db.add(initial_payment)
+
     sale_loss_total = Decimal("0.00")
 
     if prepared_line_items:
@@ -2143,6 +2218,7 @@ async def verified_payment_provider_webhook(
             shop_id=intent.shop_id,
             mode="delta",
             commit_transaction=False,
+            verified_provider=True,
         )
         if payment_result.get("duplicate"):
             # Do not let a transaction already used on another invoice settle this intent.
@@ -2432,7 +2508,9 @@ def get_invoice_payments(
                 "amount": float(p.amount),
                 "payment_date": p.payment_date,
                 "reference_number": p.reference_number,
-                "notes": p.notes
+                "notes": p.notes,
+                "source": p.source,
+                "verification_status": p.verification_status,
             }
             for p in payments
         ],
@@ -2555,6 +2633,11 @@ def _validate_invoice_update_status(value: str) -> str:
         raise HTTPException(
             status_code=422,
             detail="Payment-derived invoice statuses cannot be edited directly. Record a payment through the payment endpoint.",
+        )
+    if normalized_status == "CANCELLED":
+        raise HTTPException(
+            status_code=422,
+            detail="Invoices must be voided through the dedicated void flow so stock and audit history are preserved.",
         )
     return normalized_status
 
