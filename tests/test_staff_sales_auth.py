@@ -153,7 +153,9 @@ def test_invoice_model_has_explicit_seller_attribution_provenance():
     assert "seller_attribution_source" in Invoice.__table__.columns
     migration = read_source("alembic/versions/076_worker_billing_auth.py")
     assert "seller_attribution_source" in migration
-\n\ndef test_custom_cashier_token_is_not_a_general_api_access_token():
+
+
+def test_custom_cashier_token_is_not_a_general_api_access_token():
     with pytest.raises(HTTPException) as exc:
         _validated_access_user_id({
             "sub": "1",
