@@ -97,6 +97,7 @@ from inventory_reconciliation_service import router as inventory_reconcile_route
 from sales_restore_service import router as sales_restore_router
 from attendance import router as attendance_router
 from invoices_billing import router as invoices_router
+from staff_sales import router as staff_sales_router, resolve_billing_worker_token
 from legacy_bill_routes import router as legacy_bill_router
 from customers import router as customers_router, get_customers as customers_get_customers, CustomerResponse
 from shop_management import router as shop_management_router
@@ -154,12 +155,13 @@ api = FastAPI(
     openapi_url="/openapi.json" if _API_DOCS_ENABLED else None,
 )
 
-def _subscription_guard_shop_id(payload: dict, db=None) -> int | None:
-    """Resolve the subscription tenant for an OWNER or WORKER access token.
-
-    OWNER subjects are their own shop IDs. WORKER subjects are user_details IDs
-    and must resolve to their linked owner shop before entitlement checks.
-    """
+def _subscription_guard_shop_id(payload: dict, db=None, token: str | None = None) -> int | None:
+    """Resolve the subscription tenant for owner, legacy worker and cashier tokens."""
+    if payload.get("type") == "billing_worker_access":
+        if db is None or not token:
+            raise HTTPException(status_code=401, detail="Worker billing session cannot be verified.")
+        actor = resolve_billing_worker_token(db, token, payload)
+        return int(actor["shop_id"])
     if payload.get("type") not in (None, "access"):
         return None
     role = str(payload.get("role") or "").strip().upper()
@@ -212,9 +214,18 @@ async def subscription_feature_enforcement(request: Request, call_next):
     try:
         from security import decode_token
         from subscription_entitlements import get_shop_entitlements, require_shop_feature
-        payload = decode_token(authorization.split(" ", 1)[1].strip())
+        bearer_token = authorization.split(" ", 1)[1].strip()
+        payload = decode_token(bearer_token)
         payload_role = str(payload.get("role") or "").strip().upper()
-        if payload.get("type") not in (None, "access") or payload_role not in {"OWNER", "WORKER"}:
+        is_standard_shop_session = (
+            payload.get("type") in (None, "access")
+            and payload_role in {"OWNER", "WORKER"}
+        )
+        is_billing_worker_session = (
+            payload.get("type") == "billing_worker_access"
+            and payload_role == "BILLING_WORKER"
+        )
+        if not (is_standard_shop_session or is_billing_worker_session):
             return await call_next(request)
 
         def _verify_entitlement():
@@ -222,7 +233,7 @@ async def subscription_feature_enforcement(request: Request, call_next):
             db = next(db_generator)
             try:
                 # Resolve WORKER -> owning shop before looking up plan/trial state.
-                resolved_shop_id = _subscription_guard_shop_id(payload, db)
+                resolved_shop_id = _subscription_guard_shop_id(payload, db, bearer_token)
                 if resolved_shop_id is None:
                     return None
                 if resolved_shop_id <= 0:
@@ -659,6 +670,7 @@ api.include_router(inventory_reconcile_router, tags=["Inventory Reconciliation"]
 api.include_router(sales_restore_router, tags=["Sales Restoration"])
 api.include_router(attendance_router, tags=["Attendance Management"])
 api.include_router(invoices_router, tags=["Invoices & Billing"])
+api.include_router(staff_sales_router, tags=["Staff Sales & Worker Billing"])
 # Legacy temporary QR-bill URLs return 410 instead of reviving in-memory storage.
 api.include_router(legacy_bill_router, prefix="/bill", tags=["Retired Bill API"])
 api.include_router(customers_router, tags=["Customer Management"])
