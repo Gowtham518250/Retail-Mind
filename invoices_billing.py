@@ -348,6 +348,9 @@ class InvoiceResponse(BaseModel):
     invoice_date: date
     due_date: Optional[date] = None
     created_at: datetime
+    voided_at: Optional[datetime] = None
+    voided_by_user_id: Optional[int] = None
+    void_reason: Optional[str] = None
     line_items: List[InvoiceLineItemResponse] = []
 
     class Config:
@@ -1979,6 +1982,18 @@ def create_invoice(
                 "source": invoice.source,
             })
         ]
+        if initial_payment is not None:
+            invoice_events.append(append_sync_event(db, {
+                "event_id": str(uuid.uuid4()),
+                "type": "payment.updated",
+                "shop_id": shop_id,
+                "invoice_id": invoice.id,
+                "invoice_number": invoice.invoice_number,
+                "amount": float(initial_payment.amount),
+                "payment_method": getattr(initial_payment.payment_method, "value", initial_payment.payment_method),
+                "source": initial_payment.source,
+                "verification_status": initial_payment.verification_status,
+            }))
         if prepared_line_items:
             invoice_events.append(append_sync_event(db, {
                 "event_id": str(uuid.uuid4()),
@@ -2596,6 +2611,9 @@ def get_invoice(
         "invoice_date":   str(invoice.invoice_date),
         "due_date":       str(invoice.due_date) if invoice.due_date else None,
         "created_at":     invoice.created_at.isoformat(),
+        "voided_at": invoice.voided_at.isoformat() if invoice.voided_at else None,
+        "voided_by_user_id": invoice.voided_by_user_id,
+        "void_reason": invoice.void_reason,
         "line_items": [
             {
                 "product_id":   li.product_id,
