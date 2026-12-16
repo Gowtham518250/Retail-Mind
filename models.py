@@ -619,6 +619,11 @@ class Invoice(Base):
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
     branch_id = Column(Integer, ForeignKey("retail_branches.id", ondelete="SET NULL"), nullable=True, index=True)
+    # Voiding is a reversible business action: retain the invoice and its lines,
+    # payments, and stock movements as the permanent financial record.
+    voided_at = Column(DateTime, nullable=True)
+    voided_by_user_id = Column(Integer, nullable=True)
+    void_reason = Column(String(255), nullable=True)
     
     # 🔧 FIX: Added unique constraint on (user_id, offline_id) for idempotency
     __table_args__ = (
@@ -1128,6 +1133,11 @@ class DailyReport(Base):
     cash_collected = Column(Numeric(10, 2), default=0)
     upi_collected = Column(Numeric(10, 2), default=0)
     card_collected = Column(Numeric(10, 2), default=0)
+    transfer_collected = Column(Numeric(12, 2), nullable=False, default=0, server_default="0")
+    cheque_collected = Column(Numeric(12, 2), nullable=False, default=0, server_default="0")
+    credit_outstanding = Column(Numeric(12, 2), nullable=False, default=0, server_default="0")
+    unmatched_receipts = Column(Numeric(12, 2), nullable=False, default=0, server_default="0")
+    payment_ledger_overage = Column(Numeric(12, 2), nullable=False, default=0, server_default="0")
     
     whatsapp_sent = Column(Boolean, default=False)
     whatsapp_sent_at = Column(DateTime)
