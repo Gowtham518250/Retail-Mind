@@ -74,6 +74,7 @@ class ReportService:
         end_utc = local_end.astimezone(timezone.utc).replace(tzinfo=None)
         payments = db.query(Payment).join(Invoice, Payment.invoice_id == Invoice.id).filter(
             Invoice.user_id == user_id,
+            Invoice.status.notin_([InvoiceStatus.CANCELLED, InvoiceStatus.DRAFT]),
             Payment.payment_date >= start_utc,
             Payment.payment_date < end_utc,
         ).all()
