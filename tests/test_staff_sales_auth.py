@@ -218,9 +218,9 @@ def test_clients_cannot_submit_seller_identity():
     assert "sold_by_worker_id" not in fields
     manual = getsource(create_invoice)
     offline = getsource(sync_offline_invoice)
-    assert 'sold_by_worker_id=seller_worker_id' in manual
-    assert 'seller_worker_id = current_user.get("worker_id")' in manual
-    assert 'sold_by_worker_id=current_user.get("worker_id")' in offline
+    assert 'sold_by_worker_id=current_user.get("worker_id")' in manual
+    assert 'seller_worker_id = current_user.get("worker_id")' in offline
+    assert 'sold_by_worker_id=seller_worker_id' in offline
     assert "data.sold_by_worker_id" not in manual
     assert "data.sold_by_worker_id" not in offline
 
