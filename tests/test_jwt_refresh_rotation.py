@@ -117,6 +117,38 @@ def test_untracked_legacy_jwt_is_upgraded_once_then_replay_is_rejected(monkeypat
 
 
 
+
+def test_expired_jwt_refresh_never_falls_back_to_opaque_rotation(monkeypatch):
+    import jwt
+    from session_routes import RefreshRequest, refresh_token as refresh_endpoint
+    from session_service import SessionService
+
+    expired_token = jwt.encode(
+        {
+            "sub": "123",
+            "role": "OWNER",
+            "type": "refresh",
+            "jti": "expired-refresh-test",
+            "exp": datetime.now(timezone.utc) - timedelta(minutes=1),
+        },
+        SECRET_KEY,
+        algorithm=ALGORITHM,
+    )
+
+    def should_not_fall_back(*_args, **_kwargs):
+        pytest.fail("An expired JWT must never be treated as an opaque legacy token.")
+
+    monkeypatch.setattr(SessionService, "refresh_access_token", should_not_fall_back)
+    with pytest.raises(HTTPException) as error:
+        refresh_endpoint(
+            RefreshRequest(refresh_token=expired_token),
+            db=None,
+            _rl=None,
+        )
+    assert error.value.status_code == 401
+
+
+
 def test_customer_role_cannot_use_shop_refresh_rotation():
     import jwt
 
