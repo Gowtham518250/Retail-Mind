@@ -35,6 +35,7 @@ from models import (
     PaymentStatus, InvoiceStatus, OnlineOrder, ShopProfile, VerifiedPaymentIntent
 )
 from security import owner_only, worker_or_owner, sanitize_input, resolve_shop_id
+from staff_sales import get_billing_actor
 from realtime import publish_realtime_event
 from durable_sync import append_sync_event
 from audit_logging import AuditAction, AuditService
@@ -1022,7 +1023,7 @@ def _apply_payment_write(
 def sync_offline_invoice(
     data: InvoiceSyncCreate,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(worker_or_owner),
+    current_user: dict = Depends(get_billing_actor),
 ):
     """
     Accept an invoice generated while the app was offline.
@@ -1219,19 +1220,8 @@ def sync_offline_invoice(
                     ),
                 )
 
-        # FEATURE (staff sales leaderboard): validate the claimed worker
-        # actually belongs to this shop before trusting it, rather than
-        # blindly storing a client-supplied ID (which could otherwise be
-        # used to attribute a sale to an arbitrary worker row in any shop).
-        validated_worker_id = None
-        if data.sold_by_worker_id:
-            from models import Worker
-            worker_row = db.query(Worker).filter(
-                Worker.id == data.sold_by_worker_id,
-                Worker.shopkeeper_id == shop_id,
-            ).first()
-            if worker_row:
-                validated_worker_id = worker_row.id
+        # Seller identity comes exclusively from the validated billing session.
+        seller_worker_id = current_user.get("worker_id")
 
         invoice = Invoice(
             user_id=shop_id,
@@ -1251,6 +1241,7 @@ def sync_offline_invoice(
             payment_status=resolved_payment_status,
             payment_method=_normalize_invoice_payment_method(data.payment_method),
             source="OFFLINE_SYNC",
+            sold_by_worker_id=current_user.get("worker_id"),
             notes=sanitize_input(
                 (
                     (data.notes or "").strip()
@@ -1262,7 +1253,7 @@ def sync_offline_invoice(
                 ),
                 "notes",
             ),
-            sold_by_worker_id=validated_worker_id,
+            sold_by_worker_id=seller_worker_id,
         )
         db.add(invoice)
         db.flush()
@@ -1573,7 +1564,7 @@ def get_invoices(
 @router.get("/next-bill-number")
 def get_next_bill_number(
     db: Session = Depends(get_db),
-    current_user: dict = Depends(worker_or_owner),
+    current_user: dict = Depends(get_billing_actor),
 ):
     """
     Return the highest customer-facing BILL-NNNN sequence currently stored for
@@ -1625,7 +1616,7 @@ def get_next_bill_number(
 def create_invoice(
     data: InvoiceSyncCreate,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(worker_or_owner),
+    current_user: dict = Depends(get_billing_actor),
 ):
     shop_id = resolve_shop_id(current_user)
     invoice_number = sanitize_input(data.invoice_number, "invoice_number")
@@ -2061,7 +2052,7 @@ def create_invoice(
 def create_verified_payment_intent(
     data: PaymentIntentCreate,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(worker_or_owner),
+    current_user: dict = Depends(get_billing_actor),
 ):
     """Create a short-lived invoice-bound UPI intent; this alone never marks the invoice paid."""
     _require_payment_webhook_secret()
@@ -2469,7 +2460,7 @@ def list_payment_detection_evidence(
 def create_invoice_payment(
     data: PaymentWriteRequest,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(worker_or_owner),
+    current_user: dict = Depends(get_billing_actor),
 ):
     shop_id = resolve_shop_id(current_user)
     return _apply_payment_write(data=data, db=db, shop_id=shop_id, mode="delta")
@@ -2479,7 +2470,7 @@ def create_invoice_payment(
 def update_invoice_payment(
     data: PaymentWriteRequest,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(worker_or_owner),
+    current_user: dict = Depends(get_billing_actor),
 ):
     shop_id = resolve_shop_id(current_user)
     return _apply_payment_write(data=data, db=db, shop_id=shop_id, mode="target")
