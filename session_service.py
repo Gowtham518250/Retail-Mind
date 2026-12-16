@@ -110,13 +110,30 @@ class SessionService:
                     db.query(RefreshToken)
                     .filter(
                         RefreshToken.token_hash == token_fingerprint(token_value),
-                        RefreshToken.is_valid == True,
                     )
                     .with_for_update(of=RefreshToken)
                     .first()
                 )
                 if not token_record:
                     return {"error": "Invalid refresh token"}
+
+                if not token_record.is_valid:
+                    # Reuse of a previously consumed/revoked opaque refresh
+                    # token is a compromise signal. This legacy schema has no
+                    # token-family identifier, so revoke all of this account's
+                    # remaining refresh and access sessions.
+                    db.query(RefreshToken).filter(
+                        RefreshToken.user_id == token_record.user_id,
+                        RefreshToken.is_valid == True,
+                    ).update({"is_valid": False}, synchronize_session=False)
+                    db.query(SessionToken).filter(
+                        SessionToken.user_id == token_record.user_id,
+                        SessionToken.is_active == True,
+                    ).update({"is_active": False}, synchronize_session=False)
+                    db.commit()
+                    return {
+                        "error": "Refresh token reuse detected. All sessions were revoked; please sign in again."
+                    }
 
                 if is_before_utc(token_record.expires_at):
                     token_record.is_valid = False
