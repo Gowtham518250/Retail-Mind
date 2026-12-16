@@ -17,7 +17,6 @@ logger = logging.getLogger("retail_mind.aws_runtime_config")
 DEFAULT_PARAMETER_PREFIX = "/retailmind/staging/"
 PARAMETER_KEYS = (
     "REDIS_URL",
-    "REQUIRE_DISTRIBUTED_RATE_LIMITING",
     "LEGACY_JWT_REFRESH_ACCEPT_UNTIL",
     "EMAIL_PROVIDER",
     "BREVO_API_KEY",
