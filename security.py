@@ -482,22 +482,36 @@ def _security_ip_key(ip: str) -> str:
     return hashlib.sha256((ip or "unknown").encode("utf-8")).hexdigest()[:32]
 
 
+def _shared_rate_limits_required() -> bool:
+    return os.getenv("REQUIRE_DISTRIBUTED_RATE_LIMITING", "").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+
+
+def _shared_rate_limiter_unavailable() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="Shared rate limiting is temporarily unavailable. Please retry.",
+    )
+
+
 def check_rate_limit(request: Request):
-    """Block over-limit IPs using a shared Redis counter when configured."""
+    """Block over-limit IPs; production may require the shared Redis counter."""
     from rate_limiter import get_client_ip
+
     ip = get_client_ip(request)
     now = time.time()
     window = max(1, RATE_LIMIT_WINDOW_SECS)
     redis_client = _get_security_redis_client()
+
+    if redis_client is None and _shared_rate_limits_required():
+        raise _shared_rate_limiter_unavailable()
 
     if redis_client is not None:
         bucket = int(now // window)
         key = f"retail_mind:security:rate:{bucket}:{_security_ip_key(ip)}"
         try:
             current_count = int(redis_client.incr(key))
-            # Refresh TTL on every hit so a transient EXPIRE failure on the first
-            # increment cannot leave a permanent counter behind. The bucket is
-            # part of the key, so this does not merge adjacent windows.
             redis_client.expire(key, window * 2)
             if current_count > RATE_LIMIT_CALLS:
                 raise HTTPException(
@@ -508,10 +522,18 @@ def check_rate_limit(request: Request):
         except HTTPException:
             raise
         except Exception as exc:
-            logger.warning("Shared request rate limiter unavailable; using local fallback (%s)", type(exc).__name__)
+            logger.warning(
+                "Shared request rate limiter unavailable (%s)",
+                type(exc).__name__,
+            )
+            if _shared_rate_limits_required():
+                raise _shared_rate_limiter_unavailable()
 
     window_start = now - window
-    _rate_limit_store[ip] = [timestamp for timestamp in _rate_limit_store[ip] if timestamp > window_start]
+    _rate_limit_store[ip] = [
+        timestamp for timestamp in _rate_limit_store[ip]
+        if timestamp > window_start
+    ]
     if len(_rate_limit_store[ip]) >= RATE_LIMIT_CALLS:
         raise HTTPException(
             status_code=429,
@@ -521,8 +543,11 @@ def check_rate_limit(request: Request):
 
 
 def check_login_lockout(ip: str):
-    """Raise 429 when the shared/local failed-login lockout is active."""
+    """Raise 429 for a lockout; fail closed when shared Redis is mandatory."""
     redis_client = _get_security_redis_client()
+    if redis_client is None and _shared_rate_limits_required():
+        raise _shared_rate_limiter_unavailable()
+
     if redis_client is not None:
         lockout_key = f"retail_mind:security:login-lockout:{_security_ip_key(ip)}"
         try:
@@ -533,12 +558,15 @@ def check_login_lockout(ip: str):
                     status_code=429,
                     detail=f"Too many failed login attempts. Try again in {secs_remaining} seconds.",
                 )
-            # Also honor any local lockout created while Redis was unavailable.
-            # Successful authentication clears local and shared state together.
         except HTTPException:
             raise
         except Exception as exc:
-            logger.warning("Shared login lockout unavailable; using local fallback (%s)", type(exc).__name__)
+            logger.warning(
+                "Shared login lockout unavailable (%s)",
+                type(exc).__name__,
+            )
+            if _shared_rate_limits_required():
+                raise _shared_rate_limiter_unavailable()
 
     if _login_lockout[ip] > time.time():
         secs_remaining = max(1, int(_login_lockout[ip] - time.time()))
@@ -549,21 +577,28 @@ def check_login_lockout(ip: str):
 
 
 def record_login_failure(ip: str):
-    """Track failed logins in Redis so the threshold is shared across workers."""
+    """Record failed logins in Redis; local state is non-production fallback only."""
     redis_client = _get_security_redis_client()
+    if redis_client is None and _shared_rate_limits_required():
+        raise _shared_rate_limiter_unavailable()
+
     if redis_client is not None:
         failures_key = f"retail_mind:security:login-failures:{_security_ip_key(ip)}"
         lockout_key = f"retail_mind:security:login-lockout:{_security_ip_key(ip)}"
         try:
             failures = int(redis_client.incr(failures_key))
-            # Expire the failure count so old attempts do not persist forever.
             redis_client.expire(failures_key, max(1, LOGIN_LOCKOUT_SECS))
             if failures >= LOGIN_MAX_FAILS:
                 redis_client.set(lockout_key, "1", ex=max(1, LOGIN_LOCKOUT_SECS))
                 redis_client.delete(failures_key)
             return
         except Exception as exc:
-            logger.warning("Shared login failure counter unavailable; using local fallback (%s)", type(exc).__name__)
+            logger.warning(
+                "Shared login failure counter unavailable (%s)",
+                type(exc).__name__,
+            )
+            if _shared_rate_limits_required():
+                raise _shared_rate_limiter_unavailable()
 
     _login_fail_store[ip] += 1
     if _login_fail_store[ip] >= LOGIN_MAX_FAILS:
@@ -572,8 +607,11 @@ def record_login_failure(ip: str):
 
 
 def record_login_success(ip: str):
-    """Clear failed-login and lockout state from the shared/local stores."""
+    """Clear lockout state; fail closed when Redis is the required authority."""
     redis_client = _get_security_redis_client()
+    if redis_client is None and _shared_rate_limits_required():
+        raise _shared_rate_limiter_unavailable()
+
     if redis_client is not None:
         try:
             redis_client.delete(
@@ -581,7 +619,13 @@ def record_login_success(ip: str):
                 f"retail_mind:security:login-lockout:{_security_ip_key(ip)}",
             )
         except Exception as exc:
-            logger.warning("Shared login success reset unavailable (%s)", type(exc).__name__)
+            logger.warning(
+                "Shared login success reset unavailable (%s)",
+                type(exc).__name__,
+            )
+            if _shared_rate_limits_required():
+                raise _shared_rate_limiter_unavailable()
+
     _login_fail_store[ip] = 0
     _login_lockout[ip] = 0
 
