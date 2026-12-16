@@ -1239,9 +1239,8 @@ def sync_offline_invoice(
             payment_status=resolved_payment_status,
             payment_method=_normalize_invoice_payment_method(data.payment_method),
             source="OFFLINE_SYNC",
-            sold_by_worker_id=current_user.get("worker_id"),
             seller_attribution_source=(
-                "AUTHENTICATED_WORKER" if current_user.get("worker_id") else "OWNER"
+                "AUTHENTICATED_WORKER" if seller_worker_id else "OWNER"
             ),
             notes=sanitize_input(
                 (
