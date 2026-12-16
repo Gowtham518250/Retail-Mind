@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import Depends, HTTPException, status, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from sqlalchemy import text
+from sqlalchemy import text, func
 from sqlalchemy.orm import Session
 from db import get_db
 import jwt
@@ -162,33 +162,52 @@ def _require_active_access_session(
     user_id: int,
     role: str,
 ) -> Optional[int]:
-    """Reject revoked tracked owner/worker access tokens.
-
-    Access JWTs issued before session persistence have no jti and remain valid
-    only until their original short expiry. Every newly issued tracked token
-    must have a live SessionToken row; logout, refresh rotation and password
-    reset deactivate that row.
-    """
-    if role not in {ROLE_OWNER, ROLE_WORKER} or not payload.get("jti"):
+    """Validate the account role and, for jti tokens, the active session row."""
+    if role not in {ROLE_OWNER, ROLE_WORKER}:
         return None
     if db is None or not hasattr(db, "query"):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Access session is not registered.",
+            detail="Access session cannot be validated.",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
     from models import SessionToken, User
+    try:
+        account = (
+            db.query(User.id)
+            .filter(
+                User.id == user_id,
+                User.is_active.is_(True),
+                func.upper(func.trim(User.user_type)) == role,
+            )
+            .first()
+        )
+    except Exception:
+        logger.exception("Unable to validate shop-account role")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to validate this account right now. Please retry.",
+        )
+    if account is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Account is inactive or its role no longer matches this token.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    # Pre-session tokens had no jti and remain valid only until their original
+    # short expiry. They still must match the active database role above.
+    if not payload.get("jti"):
+        return None
 
     try:
         active_session = (
             db.query(SessionToken.id)
-            .join(User, User.id == SessionToken.user_id)
             .filter(
                 SessionToken.user_id == user_id,
                 SessionToken.access_token_hash == token_fingerprint(access_token),
-                SessionToken.is_active == True,
-                User.is_active == True,
+                SessionToken.is_active.is_(True),
             )
             .first()
         )
@@ -205,7 +224,6 @@ def _require_active_access_session(
             headers={"WWW-Authenticate": "Bearer"},
         )
     return int(active_session[0])
-
 
 def get_current_user(
     credentials: HTTPAuthorizationCredentials = Depends(security_scheme),
@@ -568,32 +586,18 @@ def record_login_success(ip: str):
     _login_lockout[ip] = 0
 
 # =====================
-# INPUT SANITIZATION
+# INPUT NORMALIZATION
 # =====================
-_SQL_INJECTION_PATTERN = re.compile(
-    # Keep SQL operators/comments detectable, but match SQL words as complete
-    # tokens. Without boundaries, innocent words such as "Created" contain
-    # "CREATE" and block every AI-generated invoice audit note.
-    r"(--|;|/\*|\*/|(?<![A-Za-z0-9_])xp_[A-Za-z0-9_]*|"
-    r"(?<![A-Za-z0-9_])(?:EXEC|DROP|INSERT|UPDATE|DELETE|SELECT|UNION|ALTER|CREATE|TRUNCATE)(?![A-Za-z0-9_]))",
-    re.IGNORECASE,
-)
-_XSS_PATTERN = re.compile(r"(<script|</script|javascript:|on\w+=)", re.IGNORECASE)
-
 def sanitize_input(value: str, field_name: str = "input") -> str:
-    """Block SQL injection and XSS in string inputs"""
+    """Normalize free text without treating SQL/XSS keywords as executable code.
+
+    SQL safety must come from bound parameters/ORM expressions. HTML and
+    JavaScript output must be encoded at the rendering sink for its context;
+    stripping arbitrary words or punctuation here corrupts legitimate shop data.
+    The field_name argument remains for backward compatibility with callers.
+    """
     if not isinstance(value, str):
         return value
-    if _SQL_INJECTION_PATTERN.search(value):
-        raise HTTPException(
-            status_code=400,
-            detail=f"Malicious SQL pattern detected in field '{field_name}'. Request blocked."
-        )
-    if _XSS_PATTERN.search(value):
-        raise HTTPException(
-            status_code=400,
-            detail=f"Malicious script pattern detected in field '{field_name}'. Request blocked."
-        )
     return value.strip()
 
 # =====================
