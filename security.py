@@ -93,10 +93,13 @@ def create_access_token_simple(data: dict) -> str:
     return create_access_token(data)
 
 def create_refresh_token(user_id: int, role: str) -> str:
-    """Create a unique, single-use refresh JWT; its token row is persisted by auth flows."""
+    """Create a unique, single-use refresh JWT for a shop OWNER or WORKER."""
+    normalized_role = str(role or "").strip().upper()
+    if normalized_role not in {ROLE_OWNER, ROLE_WORKER}:
+        raise ValueError("Refresh tokens are only supported for shop OWNER/WORKER accounts.")
     data = {
         "sub": str(user_id),
-        "role": role,
+        "role": normalized_role,
         "type": "refresh",
         "jti": secrets.token_urlsafe(32),
     }
