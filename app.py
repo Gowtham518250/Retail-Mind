@@ -195,7 +195,7 @@ async def subscription_feature_enforcement(request: Request, call_next):
     mutation_methods = {"POST", "PUT", "PATCH", "DELETE"}
     online_order_prefixes = ("/store/owner/orders", "/store/owner/reviews")
     online_order_mutation = method in mutation_methods and path.startswith(online_order_prefixes)
-    exempt_write_prefixes = ("/auth/", "/api/billing/", "/api/observability/log", "/store/customer/")
+    exempt_write_prefixes = ("/auth/", "/api/billing/", "/api/observability/log", "/store/customer/", "/api/staff-sales/logout")
     is_export = "export" in path.lower()
     expired_write_check = (
         method in mutation_methods
