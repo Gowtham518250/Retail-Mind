@@ -97,7 +97,11 @@ from inventory_reconciliation_service import router as inventory_reconcile_route
 from sales_restore_service import router as sales_restore_router
 from attendance import router as attendance_router
 from invoices_billing import router as invoices_router
-from staff_sales import router as staff_sales_router, resolve_billing_worker_token
+from staff_sales import (
+    router as staff_sales_router,
+    resolve_billing_worker_token,
+    resolve_offline_seller_proof,
+)
 from legacy_bill_routes import router as legacy_bill_router
 from customers import router as customers_router, get_customers as customers_get_customers, CustomerResponse
 from shop_management import router as shop_management_router
@@ -162,6 +166,11 @@ def _subscription_guard_shop_id(payload: dict, db=None, token: str | None = None
             raise HTTPException(status_code=401, detail="Worker billing session cannot be verified.")
         actor = resolve_billing_worker_token(db, token, payload)
         return int(actor["shop_id"])
+    if payload.get("type") == "worker_offline_attribution":
+        if db is None or not token:
+            raise HTTPException(status_code=401, detail="Offline seller proof cannot be verified.")
+        actor = resolve_offline_seller_proof(db, token, payload)
+        return int(actor["shop_id"])
     if payload.get("type") not in (None, "access"):
         return None
     role = str(payload.get("role") or "").strip().upper()
@@ -225,7 +234,15 @@ async def subscription_feature_enforcement(request: Request, call_next):
             payload.get("type") == "billing_worker_access"
             and payload_role == "BILLING_WORKER"
         )
-        if not (is_standard_shop_session or is_billing_worker_session):
+        is_billing_worker_offline_session = (
+            payload.get("type") == "worker_offline_attribution"
+            and payload_role == "WORKER_BILLING_OFFLINE"
+        )
+        if not (
+            is_standard_shop_session
+            or is_billing_worker_session
+            or is_billing_worker_offline_session
+        ):
             return await call_next(request)
 
         def _verify_entitlement():
