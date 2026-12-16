@@ -466,7 +466,10 @@ def deactivate_staff_sales_worker(
     if worker is None:
         raise HTTPException(status_code=404, detail="Worker not found.")
     worker.status = "inactive"
+    worker.billing_pin_hash = None
     worker.billing_auth_version = int(worker.billing_auth_version or 1) + 1
+    worker.billing_pin_failed_attempts = 0
+    worker.billing_pin_locked_until = None
     now = _now_utc_naive()
     db.query(WorkerBillingSession).filter(
         WorkerBillingSession.worker_id == worker.id,
@@ -479,6 +482,37 @@ def deactivate_staff_sales_worker(
         db.rollback()
         raise HTTPException(status_code=503, detail="Unable to deactivate worker.")
     return {"success": True, "worker_id": worker.id, "status": "inactive"}
+
+
+@router.post("/workers/{worker_id}/reactivate")
+def reactivate_staff_sales_worker(
+    worker_id: int,
+    current_user: dict = Depends(owner_only),
+    db: Session = Depends(get_db),
+):
+    shop_id = int(current_user["user_id"])
+    worker = db.query(Worker).filter(
+        Worker.id == worker_id,
+        Worker.shopkeeper_id == shop_id,
+    ).with_for_update().first()
+    if worker is None:
+        raise HTTPException(status_code=404, detail="Worker not found.")
+    worker.status = "active"
+    worker.billing_auth_version = int(worker.billing_auth_version or 1) + 1
+    worker.billing_pin_failed_attempts = 0
+    worker.billing_pin_locked_until = None
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise HTTPException(status_code=503, detail="Unable to reactivate worker.")
+    return {
+        "success": True,
+        "worker_id": worker.id,
+        "status": "active",
+        "billing_enabled": bool(worker.billing_pin_hash),
+        "message": "Worker reactivated. Set a new billing PIN if billing access is required.",
+    }
 
 
 @router.get("/catalog/products")
