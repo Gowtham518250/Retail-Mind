@@ -410,7 +410,7 @@ def worker_billing_login(
 
 
 @router.post("/offline-sync")
-async def worker_offline_invoice_sync(
+def worker_offline_invoice_sync(
     data_payload: dict = Body(...),
     credentials: HTTPAuthorizationCredentials = Depends(security_scheme),
     db: Session = Depends(get_db),
