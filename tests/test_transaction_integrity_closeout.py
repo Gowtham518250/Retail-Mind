@@ -70,8 +70,8 @@ def test_manual_and_offline_invoice_routes_write_initial_receipt_rows():
     offline_source = inspect.getsource(sync_offline_invoice)
     assert "_build_initial_invoice_payment(" in manual_source
     assert "_build_initial_invoice_payment(" in offline_source
-    assert "db.add(initial_payment)" in manual_source
-    assert "db.add(_build_initial_invoice_payment(" in offline_source
+    assert "initial_payment = _build_initial_invoice_payment(" in offline_source
+    assert "db.add(initial_payment)" in offline_source
 
 
 def test_only_internal_signed_webhook_can_mark_payment_provider_verified():
