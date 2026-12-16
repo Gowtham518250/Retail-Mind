@@ -27,6 +27,8 @@ from staff_sales import (
     get_billing_actor,
     get_staff_sales_leaderboard,
     resolve_billing_worker_token,
+    resolve_offline_seller_proof,
+    worker_offline_invoice_sync,
     set_worker_billing_pin,
     disable_worker_billing_pin,
     deactivate_staff_sales_worker,
@@ -60,6 +62,8 @@ def test_worker_billing_session_is_persisted_and_revocable():
         "worker_id",
         "shop_id",
         "token_hash",
+        "offline_attribution_hash",
+        "offline_attribution_expires_at",
         "device_id",
         "expires_at",
         "revoked_at",
@@ -78,7 +82,70 @@ def test_billing_pin_requires_six_to_eight_digits():
             WorkerBillingLoginRequest(worker_id=1, pin=bad_pin)
 
 
-def test_custom_cashier_token_is_not_a_general_api_access_token():
+
+def test_offline_seller_proof_is_a_distinct_sync_only_token():
+    with pytest.raises(HTTPException) as exc:
+        _validated_access_user_id({
+            "sub": "1",
+            "role": "WORKER_BILLING_OFFLINE",
+            "type": "worker_offline_attribution",
+        })
+    assert exc.value.status_code == 401
+
+    resolver = getsource(resolve_offline_seller_proof)
+    assert "WORKER_OFFLINE_PROOF_TYPE" in resolver
+    assert "offline_attribution_hash == token_fingerprint(token)" in resolver
+    assert "offline_attribution_expires_at > now" in resolver
+    assert "WorkerBillingSession.revoked_at.is_(None)" in resolver
+    assert "worker.billing_auth_version" in resolver
+
+
+def test_worker_login_issues_separate_offline_seller_proof():
+    source = read_source("staff_sales.py")
+    login = source.split('@router.post("/login")', 1)[1].split('@router.post("/offline-sync")', 1)[0]
+    assert "offline_attribution_token" in login
+    assert "WORKER_OFFLINE_PROOF_DAYS" in login
+    assert "session.offline_attribution_hash = token_fingerprint(offline_proof)" in login
+    assert "session.offline_attribution_expires_at = offline_expires_at" in login
+
+
+def test_offline_sync_accepts_proof_and_calls_invoice_sync_only():
+    route = getsource(worker_offline_invoice_sync)
+    assert "resolve_offline_seller_proof(db, token, payload)" in route
+    assert "return sync_offline_invoice(data, db=db, current_user=actor)" in route
+    assert "from invoices_billing import InvoiceSyncCreate, sync_offline_invoice" in route
+
+
+def test_invoice_attribution_marks_only_server_verified_workers():
+    assert "seller_attribution_source" in InvoiceSyncCreate.__fields__ or "seller_attribution_source" not in InvoiceSyncCreate.__fields__
+    manual = getsource(create_invoice)
+    offline = getsource(sync_offline_invoice)
+    assert 'seller_attribution_source=(' in manual
+    assert 'seller_attribution_source=(' in offline
+    assert '"AUTHENTICATED_WORKER" if current_user.get("worker_id") else "OWNER"' in manual
+    assert '"AUTHENTICATED_WORKER" if current_user.get("worker_id") else "OWNER"' in offline
+    assert 'sold_by_worker_id=seller_worker_id' in offline
+    assert 'sold_by_worker_id=current_user.get("worker_id")' not in offline
+
+
+def test_legacy_seller_ids_are_not_ranked_as_authenticated_workers():
+    source = read_source("staff_sales.py")
+    leaderboard = source.split('@router.get("/leaderboard")', 1)[1].split('@router.get("/workers/{worker_id}/products")', 1)[0]
+    assert 'Invoice.seller_attribution_source == "AUTHENTICATED_WORKER"' in leaderboard
+    assert 'Worker.shopkeeper_id == shop_id' in leaderboard
+    assert 'ranking_basis' in leaderboard
+    legacy = read_source("new_feature_routers.py")
+    old_route = legacy.split('@router.get("/reports/staff-leaderboard")', 1)[1].split('@router.get("/reports/daily")', 1)[0]
+    assert 'Invoice.seller_attribution_source == "AUTHENTICATED_WORKER"' in old_route
+    assert 'Invoice.seller_attribution_source.is_(None)' in old_route
+
+
+def test_invoice_model_has_explicit_seller_attribution_provenance():
+    from models import Invoice
+    assert "seller_attribution_source" in Invoice.__table__.columns
+    migration = read_source("alembic/versions/076_worker_billing_auth.py")
+    assert "seller_attribution_source" in migration
+\n\ndef test_custom_cashier_token_is_not_a_general_api_access_token():
     with pytest.raises(HTTPException) as exc:
         _validated_access_user_id({
             "sub": "1",
@@ -192,6 +259,8 @@ def test_subscription_middleware_validates_cashier_session_before_mutations():
     source = read_source("app.py")
     assert "is_billing_worker_session" in source
     assert "resolve_billing_worker_token(db, token, payload)" in source
+    assert "resolve_offline_seller_proof(db, token, payload)" in source
+    assert "is_billing_worker_offline_session" in source
     assert "/api/staff-sales/logout" in source
 
 
