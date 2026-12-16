@@ -208,20 +208,15 @@ from report_service import ReportService
 
 @router.get("/reports/staff-leaderboard")
 def get_staff_leaderboard(
-    days: int = 7,
+    days: int = Query(default=7, ge=1, le=365),
     user_id: int = Depends(check_current_user),
     db: Session = Depends(get_db)
 ):
-    """FEATURE (staff sales leaderboard): total sales value and bill count
-    per staff member over the last `days` days, based on Invoice.sold_by_worker_id
-    (see models.py for how that field is populated/validated). Sales with
-    no attributed worker (owner-made sales, or made before this feature
-    existed) are excluded from the ranking but included in a separate
-    'unattributed' total so the numbers are transparent rather than
-    silently missing revenue.
-    """
-    from models import Invoice, Worker
+    """Compatibility leaderboard; only verified staff invoices count as a worker sale."""
+    from models import Invoice, InvoiceStatus, Worker
+    from sqlalchemy import and_, or_
     from sqlalchemy import func as sqlfunc
+    from sales_recognition import recognized_invoice_filters
 
     cutoff = datetime.now(ZoneInfo("Asia/Kolkata")) - timedelta(days=days)
 
@@ -231,26 +226,40 @@ def get_staff_leaderboard(
         sqlfunc.count(Invoice.id).label("bill_count"),
         sqlfunc.coalesce(sqlfunc.sum(Invoice.total_amount), 0).label("total_sales"),
     ).join(
-        Invoice, Invoice.sold_by_worker_id == Worker.id
+        Invoice,
+        and_(
+            Invoice.sold_by_worker_id == Worker.id,
+            Invoice.seller_attribution_source == "AUTHENTICATED_WORKER",
+        ),
     ).filter(
         Worker.shopkeeper_id == user_id,
         Invoice.user_id == user_id,
         Invoice.created_at >= cutoff,
+        Invoice.status.notin_([InvoiceStatus.CANCELLED, InvoiceStatus.DRAFT]),
+        *recognized_invoice_filters(),
     ).group_by(Worker.id, Worker.name).order_by(
         sqlfunc.sum(Invoice.total_amount).desc()
     ).all()
 
+    # Old records whose worker ID came from the former client-side selector
+    # are intentionally kept in this transparent bucket, not ranked.
     unattributed = db.query(
         sqlfunc.count(Invoice.id),
         sqlfunc.coalesce(sqlfunc.sum(Invoice.total_amount), 0),
     ).filter(
         Invoice.user_id == user_id,
-        Invoice.sold_by_worker_id.is_(None),
         Invoice.created_at >= cutoff,
+        Invoice.status.notin_([InvoiceStatus.CANCELLED, InvoiceStatus.DRAFT]),
+        or_(
+            Invoice.seller_attribution_source.is_(None),
+            Invoice.seller_attribution_source != "AUTHENTICATED_WORKER",
+        ),
+        *recognized_invoice_filters(),
     ).first()
 
     return {
         "period_days": days,
+        "ranking_basis": "authenticated worker attribution only; legacy seller IDs remain unattributed",
         "leaderboard": [
             {
                 "worker_id": r[0],
