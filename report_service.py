@@ -172,7 +172,8 @@ class ReportService:
             Product.user_id == user_id,
             StockMovement.movement_type == "OUT",
             StockMovement.created_at >= start_utc,
-            StockMovement.created_at < end_utc
+            StockMovement.created_at < end_utc,
+            StockMovement.reference_id.notin_(cancelled_invoice_numbers),
         ).group_by(Product.product_name).order_by(
             func.sum(StockMovement.quantity).desc()
         ).first()
