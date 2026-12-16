@@ -9,6 +9,7 @@ import os
 import re
 import uuid
 from datetime import datetime, timedelta, date
+from datetime_utils import utc_now_naive
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 from typing import Optional
@@ -1129,7 +1130,7 @@ async def reconcile_pending_subscription(
         ) from exc
 
     auth_status = _cashfree_authorization_status(provider_payload)
-    now = datetime.utcnow()
+    now = utc_now_naive()
     if _cashfree_auth_succeeded(auth_status, provider_status):
         _record_subscription_authorization(
             db,
@@ -1376,7 +1377,7 @@ async def cashfree_subscription_webhook(request: Request, db: Session = Depends(
             str(cf_id or "")[:120],
         )
     else:
-        now = datetime.utcnow()
+        now = utc_now_naive()
         auth_status = _cashfree_authorization_status({
             "data": data,
             "subscription_details": details,
