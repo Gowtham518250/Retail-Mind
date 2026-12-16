@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import io
+import hashlib
 import json
 import os
 import re
@@ -254,7 +255,7 @@ def create_sales_return(
     invoice = db.query(Invoice).filter(
         Invoice.id == request.invoice_id,
         Invoice.user_id == shop_id,
-    ).first()
+    ).with_for_update().first()
     if not invoice:
         raise HTTPException(status_code=404, detail="Original invoice was not found for this shop.")
     if str(getattr(invoice.status, "value", invoice.status)).upper() == "CANCELLED":
@@ -327,7 +328,7 @@ def create_sales_return(
         record = SalesReturn(
             shop_id=shop_id,
             invoice_id=invoice.id,
-            credit_note_number="PENDING",
+            credit_note_number="CN-PENDING-" + hashlib.sha256(request.idempotency_key.encode("utf-8")).hexdigest()[:20],
             status="ISSUED",
             reason=request.reason.strip(),
             total_amount=total,
@@ -484,6 +485,8 @@ async def preview_purchase_invoice(
         qty_raw = item.get("quantity")
         cost_raw = item.get("unit_cost")
         try:
+            if cost_raw is None or str(cost_raw).strip() == "":
+                raise HTTPException(status_code=422, detail="Unit cost is missing.")
             qty = _number(qty_raw, f"Item {index + 1} quantity", positive=True)
             unit_cost = _money(cost_raw)
         except HTTPException:
@@ -502,7 +505,10 @@ async def preview_purchase_invoice(
     extracted["items"] = safe_items
     extracted["freight_cost"] = float(_money(extracted.get("freight_cost") or 0))
     extracted["other_charges"] = float(_money(extracted.get("other_charges") or 0))
-    extracted["warnings"] = warnings + [str(note)[:200] for note in (extracted.get("notes") or []) if note]
+    raw_notes = extracted.get("notes") or []
+    if not isinstance(raw_notes, list):
+        raw_notes = [raw_notes]
+    extracted["warnings"] = warnings + [str(note)[:200] for note in raw_notes[:8] if note]
     import_row = PurchaseInvoiceImport(
         shop_id=shop_id,
         supplier_name=str(extracted.get("supplier_name") or "")[:100] or None,

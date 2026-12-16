@@ -20,7 +20,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from db import get_db
-from models import PurchaseOrder, PurchaseOrderStatus, Product, StockMovement, StockMovementType
+from models import PurchaseOrder, PurchaseOrderStatus, Product, StockMovement, StockMovementType, PurchaseCostAllocation
 from security import owner_only, sanitize_input, resolve_shop_id
 from durable_sync import append_sync_event
 
@@ -61,11 +61,18 @@ class PurchaseOrderResponse(BaseModel):
 class POReceiptItem(BaseModel):
     item_index: int = Field(..., ge=0)
     quantity: Decimal = Field(..., gt=0)
+    # Optional purchase-time catalog changes. Omitted values never change prices.
+    unit_price: Optional[Decimal] = Field(None, ge=0)
+    wholesale_price: Optional[Decimal] = Field(None, ge=0)
+    hsn_code: Optional[str] = Field(None, max_length=16)
 
 
 class POReceiptRequest(BaseModel):
     idempotency_key: str = Field(..., min_length=8, max_length=128)
     items: List[POReceiptItem] = Field(..., min_length=1)
+    freight_cost: Decimal = Field(Decimal("0"), ge=0)
+    other_costs: Decimal = Field(Decimal("0"), ge=0)
+    allocation_method: str = Field("by_value", pattern=r"^(by_value|by_quantity|equal)$")
 
 
 def _status_value(status) -> str:
@@ -269,7 +276,11 @@ def mark_po_ordered(po_id: int, db: Session = Depends(get_db), current_user: dic
     return {"success": True, "status": "ORDERED", "purchase_order_id": po.id}
 
 
-def _receive_po_items(db: Session, shop_id: int, po_id: int, idempotency_key: str, requested_items: list[dict]) -> dict:
+def _receive_po_items(
+    db: Session, shop_id: int, po_id: int, idempotency_key: str,
+    requested_items: list[dict], *, freight_cost=Decimal('0'), other_costs=Decimal('0'),
+    allocation_method: str = 'by_value',
+) -> dict:
     po = db.query(PurchaseOrder).filter(
         PurchaseOrder.id == po_id, PurchaseOrder.shop_id == shop_id
     ).with_for_update().first()
@@ -278,6 +289,31 @@ def _receive_po_items(db: Session, shop_id: int, po_id: int, idempotency_key: st
 
     digest = hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()[:28]
     reference_prefix = f"PO-{po.id}-R-{digest}"
+    freight_cost = _money(freight_cost)
+    other_costs = _money(other_costs)
+    if allocation_method not in {"by_value", "by_quantity", "equal"}:
+        raise HTTPException(status_code=422, detail="allocation_method must be by_value, by_quantity or equal.")
+    request_payload = {
+        "purchase_order_id": po.id,
+        "freight_cost": str(freight_cost),
+        "other_costs": str(other_costs),
+        "allocation_method": allocation_method,
+        "items": sorted([
+            {
+                "item_index": int(entry["item_index"]),
+                "quantity": str(entry["quantity"]),
+                "unit_price": str(entry.get("unit_price")) if entry.get("unit_price") is not None else None,
+                "wholesale_price": str(entry.get("wholesale_price")) if entry.get("wholesale_price") is not None else None,
+                "hsn_code": entry.get("hsn_code"),
+            }
+            for entry in requested_items
+        ], key=lambda value: value["item_index"]),
+    }
+    request_hash = hashlib.sha256(json.dumps(request_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    previous_allocation = db.query(PurchaseCostAllocation).filter(
+        PurchaseCostAllocation.shop_id == shop_id,
+        PurchaseCostAllocation.idempotency_key == idempotency_key,
+    ).first()
 
     try:
         items_data = json.loads(po.items_json or "[]")
@@ -327,6 +363,19 @@ def _receive_po_items(db: Session, shop_id: int, po_id: int, idempotency_key: st
         StockMovement.reference_id.like(reference_prefix + "-%")
     ).all()
     if duplicate_movements:
+        if previous_allocation is not None:
+            if previous_allocation.request_hash != request_hash:
+                raise HTTPException(status_code=409, detail="This receipt idempotency key was already used with different freight, costs or price changes.")
+            return {
+                "success": True, "duplicate": True, "purchase_order_id": po.id,
+                "status": _status_value(po.status), "items_json": po.items_json,
+                "stock_updates": [], "message": "This exact receipt, landed-cost allocation and price update were already applied.",
+            }
+        if freight_cost > 0 or other_costs > 0 or any(
+            entry.get("unit_price") is not None or entry.get("wholesale_price") is not None or entry.get("hsn_code") is not None
+            for entry in requested_items
+        ):
+            raise HTTPException(status_code=409, detail="This stock receipt predates landed-cost tracking. Reconcile it manually; no extra costs or price changes were applied.")
         actual_receipt = {}
         prefix = reference_prefix + "-"
         for movement in duplicate_movements:
@@ -355,6 +404,36 @@ def _receive_po_items(db: Session, shop_id: int, po_id: int, idempotency_key: st
         raise HTTPException(status_code=409, detail="Mark the purchase order as ordered before receiving stock.")
     if status in {"RECEIVED", "DELIVERED"}:
         raise HTTPException(status_code=409, detail="All ordered quantities have already been received.")
+
+    # Allocate receipt-only freight/other charges over the lines being received.
+    # Allocating by value is the default; quantity and equal allocation are explicit alternatives.
+    allocation_weights = {}
+    for entry in requested_items:
+        idx = int(entry["item_index"])
+        qty = normalized_quantities[idx]
+        po_item = items_data[idx]
+        unit_cost = _money(po_item.get("unit_cost", po_item.get("unit_price", 0)))
+        if allocation_method == "by_quantity":
+            weight = qty
+        elif allocation_method == "equal":
+            weight = Decimal("1")
+        else:
+            weight = qty * unit_cost
+        allocation_weights[idx] = weight
+    total_weight = sum(allocation_weights.values(), Decimal("0"))
+    extra_total = freight_cost + other_costs
+    if extra_total > 0 and total_weight <= 0:
+        raise HTTPException(status_code=422, detail="Cannot allocate freight to receipt lines with zero purchase value.")
+    allocated_costs = {
+        idx: (extra_total * weight / total_weight).quantize(_CENT, rounding=ROUND_HALF_UP) if total_weight > 0 else Decimal("0")
+        for idx, weight in allocation_weights.items()
+    }
+    allocation_rows = []
+    # Apply rounding remainder to the last line so the allocation exactly equals the entered costs.
+    if allocated_costs and extra_total > 0:
+        allocated_sum = sum(allocated_costs.values(), Decimal("0"))
+        last_index = list(allocated_costs.keys())[-1]
+        allocated_costs[last_index] += extra_total - allocated_sum
 
     stock_updates = []
     try:
@@ -395,8 +474,41 @@ def _receive_po_items(db: Session, shop_id: int, po_id: int, idempotency_key: st
                 raise HTTPException(status_code=422, detail=f"Link purchase-order line {item_index + 1} to an active inventory product before receiving stock.")
 
             old_stock = Decimal(str(product.current_stock or 0))
-            product.current_stock = old_stock + receipt_qty
+            old_average_cost = _money(product.purchase_price or 0)
+            po_unit_cost = _money(item.get("unit_cost", item.get("unit_price", 0)))
+            allocated_extra = allocated_costs.get(item_index, Decimal("0"))
+            effective_unit_cost = ((po_unit_cost * receipt_qty + allocated_extra) / receipt_qty).quantize(_CENT, rounding=ROUND_HALF_UP)
+            new_stock = old_stock + receipt_qty
+            if new_stock > 0:
+                product.purchase_price = (
+                    (old_stock * old_average_cost + receipt_qty * effective_unit_cost) / new_stock
+                ).quantize(_CENT, rounding=ROUND_HALF_UP)
+            product.current_stock = new_stock
+
+            # Purchase-time selling/wholesale price changes require explicit values.
+            if entry.get("unit_price") is not None:
+                product.unit_price = _money(entry["unit_price"])
+            if entry.get("wholesale_price") is not None:
+                product.wholesale_price = _money(entry["wholesale_price"])
+            if entry.get("hsn_code") is not None:
+                cleaned_hsn = re.sub(r"\\s+", "", str(entry.get("hsn_code") or "")).upper()
+                if cleaned_hsn and not re.fullmatch(r"[A-Z0-9]{4,16}", cleaned_hsn):
+                    raise HTTPException(status_code=422, detail="HSN/SAC code must contain 4–16 letters or digits.")
+                product.hsn_code = cleaned_hsn or None
+
             item["received_quantity"] = float(received_qty + receipt_qty)
+            allocation_rows.append({
+                "item_index": item_index,
+                "product_id": product.id,
+                "product_name": product.product_name,
+                "received_quantity": float(receipt_qty),
+                "base_unit_cost": float(po_unit_cost),
+                "allocated_additional_cost": float(allocated_extra),
+                "landed_unit_cost": float(effective_unit_cost),
+                "weighted_average_purchase_price": float(product.purchase_price or 0),
+                "selling_price_after_receipt": float(product.unit_price or 0),
+                "wholesale_price_after_receipt": float(product.wholesale_price or 0),
+            })
             movement_ref = f"{reference_prefix}-{item_index}"
             db.add(StockMovement(
                 product_id=product.id,
@@ -438,7 +550,18 @@ def _receive_po_items(db: Session, shop_id: int, po_id: int, idempotency_key: st
             "type": "purchase_order.changed",
             "payload": {"purchase_order_id": po.id, "status": _status_value(po.status)},
         })
-        # Receipt of goods is not proof of payment; a real supplier payment must be recorded separately.
+        db.add(PurchaseCostAllocation(
+            shop_id=shop_id,
+            purchase_order_id=po.id,
+            idempotency_key=idempotency_key,
+            request_hash=request_hash,
+            freight_cost=freight_cost,
+            other_costs=other_costs,
+            allocation_method=allocation_method,
+            allocations_json=json.dumps(allocation_rows, separators=(",", ":")),
+        ))
+        # Receipt and cost allocation commit together. This does not mark a supplier
+        # payment as paid; record the actual supplier payment separately.
         db.commit()
     except HTTPException:
         db.rollback()
@@ -465,6 +588,9 @@ def receive_purchase_order_items(
     return _receive_po_items(
         db, resolve_shop_id(current_user), po_id, data.idempotency_key.strip(),
         [item.model_dump() for item in data.items],
+        freight_cost=data.freight_cost,
+        other_costs=data.other_costs,
+        allocation_method=data.allocation_method,
     )
 
 
