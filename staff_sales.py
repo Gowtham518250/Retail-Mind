@@ -7,6 +7,7 @@ JWT and is accepted only by explicitly opted-in billing endpoints.
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from typing import Optional
+import secrets
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -288,7 +289,8 @@ def worker_billing_login(
     session = WorkerBillingSession(
         worker_id=worker.id,
         shop_id=worker.shopkeeper_id,
-        token_hash="pending",
+        token_hash=secrets.token_hex(32),
+        device_id=(data.device_id or "").strip()[:100] or None,
         expires_at=expires_at,
     )
     db.add(session)
@@ -370,7 +372,6 @@ def list_staff_sales_workers(
             {
                 **_worker_public(worker),
                 "billing_enabled": bool(worker.billing_pin_hash),
-                "billing_auth_version": int(worker.billing_auth_version or 1),
             }
             for worker in workers
         ]
