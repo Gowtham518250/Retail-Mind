@@ -3,7 +3,7 @@
 Covers:
   - Role-Based Access Control (RBAC): OWNER, CUSTOMER, WORKER
   - Secure JWT decoding and validation
-  - Input sanitization (SQL injection / XSS prevention)
+  - Free-text normalization; SQL uses bound parameters and output sinks encode content
   - Rate limiter (in-memory, per IP)
   - Brute-force login protection
   - Sensitive data field masking utilities
