@@ -96,6 +96,15 @@ def _net_purchase_unit_cost(unit_cost, line_discount, ordered_quantity) -> Decim
     return max(Decimal("0"), cost - discount / quantity).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
+def _purchase_order_line_net_unit_cost(item: dict) -> Decimal:
+    """Return the per-unit cost after spreading a line-level discount over ordered units."""
+    return _net_purchase_unit_cost(
+        item.get("unit_cost", item.get("unit_price", 0)),
+        item.get("discount_amount", 0),
+        item.get("quantity", 0),
+    )
+
+
 def _landed_unit_cost(net_unit_cost, received_quantity, allocated_extra_cost) -> Decimal:
     """Add the allocated portion of freight/other charges to the received quantity."""
     quantity = Decimal(str(received_quantity or 0))
@@ -431,17 +440,21 @@ def _receive_po_items(
     # Allocate receipt-only freight/other charges over the lines being received.
     # Allocating by value is the default; quantity and equal allocation are explicit alternatives.
     allocation_weights = {}
+    net_unit_costs = {}
     for entry in requested_items:
         idx = int(entry["item_index"])
         qty = normalized_quantities[idx]
         po_item = items_data[idx]
-        unit_cost = _money(po_item.get("unit_cost", po_item.get("unit_price", 0)))
+        # The PO line discount applies to the full ordered quantity, including
+        # when this receipt only receives part of that line.
+        net_unit_cost = _purchase_order_line_net_unit_cost(po_item)
+        net_unit_costs[idx] = net_unit_cost
         if allocation_method == "by_quantity":
             weight = qty
         elif allocation_method == "equal":
             weight = Decimal("1")
         else:
-            weight = qty * unit_cost
+            weight = qty * net_unit_cost
         allocation_weights[idx] = weight
     total_weight = sum(allocation_weights.values(), Decimal("0"))
     extra_total = freight_cost + other_costs
@@ -498,9 +511,11 @@ def _receive_po_items(
 
             old_stock = Decimal(str(product.current_stock or 0))
             old_average_cost = _money(product.purchase_price or 0)
-            po_unit_cost = _money(item.get("unit_cost", item.get("unit_price", 0)))
+            gross_unit_cost = _money(item.get("unit_cost", item.get("unit_price", 0)))
+            line_discount_amount = _money(item.get("discount_amount") or 0)
+            net_unit_cost = net_unit_costs[item_index]
             allocated_extra = allocated_costs.get(item_index, Decimal("0"))
-            effective_unit_cost = ((po_unit_cost * receipt_qty + allocated_extra) / receipt_qty).quantize(_CENT, rounding=ROUND_HALF_UP)
+            effective_unit_cost = _landed_unit_cost(net_unit_cost, receipt_qty, allocated_extra)
             new_stock = old_stock + receipt_qty
             if new_stock > 0:
                 product.purchase_price = (
@@ -525,7 +540,9 @@ def _receive_po_items(
                 "product_id": product.id,
                 "product_name": product.product_name,
                 "received_quantity": float(receipt_qty),
-                "base_unit_cost": float(po_unit_cost),
+                "base_unit_cost": float(gross_unit_cost),
+                "line_discount_amount": float(line_discount_amount),
+                "net_unit_cost": float(net_unit_cost),
                 "allocated_additional_cost": float(allocated_extra),
                 "landed_unit_cost": float(effective_unit_cost),
                 "weighted_average_purchase_price": float(product.purchase_price or 0),
