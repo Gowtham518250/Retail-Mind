@@ -2894,28 +2894,35 @@ def delete_invoice(
         logger.exception("Failed to void invoice")
         raise HTTPException(status_code=500, detail="Invoice void failed. Please retry.")
 
-    # Audit is independent and best-effort after the financial transaction commits.
-    AuditService.log_action(
-        db=db,
-        user_id=shop_id,
-        action=AuditAction.UPDATE,
-        table_name="invoices",
-        record_id=invoice.id,
-        old_values=old_values,
-        new_values={
-            "status": "CANCELLED",
-            "voided_at": now.isoformat() + "Z",
-            "voided_by_user_id": shop_id,
-            "void_reason": invoice.void_reason,
-            "stock_restored": restored_changes,
-            "financial_history_retained": True,
-        },
-        description=f"Invoice {invoice.invoice_number} voided; original financial records retained.",
-    )
+    # Audit and realtime publishing happen after commit. They must not make
+    # a successful void look failed merely because an auxiliary system is down.
+    try:
+        AuditService.log_action(
+            db=db,
+            user_id=shop_id,
+            action=AuditAction.UPDATE,
+            table_name="invoices",
+            record_id=invoice.id,
+            old_values=old_values,
+            new_values={
+                "status": "CANCELLED",
+                "voided_at": now.isoformat() + "Z",
+                "voided_by_user_id": shop_id,
+                "void_reason": invoice.void_reason,
+                "stock_restored": restored_changes,
+                "financial_history_retained": True,
+            },
+            description=f"Invoice {invoice.invoice_number} voided; original financial records retained.",
+        )
+    except Exception as audit_error:
+        logger.warning("Invoice void audit logging failed after commit: %s", audit_error)
 
-    publish_realtime_event(void_event)
-    if inventory_event is not None:
-        publish_realtime_event(inventory_event)
+    try:
+        publish_realtime_event(void_event)
+        if inventory_event is not None:
+            publish_realtime_event(inventory_event)
+    except Exception as event_error:
+        logger.warning("Invoice void realtime publish failed after commit: %s", event_error)
     return {
         "message": "Invoice voided. Original invoice and financial history were retained.",
         "status": "CANCELLED",
