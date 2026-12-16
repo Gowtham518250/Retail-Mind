@@ -7,7 +7,8 @@ Generate daily WhatsApp reports with revenue, expenses, profit, top product
 import logging
 from sqlalchemy.orm import Session
 from models import DailyReport, Invoice, InvoiceStatus, Payment, Product, ShopExpense, StockMovement
-from sqlalchemy import func
+from sqlalchemy import func, or_
+from sales_recognition import recognized_invoice_filters
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from fastapi import HTTPException
@@ -48,15 +49,8 @@ class ReportService:
             report_date=report_date
         ).first()
         
-        if existing_report and report_date != _local_business_date():
-            # FIX: previously returned only {"status": "exists", "report_id": id}
-            # with none of the actual numbers. Any caller expecting the full
-            # report shape (e.g. format_whatsapp_message, which reads
-            # report['total_revenue'] etc.) would KeyError or silently
-            # produce a broken message on the second call of the same day -
-            # e.g. tapping "Send Daily Summary" twice, or once from the
-            # dashboard and again from a manual WhatsApp send.
-            return ReportService.get_report(db, existing_report.id)
+        # Refresh from source ledgers on every read, including past business dates.
+        # This makes late offline syncs and delayed payments visible in the closeout.
         
         # Calculate metrics
         
@@ -64,7 +58,8 @@ class ReportService:
         invoices = db.query(Invoice).filter(
             Invoice.user_id == user_id,
             Invoice.invoice_date == report_date,
-            Invoice.status != InvoiceStatus.CANCELLED,
+            Invoice.status.notin_([InvoiceStatus.CANCELLED, InvoiceStatus.DRAFT]),
+            *recognized_invoice_filters(),
         ).all()
         total_revenue = sum(
             (Decimal(str(inv.total_amount or 0)) for inv in invoices),
@@ -79,31 +74,94 @@ class ReportService:
         end_utc = local_end.astimezone(timezone.utc).replace(tzinfo=None)
         payments = db.query(Payment).join(Invoice, Payment.invoice_id == Invoice.id).filter(
             Invoice.user_id == user_id,
+            Invoice.status.notin_([InvoiceStatus.CANCELLED, InvoiceStatus.DRAFT]),
             Payment.payment_date >= start_utc,
             Payment.payment_date < end_utc,
         ).all()
 
-        cash_collected = Decimal("0")
-        upi_collected = Decimal("0")
-        card_collected = Decimal("0")
+        cash_collected = Decimal("0.00")
+        upi_collected = Decimal("0.00")
+        card_collected = Decimal("0.00")
+        transfer_collected = Decimal("0.00")
+        cheque_collected = Decimal("0.00")
+        upi_verified_collected = Decimal("0.00")
+        upi_unverified_collected = Decimal("0.00")
         for payment in payments:
             method = getattr(payment.payment_method, "value", payment.payment_method)
             method = str(method or "").upper()
+            verification = str(getattr(payment, "verification_status", "OWNER_RECORDED") or "OWNER_RECORDED").upper()
             amount = Decimal(str(payment.amount or 0))
             if method == "CASH":
                 cash_collected += amount
-            elif method in {"ONLINE", "TRANSFER"}:
+            elif method == "ONLINE":
                 upi_collected += amount
+                if verification == "PROVIDER_VERIFIED":
+                    upi_verified_collected += amount
+                else:
+                    upi_unverified_collected += amount
+            elif method == "TRANSFER":
+                transfer_collected += amount
+            elif method == "CHEQUE":
+                cheque_collected += amount
             elif method == "CARD":
                 card_collected += amount
 
+        # Reconcile each invoice created on this business date against its
+        # payment ledger. Legacy paid_amount values without matching Payment
+        # rows remain visible as unmatched receipts instead of disappearing.
+        invoice_ids = [invoice.id for invoice in invoices]
+        payment_totals_by_invoice = {}
+        if invoice_ids:
+            payment_totals = (
+                db.query(Payment.invoice_id, func.coalesce(func.sum(Payment.amount), 0))
+                .filter(Payment.invoice_id.in_(invoice_ids))
+                .group_by(Payment.invoice_id)
+                .all()
+            )
+            payment_totals_by_invoice = {
+                int(invoice_id): Decimal(str(total or 0))
+                for invoice_id, total in payment_totals
+            }
+
+        credit_outstanding = Decimal("0.00")
+        unmatched_receipts = Decimal("0.00")
+        payment_ledger_overage = Decimal("0.00")
+        for invoice in invoices:
+            total = Decimal(str(invoice.total_amount or 0))
+            paid = Decimal(str(invoice.paid_amount or 0))
+            credit_outstanding += max(Decimal("0.00"), total - paid)
+            ledger_paid = payment_totals_by_invoice.get(invoice.id, Decimal("0.00"))
+            difference = paid - ledger_paid
+            if difference > Decimal("0.01"):
+                unmatched_receipts += difference
+            elif difference < Decimal("-0.01"):
+                payment_ledger_overage += abs(difference)
+
         # Recorded expenses are not complete COGS. This is revenue less recorded
         # operating expenses, not final net profit.
-        recorded_expenses = db.query(func.coalesce(func.sum(ShopExpense.amount), 0)).filter(
+        expense_rows = db.query(ShopExpense).filter(
             ShopExpense.shop_id == user_id,
             ShopExpense.expense_date == report_date,
-        ).scalar()
-        total_expenses = Decimal(str(recorded_expenses or 0))
+        ).all()
+        cancelled_invoice_numbers = {
+            row[0] for row in db.query(Invoice.invoice_number).filter(
+                Invoice.user_id == user_id,
+                Invoice.status == InvoiceStatus.CANCELLED,
+            ).all()
+        }
+        # Retain voided sale-loss expenses for audit, but exclude them from
+        # the operating result because their underlying bill was voided.
+        total_expenses = sum(
+            (
+                Decimal(str(expense.amount or 0))
+                for expense in expense_rows
+                if not (
+                    str(expense.category or "").upper() == "SALE_LOSS"
+                    and expense.reference_id in cancelled_invoice_numbers
+                )
+            ),
+            Decimal("0.00"),
+        )
         total_profit = total_revenue - total_expenses
 
         # 3. Top product (by quantity sold)
@@ -115,7 +173,11 @@ class ReportService:
             Product.user_id == user_id,
             StockMovement.movement_type == "OUT",
             StockMovement.created_at >= start_utc,
-            StockMovement.created_at < end_utc
+            StockMovement.created_at < end_utc,
+            or_(
+                StockMovement.reference_id.is_(None),
+                StockMovement.reference_id.notin_(cancelled_invoice_numbers),
+            ),
         ).group_by(Product.product_name).order_by(
             func.sum(StockMovement.quantity).desc()
         ).first()
@@ -135,6 +197,13 @@ class ReportService:
         report.cash_collected = cash_collected
         report.upi_collected = upi_collected
         report.card_collected = card_collected
+        report.transfer_collected = transfer_collected
+        report.cheque_collected = cheque_collected
+        report.upi_verified_collected = upi_verified_collected
+        report.upi_unverified_collected = upi_unverified_collected
+        report.credit_outstanding = credit_outstanding
+        report.unmatched_receipts = unmatched_receipts
+        report.payment_ledger_overage = payment_ledger_overage
         if existing_report is None:
             db.add(report)
         try:
@@ -157,7 +226,20 @@ class ReportService:
             "top_product_qty": float(top_product_qty),
             "cash": float(cash_collected),
             "upi": float(upi_collected),
+            "upi_provider_verified": float(upi_verified_collected),
+            "upi_owner_reported": float(upi_unverified_collected),
             "card": float(card_collected),
+            "bank_transfer": float(transfer_collected),
+            "cheque": float(cheque_collected),
+            "total_collected": float(cash_collected + upi_collected + card_collected + transfer_collected + cheque_collected),
+            "credit_outstanding": float(credit_outstanding),
+            "unmatched_receipts": float(unmatched_receipts),
+            "payment_ledger_overage": float(payment_ledger_overage),
+            "reconciliation_status": (
+                "REVIEW_REQUIRED"
+                if unmatched_receipts > Decimal("0.01") or payment_ledger_overage > Decimal("0.01") or upi_unverified_collected > Decimal("0.01")
+                else "BALANCED"
+            ),
             "whatsapp_sent": bool(report.whatsapp_sent),
         }
     
@@ -182,7 +264,28 @@ class ReportService:
             "top_product_qty": float(report.top_product_qty or 0),
             "cash": float(report.cash_collected or 0),
             "upi": float(report.upi_collected or 0),
+            "upi_provider_verified": float(report.upi_verified_collected or 0),
+            "upi_owner_reported": float(report.upi_unverified_collected or 0),
             "card": float(report.card_collected or 0),
+            "bank_transfer": float(report.transfer_collected or 0),
+            "cheque": float(report.cheque_collected or 0),
+            "total_collected": float(
+                (report.cash_collected or 0)
+                + (report.upi_collected or 0)
+                + (report.card_collected or 0)
+                + (report.transfer_collected or 0)
+                + (report.cheque_collected or 0)
+            ),
+            "credit_outstanding": float(report.credit_outstanding or 0),
+            "unmatched_receipts": float(report.unmatched_receipts or 0),
+            "payment_ledger_overage": float(report.payment_ledger_overage or 0),
+            "reconciliation_status": (
+                "REVIEW_REQUIRED"
+                if Decimal(str(report.unmatched_receipts or 0)) > Decimal("0.01")
+                or Decimal(str(report.payment_ledger_overage or 0)) > Decimal("0.01")
+                or Decimal(str(report.upi_unverified_collected or 0)) > Decimal("0.01")
+                else "BALANCED"
+            ),
             "whatsapp_sent": report.whatsapp_sent
         }
     
@@ -203,8 +306,13 @@ class ReportService:
 ⭐ Top Product: {g('top_product', 'N/A') or 'N/A'} ({top_quantity_text} sold)
 
 💵 Cash: ₹{float(g('cash', 0) or 0):.2f}
-📱 UPI: ₹{float(g('upi', 0) or 0):.2f}
+📱 UPI: ₹{float(g('upi', 0) or 0):.2f} (provider verified: ₹{float(g('upi_provider_verified', 0) or 0):.2f}; owner reported: ₹{float(g('upi_owner_reported', 0) or 0):.2f})
 🏧 Card: ₹{float(g('card', 0) or 0):.2f}
+🏦 Bank transfer: ₹{float(g('bank_transfer', 0) or 0):.2f}
+🧾 Cheque: ₹{float(g('cheque', 0) or 0):.2f}
+📒 Credit outstanding on these bills: ₹{float(g('credit_outstanding', 0) or 0):.2f}
+⚠️ Unmatched receipts: ₹{float(g('unmatched_receipts', 0) or 0):.2f}
+⚠️ Payment ledger overage: ₹{float(g('payment_ledger_overage', 0) or 0):.2f}
 
 Generated: {datetime.now(_REPORT_TZ).strftime('%I:%M %p')}"""
         

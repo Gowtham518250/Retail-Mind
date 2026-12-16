@@ -35,6 +35,7 @@ from models import (
     PaymentStatus, InvoiceStatus, OnlineOrder, ShopProfile, VerifiedPaymentIntent
 )
 from security import owner_only, worker_or_owner, sanitize_input, resolve_shop_id
+from staff_sales import get_billing_actor
 from realtime import publish_realtime_event
 from durable_sync import append_sync_event
 from audit_logging import AuditAction, AuditService
@@ -307,10 +308,8 @@ class InvoiceSyncCreate(BaseModel):
     sale_timestamp: Optional[str] = None
     due_date: Optional[str] = None
     notes: Optional[str] = None
-    # FEATURE (staff sales leaderboard): optional, self-reported by the
-    # client's active-worker selector. See models.py Invoice.sold_by_worker_id
-    # for why this is not used for any authorization decision.
-    sold_by_worker_id: Optional[int] = None
+    # Seller attribution is derived from the authenticated server-side
+    # billing session. Client-supplied worker IDs are deliberately not accepted.
     
     @validator('line_items')
     def validate_line_items(cls, v):
@@ -348,6 +347,9 @@ class InvoiceResponse(BaseModel):
     invoice_date: date
     due_date: Optional[date] = None
     created_at: datetime
+    voided_at: Optional[datetime] = None
+    voided_by_user_id: Optional[int] = None
+    void_reason: Optional[str] = None
     line_items: List[InvoiceLineItemResponse] = []
 
     class Config:
@@ -599,6 +601,52 @@ def _scoped_payment_key(shop_id: int, raw_key: Optional[str]) -> Optional[str]:
     return f"p:{digest}"
 
 
+def _build_initial_invoice_payment(
+    *,
+    invoice: Invoice,
+    shop_id: int,
+    amount,
+    payment_method: Optional[str],
+    happened_at: Optional[datetime],
+    source: str,
+) -> Optional[Payment]:
+    """Persist owner-reported money received at invoice creation in the payment ledger.
+
+    This is deliberately not provider-verified. Only the signed webhook path may
+    set PROVIDER_VERIFIED; an offline/mobile declaration remains OWNER_RECORDED.
+    """
+    value = Decimal(str(amount or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if not value.is_finite() or value <= Decimal("0.00"):
+        return None
+
+    method_name = _normalize_invoice_payment_method(payment_method)
+    method = PaymentMethod.__members__.get(method_name, PaymentMethod.CASH)
+    stable_key = _scoped_payment_key(shop_id, f"initial-invoice:{invoice.id}")
+    fingerprint = {
+        "kind": "initial_invoice_receipt",
+        "shop_id": int(shop_id),
+        "invoice_id": int(invoice.id),
+        "amount": str(value),
+        "payment_method": method.value,
+        "source": source,
+    }
+    payload_hash = hashlib.sha256(
+        json.dumps(fingerprint, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return Payment(
+        invoice_id=invoice.id,
+        payment_method=method,
+        amount=value,
+        payment_date=happened_at or datetime.utcnow(),
+        reference_number=None,
+        notes=f"Initial owner-reported receipt when invoice was created ({source}).",
+        idempotency_key=stable_key,
+        idempotency_payload_hash=payload_hash,
+        source=source,
+        verification_status="OWNER_RECORDED",
+    )
+
+
 def _payment_request_fingerprint(data: PaymentWriteRequest, mode: str) -> str:
     payload = {
         "mode": mode,
@@ -642,6 +690,7 @@ def _apply_payment_write(
     shop_id: int,
     mode: str,
     commit_transaction: bool = True,
+    verified_provider: bool = False,
 ):
     """Record a payment; callers may join it to a larger atomic transaction."""
     if data.amount is None and data.paid_amount is None:
@@ -786,6 +835,8 @@ def _apply_payment_write(
         ),
         idempotency_key=idempotency_key,
         idempotency_payload_hash=payment_payload_hash if idempotency_key else None,
+        source="VERIFIED_PROVIDER_WEBHOOK" if verified_provider else "OWNER_REPORTED",
+        verification_status="PROVIDER_VERIFIED" if verified_provider else "OWNER_RECORDED",
     )
     db.add(payment)
 
@@ -970,7 +1021,7 @@ def _apply_payment_write(
 def sync_offline_invoice(
     data: InvoiceSyncCreate,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(worker_or_owner),
+    current_user: dict = Depends(get_billing_actor),
 ):
     """
     Accept an invoice generated while the app was offline.
@@ -1167,19 +1218,8 @@ def sync_offline_invoice(
                     ),
                 )
 
-        # FEATURE (staff sales leaderboard): validate the claimed worker
-        # actually belongs to this shop before trusting it, rather than
-        # blindly storing a client-supplied ID (which could otherwise be
-        # used to attribute a sale to an arbitrary worker row in any shop).
-        validated_worker_id = None
-        if data.sold_by_worker_id:
-            from models import Worker
-            worker_row = db.query(Worker).filter(
-                Worker.id == data.sold_by_worker_id,
-                Worker.shopkeeper_id == shop_id,
-            ).first()
-            if worker_row:
-                validated_worker_id = worker_row.id
+        # Seller identity comes exclusively from the validated billing session.
+        seller_worker_id = current_user.get("worker_id")
 
         invoice = Invoice(
             user_id=shop_id,
@@ -1199,6 +1239,9 @@ def sync_offline_invoice(
             payment_status=resolved_payment_status,
             payment_method=_normalize_invoice_payment_method(data.payment_method),
             source="OFFLINE_SYNC",
+            seller_attribution_source=(
+                "AUTHENTICATED_WORKER" if seller_worker_id else "OWNER"
+            ),
             notes=sanitize_input(
                 (
                     (data.notes or "").strip()
@@ -1210,10 +1253,25 @@ def sync_offline_invoice(
                 ),
                 "notes",
             ),
-            sold_by_worker_id=validated_worker_id,
+            sold_by_worker_id=seller_worker_id,
         )
         db.add(invoice)
         db.flush()
+
+        # Every receipt declared at the counter must have a durable payment row.
+        # This stays OWNER_RECORDED until a provider callback independently verifies it.
+        initial_payment = None
+        if resolved_paid_amount > 0:
+            initial_payment = _build_initial_invoice_payment(
+                invoice=invoice,
+                shop_id=shop_id,
+                amount=resolved_paid_amount,
+                payment_method=data.payment_method,
+                happened_at=client_timestamp or invoice.created_at,
+                source="OFFLINE_SYNC",
+            )
+            if initial_payment is not None:
+                db.add(initial_payment)
 
         inventory_changes = []
         sale_loss_total = Decimal("0.00")
@@ -1344,8 +1402,12 @@ def sync_offline_invoice(
                 "invoice_number": invoice.invoice_number,
                 "customer_id": customer_id,
                 "amount": float(invoice.paid_amount),
+                "paid_amount": float(invoice.paid_amount),
                 "payment_status": invoice.payment_status,
+                "payment_id": initial_payment.id if initial_payment is not None else None,
+                "payment_method": getattr(initial_payment.payment_method, "value", initial_payment.payment_method) if initial_payment is not None else None,
                 "source": "OFFLINE_SYNC",
+                "verification_status": initial_payment.verification_status if initial_payment is not None else "OWNER_RECORDED",
             })
 
         if inventory_changes:
@@ -1502,7 +1564,7 @@ def get_invoices(
 @router.get("/next-bill-number")
 def get_next_bill_number(
     db: Session = Depends(get_db),
-    current_user: dict = Depends(worker_or_owner),
+    current_user: dict = Depends(get_billing_actor),
 ):
     """
     Return the highest customer-facing BILL-NNNN sequence currently stored for
@@ -1554,7 +1616,7 @@ def get_next_bill_number(
 def create_invoice(
     data: InvoiceSyncCreate,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(worker_or_owner),
+    current_user: dict = Depends(get_billing_actor),
 ):
     shop_id = resolve_shop_id(current_user)
     invoice_number = sanitize_input(data.invoice_number, "invoice_number")
@@ -1735,6 +1797,10 @@ def create_invoice(
         # downstream analytics can distinguish assistant-created bills from
         # manually entered bills without excluding either from receivables.
         source="AI_ASSISTANT" if ai_assistant_invoice else "MANUAL_ENTRY",
+        sold_by_worker_id=current_user.get("worker_id"),
+        seller_attribution_source=(
+            "AUTHENTICATED_WORKER" if current_user.get("worker_id") else "OWNER"
+        ),
         notes=sanitize_input(
             (
                 (data.notes or "").strip()
@@ -1752,6 +1818,20 @@ def create_invoice(
     _normalize_new_invoice_payment_state(invoice)
     db.add(invoice)
     db.flush()
+
+    # Keep the initial cash/UPI/card receipt in the same atomic transaction
+    # as the invoice. Client-declared UPI remains owner-reported, not verified.
+    initial_payment = _build_initial_invoice_payment(
+        invoice=invoice,
+        shop_id=shop_id,
+        amount=data.paid_amount,
+        payment_method=data.payment_method,
+        happened_at=invoice.created_at,
+        source="AI_ASSISTANT" if ai_assistant_invoice else "MANUAL_ENTRY",
+    )
+    if initial_payment is not None:
+        db.add(initial_payment)
+
     sale_loss_total = Decimal("0.00")
 
     if prepared_line_items:
@@ -1904,6 +1984,18 @@ def create_invoice(
                 "source": invoice.source,
             })
         ]
+        if initial_payment is not None:
+            invoice_events.append(append_sync_event(db, {
+                "event_id": str(uuid.uuid4()),
+                "type": "payment.updated",
+                "shop_id": shop_id,
+                "invoice_id": invoice.id,
+                "invoice_number": invoice.invoice_number,
+                "amount": float(initial_payment.amount),
+                "payment_method": getattr(initial_payment.payment_method, "value", initial_payment.payment_method),
+                "source": initial_payment.source,
+                "verification_status": initial_payment.verification_status,
+            }))
         if prepared_line_items:
             invoice_events.append(append_sync_event(db, {
                 "event_id": str(uuid.uuid4()),
@@ -1964,7 +2056,7 @@ def create_invoice(
 def create_verified_payment_intent(
     data: PaymentIntentCreate,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(worker_or_owner),
+    current_user: dict = Depends(get_billing_actor),
 ):
     """Create a short-lived invoice-bound UPI intent; this alone never marks the invoice paid."""
     _require_payment_webhook_secret()
@@ -2143,6 +2235,7 @@ async def verified_payment_provider_webhook(
             shop_id=intent.shop_id,
             mode="delta",
             commit_transaction=False,
+            verified_provider=True,
         )
         if payment_result.get("duplicate"):
             # Do not let a transaction already used on another invoice settle this intent.
@@ -2371,7 +2464,7 @@ def list_payment_detection_evidence(
 def create_invoice_payment(
     data: PaymentWriteRequest,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(worker_or_owner),
+    current_user: dict = Depends(get_billing_actor),
 ):
     shop_id = resolve_shop_id(current_user)
     return _apply_payment_write(data=data, db=db, shop_id=shop_id, mode="delta")
@@ -2381,7 +2474,7 @@ def create_invoice_payment(
 def update_invoice_payment(
     data: PaymentWriteRequest,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(worker_or_owner),
+    current_user: dict = Depends(get_billing_actor),
 ):
     shop_id = resolve_shop_id(current_user)
     return _apply_payment_write(data=data, db=db, shop_id=shop_id, mode="target")
@@ -2432,7 +2525,9 @@ def get_invoice_payments(
                 "amount": float(p.amount),
                 "payment_date": p.payment_date,
                 "reference_number": p.reference_number,
-                "notes": p.notes
+                "notes": p.notes,
+                "source": p.source,
+                "verification_status": p.verification_status,
             }
             for p in payments
         ],
@@ -2518,6 +2613,9 @@ def get_invoice(
         "invoice_date":   str(invoice.invoice_date),
         "due_date":       str(invoice.due_date) if invoice.due_date else None,
         "created_at":     invoice.created_at.isoformat(),
+        "voided_at": invoice.voided_at.isoformat() if invoice.voided_at else None,
+        "voided_by_user_id": invoice.voided_by_user_id,
+        "void_reason": invoice.void_reason,
         "line_items": [
             {
                 "product_id":   li.product_id,
@@ -2556,6 +2654,11 @@ def _validate_invoice_update_status(value: str) -> str:
             status_code=422,
             detail="Payment-derived invoice statuses cannot be edited directly. Record a payment through the payment endpoint.",
         )
+    if normalized_status == "CANCELLED":
+        raise HTTPException(
+            status_code=422,
+            detail="Invoices must be voided through the dedicated void flow so stock and audit history are preserved.",
+        )
     return normalized_status
 
 
@@ -2573,6 +2676,12 @@ def update_invoice(
     ).first()
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice not found")
+
+    old_values = {
+        "status": str(getattr(invoice.status, "value", invoice.status)),
+        "notes": invoice.notes,
+        "due_date": invoice.due_date.isoformat() if invoice.due_date else None,
+    }
 
     if data.status is not None:
         invoice.status = _validate_invoice_update_status(data.status)
@@ -2615,6 +2724,24 @@ def update_invoice(
         logging.getLogger(__name__).exception('Failed to update invoice')
         raise HTTPException(status_code=500, detail="Failed to update invoice. Please try again.")
     
+    try:
+        AuditService.log_action(
+            db=db,
+            user_id=shop_id,
+            action=AuditAction.UPDATE,
+            table_name="invoices",
+            record_id=invoice.id,
+            old_values=old_values,
+            new_values={
+                "status": str(getattr(invoice.status, "value", invoice.status)),
+                "notes": invoice.notes,
+                "due_date": invoice.due_date.isoformat() if invoice.due_date else None,
+            },
+            description=f"Invoice {invoice.invoice_number} details updated.",
+        )
+    except Exception as audit_error:
+        logger.warning("Invoice update audit logging failed after commit: %s", audit_error)
+
     publish_realtime_event(update_event)
     line_items = db.query(InvoiceLineItem).filter(InvoiceLineItem.invoice_id == invoice_id).all()
     
@@ -2652,6 +2779,7 @@ def delete_invoice(
     db: Session = Depends(get_db),
     current_user: dict = Depends(owner_only),
 ):
+    """Void an unpaid invoice while retaining the permanent financial record."""
     shop_id = resolve_shop_id(current_user)
     invoice = db.query(Invoice).filter(
         Invoice.id == invoice_id,
@@ -2660,12 +2788,21 @@ def delete_invoice(
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice not found")
 
-    # Online-order stock was deducted at checkout, not invoice creation.
-    # Order cancellation/rejection owns the complete stock/payment reversal.
+    current_status = getattr(invoice.status, "value", invoice.status)
+    if str(current_status).upper() == "CANCELLED":
+        return {
+            "message": "Invoice is already voided.",
+            "status": "CANCELLED",
+            "already_voided": True,
+            "stock_restored": 0,
+            "financial_history_retained": True,
+        }
+
+    # Online-order stock/payment reversals belong to the order cancellation flow.
     if str(invoice.source or "").upper() == "ONLINE_ORDER":
         raise HTTPException(
             status_code=409,
-            detail="Online-order invoices cannot be deleted independently. Cancel or reject the linked order so stock and payment records are reversed together.",
+            detail="Online-order invoices cannot be voided independently. Cancel or reject the linked order so stock and payment records are reversed together.",
         )
 
     recorded_payment = db.query(Payment.id).filter(
@@ -2674,11 +2811,18 @@ def delete_invoice(
     if recorded_payment or Decimal(str(invoice.paid_amount or 0)) > Decimal("0.00"):
         raise HTTPException(
             status_code=409,
-            detail="This invoice has recorded payments. Reverse or reconcile those payments before deleting the invoice.",
+            detail="This invoice has recorded payments. Reverse or reconcile those payments before voiding the invoice.",
         )
 
-    # Restore only stock supported by a persisted outbound movement.
-    # Every restoration writes the matching inbound movement in this transaction.
+    old_values = {
+        "status": str(current_status),
+        "total_amount": float(invoice.total_amount or 0),
+        "paid_amount": float(invoice.paid_amount or 0),
+        "invoice_number": invoice.invoice_number,
+    }
+
+    # Restore only quantities backed by persisted outbound movements.
+    # Each stock reversal has a stable key, so retrying a void cannot double-add stock.
     outbound_movements = (
         db.query(StockMovement)
         .join(Product, Product.id == StockMovement.product_id)
@@ -2702,7 +2846,7 @@ def delete_invoice(
         if product is None:
             continue
 
-        reversal_key = f"invoice-delete:{shop_id}:{invoice.id}:{movement.id}"
+        reversal_key = f"invoice-void:{shop_id}:{invoice.id}:{movement.id}"
         already_reversed = db.query(StockMovement.id).filter(
             StockMovement.idempotency_key == reversal_key
         ).first()
@@ -2716,7 +2860,7 @@ def delete_invoice(
             product_id=product.id,
             movement_type="IN",
             quantity=quantity,
-            reason="Invoice deletion stock reversal",
+            reason="Voided invoice stock reversal",
             reference_id=invoice.invoice_number,
             idempotency_key=reversal_key,
         ))
@@ -2727,52 +2871,82 @@ def delete_invoice(
             "current_stock": float(product.current_stock),
         })
 
-    # Payment rows are protected above. Remove the linked sale-loss adjustment
-    # and journal entries so deleted unpaid invoices do not leave stale expenses.
-    db.query(ShopExpense).filter(
-        ShopExpense.shop_id == shop_id,
-        ShopExpense.category == "SALE_LOSS",
-        ShopExpense.reference_id == invoice.invoice_number,
-    ).delete(synchronize_session=False)
-    db.query(UniversalTransaction).filter(
-        UniversalTransaction.shop_id == shop_id,
-        UniversalTransaction.reference_id == invoice.invoice_number,
-    ).delete(synchronize_session=False)
+    # Do not delete invoices, line items, stock movements, expenses, or journal rows.
+    # The status and void metadata preserve the business history for audit/export.
+    now = datetime.utcnow()
+    invoice.status = InvoiceStatus.CANCELLED
+    invoice.voided_at = now
+    invoice.voided_by_user_id = shop_id
+    invoice.void_reason = "Voided by shop owner; unpaid invoice"
+    invoice.updated_at = now
 
-    deleted_event = {
+    void_event = {
         "event_id": str(uuid.uuid4()),
-        "type": "invoice.deleted",
+        "type": "invoice.updated",
         "shop_id": shop_id,
         "invoice_id": invoice.id,
         "invoice_number": invoice.invoice_number,
+        "status": "CANCELLED",
+        "change": "invoice_voided",
+        "voided_at": now.isoformat() + "Z",
+        "financial_history_retained": True,
     }
-    inv_changed_event = (
+    inventory_event = (
         {
             "event_id": str(uuid.uuid4()),
             "type": "inventory.changed",
             "shop_id": shop_id,
-            "reference_type": "INVOICE_DELETED",
+            "reference_type": "INVOICE_VOIDED",
             "reference_id": str(invoice.id),
             "changes": restored_changes,
         }
         if restored_changes
         else None
     )
+
     try:
-        db.delete(invoice)
-        append_sync_event(db, deleted_event)
-        if inv_changed_event is not None:
-            append_sync_event(db, inv_changed_event)
+        append_sync_event(db, void_event)
+        if inventory_event is not None:
+            append_sync_event(db, inventory_event)
         db.commit()
     except Exception:
         db.rollback()
-        logger.exception("Failed to delete invoice")
-        raise HTTPException(status_code=500, detail="Failed to delete invoice. Please try again.")
+        logger.exception("Failed to void invoice")
+        raise HTTPException(status_code=500, detail="Invoice void failed. Please retry.")
 
-    publish_realtime_event(deleted_event)
-    if inv_changed_event is not None:
-        publish_realtime_event(inv_changed_event)
+    # Audit and realtime publishing happen after commit. They must not make
+    # a successful void look failed merely because an auxiliary system is down.
+    try:
+        AuditService.log_action(
+            db=db,
+            user_id=shop_id,
+            action=AuditAction.UPDATE,
+            table_name="invoices",
+            record_id=invoice.id,
+            old_values=old_values,
+            new_values={
+                "status": "CANCELLED",
+                "voided_at": now.isoformat() + "Z",
+                "voided_by_user_id": shop_id,
+                "void_reason": invoice.void_reason,
+                "stock_restored": restored_changes,
+                "financial_history_retained": True,
+            },
+            description=f"Invoice {invoice.invoice_number} voided; original financial records retained.",
+        )
+    except Exception as audit_error:
+        logger.warning("Invoice void audit logging failed after commit: %s", audit_error)
+
+    try:
+        publish_realtime_event(void_event)
+        if inventory_event is not None:
+            publish_realtime_event(inventory_event)
+    except Exception as event_error:
+        logger.warning("Invoice void realtime publish failed after commit: %s", event_error)
     return {
-        "message": "Invoice deleted securely.",
+        "message": "Invoice voided. Original invoice and financial history were retained.",
+        "status": "CANCELLED",
+        "already_voided": False,
         "stock_restored": len(restored_changes),
+        "financial_history_retained": True,
     }

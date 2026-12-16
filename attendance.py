@@ -14,13 +14,19 @@ import json
 import uuid
 import logging
 from db import sessionLocal, get_db
-from security import get_current_user as check_current_user
+from security import get_current_user as check_current_user, owner_only
 from models import Attendance, AttendanceStatus, LeaveRequest, User, Worker
 from durable_sync import append_sync_event
 from realtime import publish_realtime_event
 
 router = APIRouter(prefix="/api/attendance", tags=["attendance"])
 logger = logging.getLogger(__name__)
+
+
+def owner_shop_id(current_user: dict = Depends(owner_only)) -> int:
+    """Resolve the authenticated owner for staff-directory administration."""
+    return int(current_user["user_id"])
+
 
 # The attendance day has exactly two shifts. These windows and indices are
 # shared by live check-in, offline snapshots, history and auto-checkout.
@@ -297,7 +303,7 @@ def _worker_public_payload(worker) -> dict:
 @router.post("/workers")
 def create_worker(
     worker_data: WorkerCreate,
-    user_id: int = Depends(check_current_user),
+    user_id: int = Depends(owner_shop_id),
     db: Session = Depends(get_db)
 ):
     """Create a new worker for a shopkeeper"""
@@ -317,7 +323,7 @@ def create_worker(
 
 @router.get("/workers")
 def get_workers(
-    user_id: int = Depends(check_current_user),
+    user_id: int = Depends(owner_shop_id),
     db: Session = Depends(get_db)
 ):
     """Return worker records for the authenticated shopkeeper only."""
@@ -358,7 +364,7 @@ def get_workers(
 def update_worker(
     worker_id: int,
     data: WorkerUpdate,
-    user_id: int = Depends(check_current_user),
+    user_id: int = Depends(owner_shop_id),
     db: Session = Depends(get_db)
 ):
     """Update worker details belonging to the authenticated shopkeeper."""
@@ -384,25 +390,42 @@ def update_worker(
 @router.delete("/workers/{worker_id}")
 def delete_worker(
     worker_id: int,
-    user_id: int = Depends(check_current_user),
+    user_id: int = Depends(owner_shop_id),
     db: Session = Depends(get_db)
 ):
-    """Delete a worker from the database"""
+    """Deactivate a worker without deleting attendance or attributed sales history."""
+    from models import WorkerBillingSession
+
     worker = db.query(Worker).filter(
         Worker.id == worker_id,
-        Worker.shopkeeper_id == user_id  # Fixed: use shopkeeper_id not shop_id
-    ).first()
+        Worker.shopkeeper_id == user_id,
+    ).with_for_update().first()
     if not worker:
         raise HTTPException(status_code=404, detail="Worker not found")
-    
-    db.delete(worker)
+
+    worker.status = "inactive"
+    worker.billing_pin_hash = None
+    worker.billing_auth_version = int(worker.billing_auth_version or 1) + 1
+    worker.billing_pin_failed_attempts = 0
+    worker.billing_pin_locked_until = None
+    now = datetime.utcnow()
+    db.query(WorkerBillingSession).filter(
+        WorkerBillingSession.worker_id == worker_id,
+        WorkerBillingSession.shop_id == user_id,
+        WorkerBillingSession.revoked_at.is_(None),
+    ).update({"revoked_at": now}, synchronize_session=False)
     try:
         db.commit()
     except Exception as e:
         db.rollback()
-        logging.getLogger(__name__).exception('Failed to delete worker')
-        raise HTTPException(status_code=500, detail="Failed to delete worker. Please try again.")
-    return {"message": "Worker deleted successfully", "worker_id": worker_id}
+        logging.getLogger(__name__).exception("Failed to deactivate worker")
+        raise HTTPException(status_code=500, detail="Failed to deactivate worker. Please try again.")
+    return {
+        "message": "Worker deactivated. Historical attendance and sales records were retained.",
+        "worker_id": worker_id,
+        "status": "inactive",
+        "billing_sessions_revoked": True,
+    }
 
 
 # ==================== PYDANTIC MODELS ====================

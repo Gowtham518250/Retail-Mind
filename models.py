@@ -605,20 +605,23 @@ class Invoice(Base):
     payment_status = Column(Enum(PaymentStatus, name="payment_status"), default=PaymentStatus.UNPAID, index=True)
     payment_method = Column(String(50))
     source = Column(String(50), default="MANUAL_ENTRY") # OFFLINE_SYNC, ONLINE_ORDER, MANUAL_ENTRY
-    # FEATURE (staff sales leaderboard): which staff member made this sale,
-    # if any. Nullable and defaults to NULL for owner-made sales and for
-    # every pre-existing invoice row - this is purely additive and changes
-    # no existing behavior. Not a security boundary: the JWT for a "worker"
-    # role identifies the shop, not the individual staff member (there is
-    # no per-worker login), so this is self-reported by the client (the
-    # active-worker selector) rather than cryptographically enforced.
-    # That's an acceptable tradeoff for a leaderboard/analytics feature,
-    # but this column should NOT be used to gate authorization decisions.
+    # Seller attribution is assigned by the backend from the validated,
+    # short-lived worker billing session; client-supplied worker IDs are ignored.
+    # Owner-created invoices remain unattributed unless an audited manager flow
+    # explicitly assigns a seller.
     sold_by_worker_id = Column(Integer, ForeignKey("workers.id", ondelete="SET NULL"), nullable=True, index=True)
+    # AUTHENTICATED_WORKER is only written by a validated cashier session.
+    # Legacy seller IDs without this marker are unverified historical data.
+    seller_attribution_source = Column(String(32), nullable=True)
     notes = Column(Text)
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
     branch_id = Column(Integer, ForeignKey("retail_branches.id", ondelete="SET NULL"), nullable=True, index=True)
+    # Voiding is a reversible business action: retain the invoice and its lines,
+    # payments, and stock movements as the permanent financial record.
+    voided_at = Column(DateTime, nullable=True)
+    voided_by_user_id = Column(Integer, nullable=True)
+    void_reason = Column(String(255), nullable=True)
     
     # 🔧 FIX: Added unique constraint on (user_id, offline_id) for idempotency
     __table_args__ = (
@@ -675,6 +678,10 @@ class Payment(Base):
     # Retrying the same offline payment must never create a second Payment row.
     idempotency_key = Column(String(128), unique=True, nullable=True, index=True)
     idempotency_payload_hash = Column(String(64), nullable=True)
+    source = Column(String(50), nullable=True)
+    # Client/device-entered receipts are owner-reported, not bank-confirmed.
+    # Only a signed provider callback may write PROVIDER_VERIFIED.
+    verification_status = Column(String(24), nullable=False, default="OWNER_RECORDED", server_default="OWNER_RECORDED")
 
     # Relationship
     invoice = relationship("Invoice", back_populates="payments")
@@ -1128,6 +1135,13 @@ class DailyReport(Base):
     cash_collected = Column(Numeric(10, 2), default=0)
     upi_collected = Column(Numeric(10, 2), default=0)
     card_collected = Column(Numeric(10, 2), default=0)
+    transfer_collected = Column(Numeric(12, 2), nullable=False, default=0, server_default="0")
+    cheque_collected = Column(Numeric(12, 2), nullable=False, default=0, server_default="0")
+    upi_verified_collected = Column(Numeric(12, 2), nullable=False, default=0, server_default="0")
+    upi_unverified_collected = Column(Numeric(12, 2), nullable=False, default=0, server_default="0")
+    credit_outstanding = Column(Numeric(12, 2), nullable=False, default=0, server_default="0")
+    unmatched_receipts = Column(Numeric(12, 2), nullable=False, default=0, server_default="0")
+    payment_ledger_overage = Column(Numeric(12, 2), nullable=False, default=0, server_default="0")
     
     whatsapp_sent = Column(Boolean, default=False)
     whatsapp_sent_at = Column(DateTime)
@@ -1183,12 +1197,40 @@ class Worker(Base):
     position = Column(String(100), default="Staff")
     join_date = Column(Date, server_default=func.now())
     status = Column(String(20), default="active")  # active, inactive, suspended
-    pin = Column(String(10))  # Attendance access PIN
-    
+    pin = Column(String(10))  # Legacy attendance PIN; not used for billing login.
+    billing_pin_hash = Column(String(255), nullable=True)
+    billing_auth_version = Column(Integer, nullable=False, default=1, server_default="1")
+    billing_pin_failed_attempts = Column(Integer, nullable=False, default=0, server_default="0")
+    billing_pin_locked_until = Column(DateTime, nullable=True)
+
     # Relationship to shopkeeper (User)
     shopkeeper = relationship("User", foreign_keys=[shopkeeper_id])
     attendance = relationship("Attendance", foreign_keys="Attendance.worker_id", back_populates="worker")
-    
+
+
+class WorkerBillingSession(Base):
+    """Revocable, short-lived access session for an individual cashier."""
+    __tablename__ = "worker_billing_sessions"
+    __table_args__ = (
+        Index("ix_worker_billing_session_worker_active", "worker_id", "revoked_at", "expires_at"),
+        Index("ix_worker_billing_session_shop_active", "shop_id", "revoked_at", "expires_at"),
+        Index("uq_worker_billing_session_offline_attribution_hash", "offline_attribution_hash", unique=True),
+    )
+
+    id = Column(Integer, primary_key=True)
+    worker_id = Column(Integer, ForeignKey("workers.id", ondelete="CASCADE"), nullable=False, index=True)
+    shop_id = Column(Integer, ForeignKey("user_details.id", ondelete="CASCADE"), nullable=False, index=True)
+    token_hash = Column(String(64), nullable=False, unique=True)
+    offline_attribution_hash = Column(String(64), nullable=True)
+    offline_attribution_expires_at = Column(DateTime, nullable=True, index=True)
+    device_id = Column(String(100), nullable=True)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    revoked_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, nullable=False, server_default=func.now())
+    last_seen_at = Column(DateTime, nullable=True)
+
+
+
 
 
 # ==================== KHATA / LEDGER MANAGEMENT ====================
