@@ -15,6 +15,26 @@ import redis
 
 logger = logging.getLogger("retail_mind.rate_limiter")
 
+class SharedRateLimiterUnavailable(RuntimeError):
+    """Raised when production requires Redis but a shared counter is unavailable."""
+
+
+def _distributed_rate_limits_required() -> bool:
+    return os.getenv("REQUIRE_DISTRIBUTED_RATE_LIMITING", "").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+
+
+def _rate_limit_unavailable_response() -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content={
+            "error": "rate_limit_backend_unavailable",
+            "message": "Shared rate limiting is temporarily unavailable. Please retry.",
+        },
+    )
+
+
 REDIS_URL = os.getenv("REDIS_URL")
 REDIS_RETRY_INTERVAL_SECONDS = 30
 try:
@@ -195,8 +215,8 @@ class RateLimiter:
         route_window = max(1, int(window_seconds if window_seconds is not None else self.window))
         self.endpoint_windows[endpoint] = max(self.endpoint_windows[endpoint], route_window)
         
-        # Prefer shared Redis counters, but keep serving requests if Redis is
-        # unavailable. The Lua script increments and assigns expiry atomically.
+        # Prefer shared Redis counters. Production can require Redis so a
+        # worker-local fallback never silently multiplies configured limits.
         if _redis_available():
             try:
                 key = self._get_redis_key(ip, endpoint)
@@ -210,8 +230,12 @@ class RateLimiter:
                 return False, 0
             except Exception as error:
                 _mark_redis_unavailable(error, "request counter")
-        
-        # In-memory fallback
+                if _distributed_rate_limits_required():
+                    raise SharedRateLimiterUnavailable from error
+        elif _distributed_rate_limits_required():
+            raise SharedRateLimiterUnavailable
+
+        # In-memory fallback is limited to explicitly non-production environments.
         timestamps = self.requests[ip][endpoint]
         
         # Remove timestamps outside this route's configured window.
@@ -241,8 +265,12 @@ class RateLimiter:
                 return max_requests
             except Exception as error:
                 _mark_redis_unavailable(error, "remaining-count lookup")
-        
-        # In-memory fallback
+                if _distributed_rate_limits_required():
+                    raise SharedRateLimiterUnavailable from error
+        elif _distributed_rate_limits_required():
+            raise SharedRateLimiterUnavailable
+
+        # In-memory fallback is limited to explicitly non-production environments.
         now = time.time()
         timestamps = self.requests[ip][endpoint]
         
@@ -313,9 +341,12 @@ def rate_limit_endpoint(
                 else rate_limiter.limits.get(endpoint, rate_limiter.limits["default"])
             )
             resolved_window = window_seconds if window_seconds is not None else rate_limiter.window
-            allowed, remaining = rate_limiter.is_allowed(
-                ip, endpoint, resolved_limit, resolved_window
-            )
+            try:
+                allowed, remaining = rate_limiter.is_allowed(
+                    ip, endpoint, resolved_limit, resolved_window
+                )
+            except SharedRateLimiterUnavailable:
+                return _rate_limit_unavailable_response()
 
             headers = {
                 "X-RateLimit-Limit": str(resolved_limit),
@@ -359,9 +390,12 @@ def rate_limit_endpoint(
                 else rate_limiter.limits.get(endpoint, rate_limiter.limits["default"])
             )
             resolved_window = window_seconds if window_seconds is not None else rate_limiter.window
-            allowed, remaining = rate_limiter.is_allowed(
-                ip, endpoint, resolved_limit, resolved_window
-            )
+            try:
+                allowed, remaining = rate_limiter.is_allowed(
+                    ip, endpoint, resolved_limit, resolved_window
+                )
+            except SharedRateLimiterUnavailable:
+                return _rate_limit_unavailable_response()
 
             headers = {
                 "X-RateLimit-Limit": str(resolved_limit),
@@ -572,9 +606,30 @@ class GlobalRateLimitMiddleware:
             xff, xri, direct_host, cf_connecting_ip=cf_connecting_ip
         )
 
-        allowed, remaining = rate_limiter.is_allowed(
-            ip, bucket, max_requests=limit, window_seconds=self.window_seconds
-        )
+        try:
+            allowed, remaining = rate_limiter.is_allowed(
+                ip, bucket, max_requests=limit, window_seconds=self.window_seconds
+            )
+        except SharedRateLimiterUnavailable:
+            body = json.dumps({
+                "error": "rate_limit_backend_unavailable",
+                "message": "Shared rate limiting is temporarily unavailable. Please retry.",
+            }).encode("utf-8")
+            await send({
+                "type": "http.response.start",
+                "status": 503,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                    (b"retry-after", b"5"),
+                ],
+            })
+            await send({
+                "type": "http.response.body",
+                "body": body,
+                "more_body": False,
+            })
+            return
         reset_at = str(int(time.time()) + self.window_seconds)
         rl_headers = [
             (b"x-ratelimit-limit", str(limit).encode("ascii")),
