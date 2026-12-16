@@ -680,6 +680,10 @@ class Payment(Base):
     # Retrying the same offline payment must never create a second Payment row.
     idempotency_key = Column(String(128), unique=True, nullable=True, index=True)
     idempotency_payload_hash = Column(String(64), nullable=True)
+    source = Column(String(50), nullable=True)
+    # Client/device-entered receipts are owner-reported, not bank-confirmed.
+    # Only a signed provider callback may write PROVIDER_VERIFIED.
+    verification_status = Column(String(24), nullable=False, default="OWNER_RECORDED", server_default="OWNER_RECORDED")
 
     # Relationship
     invoice = relationship("Invoice", back_populates="payments")
@@ -1135,6 +1139,8 @@ class DailyReport(Base):
     card_collected = Column(Numeric(10, 2), default=0)
     transfer_collected = Column(Numeric(12, 2), nullable=False, default=0, server_default="0")
     cheque_collected = Column(Numeric(12, 2), nullable=False, default=0, server_default="0")
+    upi_verified_collected = Column(Numeric(12, 2), nullable=False, default=0, server_default="0")
+    upi_unverified_collected = Column(Numeric(12, 2), nullable=False, default=0, server_default="0")
     credit_outstanding = Column(Numeric(12, 2), nullable=False, default=0, server_default="0")
     unmatched_receipts = Column(Numeric(12, 2), nullable=False, default=0, server_default="0")
     payment_ledger_overage = Column(Numeric(12, 2), nullable=False, default=0, server_default="0")
