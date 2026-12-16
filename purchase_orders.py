@@ -27,6 +27,9 @@ from durable_sync import append_sync_event
 router = APIRouter(prefix="/purchase-orders", tags=["Purchase Orders"])
 
 
+_CENT = Decimal("0.01")
+
+
 class POItem(BaseModel):
     product_id: Optional[int] = None
     product_name: Optional[str] = None
