@@ -81,7 +81,7 @@ def upgrade():
     if "offline_attribution_hash" not in session_columns:
         op.add_column(
             "worker_billing_sessions",
-            sa.Column("offline_attribution_hash", sa.String(length=64), nullable=True, unique=True),
+            sa.Column("offline_attribution_hash", sa.String(length=64), nullable=True),
         )
     if "offline_attribution_expires_at" not in session_columns:
         op.add_column(
@@ -117,7 +117,7 @@ def upgrade():
             "worker_billing_sessions",
             ["offline_attribution_expires_at"],
         )
-    if "uq_worker_billing_sessions_offline_attribution_hash" not in indexes:
+    if "uq_worker_billing_session_offline_attribution_hash" not in indexes:
         op.create_index(
             "uq_worker_billing_sessions_offline_attribution_hash",
             "worker_billing_sessions",
