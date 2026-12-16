@@ -1240,6 +1240,9 @@ def sync_offline_invoice(
             payment_method=_normalize_invoice_payment_method(data.payment_method),
             source="OFFLINE_SYNC",
             sold_by_worker_id=current_user.get("worker_id"),
+            seller_attribution_source=(
+                "AUTHENTICATED_WORKER" if current_user.get("worker_id") else "OWNER"
+            ),
             notes=sanitize_input(
                 (
                     (data.notes or "").strip()
@@ -1795,6 +1798,10 @@ def create_invoice(
         # downstream analytics can distinguish assistant-created bills from
         # manually entered bills without excluding either from receivables.
         source="AI_ASSISTANT" if ai_assistant_invoice else "MANUAL_ENTRY",
+        sold_by_worker_id=current_user.get("worker_id"),
+        seller_attribution_source=(
+            "AUTHENTICATED_WORKER" if current_user.get("worker_id") else "OWNER"
+        ),
         notes=sanitize_input(
             (
                 (data.notes or "").strip()
