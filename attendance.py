@@ -387,22 +387,36 @@ def delete_worker(
     user_id: int = Depends(check_current_user),
     db: Session = Depends(get_db)
 ):
-    """Delete a worker from the database"""
+    """Deactivate a worker without deleting attendance or attributed sales history."""
+    from models import WorkerBillingSession
+
     worker = db.query(Worker).filter(
         Worker.id == worker_id,
-        Worker.shopkeeper_id == user_id  # Fixed: use shopkeeper_id not shop_id
-    ).first()
+        Worker.shopkeeper_id == user_id,
+    ).with_for_update().first()
     if not worker:
         raise HTTPException(status_code=404, detail="Worker not found")
-    
-    db.delete(worker)
+
+    worker.status = "inactive"
+    worker.billing_auth_version = int(worker.billing_auth_version or 1) + 1
+    now = datetime.utcnow()
+    db.query(WorkerBillingSession).filter(
+        WorkerBillingSession.worker_id == worker_id,
+        WorkerBillingSession.shop_id == user_id,
+        WorkerBillingSession.revoked_at.is_(None),
+    ).update({"revoked_at": now}, synchronize_session=False)
     try:
         db.commit()
     except Exception as e:
         db.rollback()
-        logging.getLogger(__name__).exception('Failed to delete worker')
-        raise HTTPException(status_code=500, detail="Failed to delete worker. Please try again.")
-    return {"message": "Worker deleted successfully", "worker_id": worker_id}
+        logging.getLogger(__name__).exception("Failed to deactivate worker")
+        raise HTTPException(status_code=500, detail="Failed to deactivate worker. Please try again.")
+    return {
+        "message": "Worker deactivated. Historical attendance and sales records were retained.",
+        "worker_id": worker_id,
+        "status": "inactive",
+        "billing_sessions_revoked": True,
+    }
 
 
 # ==================== PYDANTIC MODELS ====================
