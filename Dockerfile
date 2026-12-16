@@ -31,4 +31,10 @@ USER appuser
 
 # gunicorn.conf.py defaults to port 10000 and honours the platform PORT.
 EXPOSE 10000
+
+# The liveness endpoint does not depend on PostgreSQL or Redis and is safe
+# for container orchestration health checks.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD python -c "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.getenv('PORT', '10000') + '/health/live', timeout=3).read()"
+
 CMD ["gunicorn", "--config", "gunicorn.conf.py", "production_app:app"]
