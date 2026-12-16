@@ -1,0 +1,45 @@
+name: OCI deployment validation
+
+on:
+  pull_request:
+    paths:
+      - "infrastructure/oci/**"
+      - "Dockerfile"
+      - "requirements.txt"
+      - ".dockerignore"
+      - ".gitignore"
+  push:
+    branches:
+      - "infra/oci-cloudflare-zero-cost"
+    paths:
+      - "infrastructure/oci/**"
+      - "Dockerfile"
+      - "requirements.txt"
+      - ".dockerignore"
+      - ".gitignore"
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Prepare non-secret sample environment files
+        run: |
+          cp infrastructure/oci/.env.oci.example .env.oci
+          cp infrastructure/oci/.env.oci.app.example .env.oci.app
+
+      - name: Validate Docker Compose configuration
+        run: |
+          docker compose --project-name retailmind --env-file .env.oci \
+            --file infrastructure/oci/compose.yaml config --quiet
+
+      - name: Validate shell scripts
+        run: |
+          bash -n infrastructure/oci/bootstrap-ubuntu.sh
+          bash -n infrastructure/oci/deploy.sh
+          bash -n infrastructure/oci/backup.sh

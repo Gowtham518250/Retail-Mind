@@ -49,3 +49,7 @@ staging-ai-eval.json
 coverage.xml
 htmlcov/
 CREDENTIALS_CLEANUP_DONE.txt
+
+# OCI deployment secrets (never commit)
+/.env.oci
+/.env.oci.app
