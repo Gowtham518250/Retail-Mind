@@ -1,4 +1,5 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
+from security import platform_admin_only
 import socket
 import os
 import logging
@@ -8,7 +9,7 @@ logger = logging.getLogger(__name__)
 
 
 @router.get("/test-smtp-conn")
-def test_smtp_conn():
+def test_smtp_conn(_admin: dict = Depends(platform_admin_only)):
     """Attempt a TCP connection to the SMTP server/port to verify outbound networking."""
     host = os.getenv("SMTP_SERVER", "smtp.gmail.com")
     port = int(os.getenv("SMTP_PORT", "587"))
