@@ -1214,13 +1214,14 @@ class WorkerBillingSession(Base):
     __table_args__ = (
         Index("ix_worker_billing_session_worker_active", "worker_id", "revoked_at", "expires_at"),
         Index("ix_worker_billing_session_shop_active", "shop_id", "revoked_at", "expires_at"),
+        Index("uq_worker_billing_session_offline_attribution_hash", "offline_attribution_hash", unique=True),
     )
 
     id = Column(Integer, primary_key=True)
     worker_id = Column(Integer, ForeignKey("workers.id", ondelete="CASCADE"), nullable=False, index=True)
     shop_id = Column(Integer, ForeignKey("user_details.id", ondelete="CASCADE"), nullable=False, index=True)
     token_hash = Column(String(64), nullable=False, unique=True)
-    offline_attribution_hash = Column(String(64), nullable=True, unique=True)
+    offline_attribution_hash = Column(String(64), nullable=True)
     offline_attribution_expires_at = Column(DateTime, nullable=True, index=True)
     device_id = Column(String(100), nullable=True)
     expires_at = Column(DateTime, nullable=False, index=True)
