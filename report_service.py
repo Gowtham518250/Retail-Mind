@@ -7,7 +7,7 @@ Generate daily WhatsApp reports with revenue, expenses, profit, top product
 import logging
 from sqlalchemy.orm import Session
 from models import DailyReport, Invoice, InvoiceStatus, Payment, Product, ShopExpense, StockMovement
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sales_recognition import recognized_invoice_filters
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -173,7 +173,10 @@ class ReportService:
             StockMovement.movement_type == "OUT",
             StockMovement.created_at >= start_utc,
             StockMovement.created_at < end_utc,
-            StockMovement.reference_id.notin_(cancelled_invoice_numbers),
+            or_(
+                StockMovement.reference_id.is_(None),
+                StockMovement.reference_id.notin_(cancelled_invoice_numbers),
+            ),
         ).group_by(Product.product_name).order_by(
             func.sum(StockMovement.quantity).desc()
         ).first()
