@@ -880,6 +880,38 @@ def customer_login(
     }
 
 
+@router.post("/customer/logout")
+def customer_logout(
+    current_user: dict = Depends(get_active_store_customer),
+    db: Session = Depends(get_db),
+):
+    """Revoke every active storefront-customer access token on this account."""
+    customer = (
+        db.query(OnlineCustomerAuth)
+        .filter(OnlineCustomerAuth.id == int(current_user["user_id"]))
+        .with_for_update()
+        .first()
+    )
+    if not customer or not customer.is_active:
+        raise HTTPException(status_code=401, detail="Customer account is no longer available.")
+
+    customer.auth_version = int(customer.auth_version or 1) + 1
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("Customer logout could not revoke the session version")
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to revoke customer sessions right now. Please retry.",
+        )
+
+    return {
+        "success": True,
+        "message": "Logged out from all customer devices.",
+    }
+
+
 @router.get("/customer/me")
 def get_current_customer(
     db: Session = Depends(get_db),
