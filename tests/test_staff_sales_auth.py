@@ -17,6 +17,13 @@ from invoices_billing import (
     update_invoice_payment,
 )
 from models import Worker, WorkerBillingSession
+from attendance import (
+    owner_shop_id,
+    create_worker,
+    get_workers,
+    update_worker,
+    delete_worker,
+)
 from security import _validated_access_user_id
 from staff_sales import (
     WORKER_BILLING_SESSION_HOURS,
@@ -245,6 +252,13 @@ def test_leaderboard_is_owner_only_and_excludes_cancelled_or_draft_invoices():
     assert "recognized_invoice_filters()" in source
     assert "items_sold" in source
     assert "total_sales" in source
+
+
+def test_worker_directory_management_is_owner_only():
+    assert _route_dependency(owner_shop_id, "current_user") is not None
+    for route in (create_worker, get_workers, update_worker, delete_worker):
+        parameter = "user_id"
+        assert _route_dependency(route, parameter).__name__ == "owner_shop_id"
 
 
 def test_attendance_worker_delete_preserves_historical_identity():
