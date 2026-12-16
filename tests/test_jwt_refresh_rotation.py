@@ -279,7 +279,7 @@ def test_legacy_opaque_refresh_token_rotates_to_tracked_jwt_session():
     old_row = RefreshToken(
         user_id=user.id,
         token_hash=token_fingerprint(old_refresh),
-        expires_at=datetime.utcnow() + timedelta(days=7),
+        expires_at=datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(days=7),
         is_valid=True,
     )
     try:
@@ -329,7 +329,18 @@ def test_legacy_opaque_refresh_token_rotates_to_tracked_jwt_session():
         ).one()
         assert new_session.refresh_token_id == new_record.id
 
-        assert SessionService.refresh_access_token(db, old_refresh)["error"] == "Invalid refresh token"
+        replay = SessionService.refresh_access_token(db, old_refresh)
+        assert "reuse detected" in replay["error"].lower()
+
+        db.expire_all()
+        new_record = db.query(RefreshToken).filter(
+            RefreshToken.token_hash == token_fingerprint(result["refresh_token"])
+        ).one()
+        new_session = db.query(SessionToken).filter(
+            SessionToken.access_token_hash == token_fingerprint(result["access_token"])
+        ).one()
+        assert new_record.is_valid is False
+        assert new_session.is_active is False
     finally:
         _cleanup_user(db, user.id)
         db.close()
