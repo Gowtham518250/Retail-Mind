@@ -10,15 +10,19 @@ from pathlib import Path
 # This EB environment is a single EC2 instance behind one Nginx proxy.
 # Keep the trusted-hop default in application startup rather than an
 # .ebextensions option, which forces a CloudFormation configuration update.
-if Path("/opt/elasticbeanstalk").exists():
+_IS_ELASTIC_BEANSTALK = Path("/opt/elasticbeanstalk").exists()
+if _IS_ELASTIC_BEANSTALK:
     os.environ.setdefault("TRUSTED_PROXY_HOPS", "1")
-    # Do not use per-worker in-memory security counters in the production
-    # Elastic Beanstalk deployment. An explicit SSM value may override this.
-    os.environ.setdefault("REQUIRE_DISTRIBUTED_RATE_LIMITING", "true")
 
 from aws_runtime_config import load_aws_runtime_parameters
 
 load_aws_runtime_parameters()
+# Elastic Beanstalk must never fall back to per-worker in-memory security
+# counters. Configure REDIS_URL in SSM before deployment; requests fail closed
+# and readiness remains unhealthy while the shared limiter is unavailable.
+if _IS_ELASTIC_BEANSTALK:
+    os.environ["REQUIRE_DISTRIBUTED_RATE_LIMITING"] = "true"
+
 # Production must never expose diagnostic routers, even if an environment
 # variable or SSM parameter was accidentally set to true.
 os.environ["ENABLE_DEBUG_ROUTES"] = "false"
