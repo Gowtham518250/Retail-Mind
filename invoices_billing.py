@@ -2520,6 +2520,8 @@ def get_invoice(
         "created_at":     invoice.created_at.isoformat(),
         "line_items": [
             {
+                "id":            li.id,
+                "invoice_line_item_id": li.id,
                 "product_id":   li.product_id,
                 "product_name": li.description,
                 "quantity":     float(li.quantity),

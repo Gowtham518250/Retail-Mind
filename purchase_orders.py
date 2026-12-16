@@ -83,6 +83,29 @@ def _money(value) -> Decimal:
     return Decimal(str(value or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
+def _net_purchase_unit_cost(unit_cost, line_discount, ordered_quantity) -> Decimal:
+    """Spread a PO line discount over all ordered units before adding landed costs."""
+    quantity = Decimal(str(ordered_quantity or 0))
+    if quantity <= 0:
+        raise HTTPException(status_code=422, detail="Purchase-order quantity must be greater than zero.")
+    cost = _money(unit_cost)
+    discount = _money(line_discount)
+    line_total = quantity * cost
+    if discount > line_total:
+        raise HTTPException(status_code=422, detail="Line discount cannot exceed the purchase line amount.")
+    return max(Decimal("0"), cost - discount / quantity).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def _landed_unit_cost(net_unit_cost, received_quantity, allocated_extra_cost) -> Decimal:
+    """Add the allocated portion of freight/other charges to the received quantity."""
+    quantity = Decimal(str(received_quantity or 0))
+    if quantity <= 0:
+        raise HTTPException(status_code=422, detail="Received quantity must be greater than zero.")
+    net_cost = Decimal(str(net_unit_cost))
+    extra_cost = _money(allocated_extra_cost)
+    return ((net_cost * quantity + extra_cost) / quantity).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
 _STOCK_QUANTITY_STEP = Decimal("0.001")
 _MAX_STOCK_QUANTITY = Decimal("999999999.999")
 

@@ -2165,6 +2165,7 @@ class SalesReturn(Base):
     refund_method = Column(String(40), nullable=True)
     refund_reference = Column(String(120), nullable=True)
     refund_recorded_at = Column(DateTime, nullable=True)
+    refunds_json = Column(Text, nullable=False, default="[]", server_default="[]")
     lines_json = Column(Text, nullable=False)
     idempotency_key = Column(String(128), nullable=False)
     created_at = Column(DateTime, nullable=False, server_default=func.now())

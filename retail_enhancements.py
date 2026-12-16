@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi.responses import Response
 from PIL import Image, ImageOps
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
@@ -141,6 +142,38 @@ def bulk_update_product_prices(
         db.rollback()
         raise HTTPException(status_code=500, detail="Bulk price update failed; no changes were saved.") from exc
     return {"success": True, "updated_count": len(changed), "items": changed}
+
+
+@router.get("/inventory/valuation.csv")
+def inventory_valuation_csv(
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(owner_only),
+):
+    """Download stock valuation with SKU, HSN and barcode identifiers."""
+    import csv
+    from io import StringIO
+
+    valuation = inventory_valuation(db=db, current_user=current_user)
+    output = StringIO()
+    writer = csv.writer(output)
+    writer.writerow([
+        "Product", "SKU", "Barcode", "HSN/SAC", "Quantity", "Unit",
+        "Purchase Cost / Unit", "Selling Price", "Wholesale Price",
+        "Stock Cost Value", "Stock Retail Value",
+    ])
+    for item in valuation["items"]:
+        writer.writerow([
+            item["product_name"], item["sku"], item["barcode"] or "",
+            item["hsn_code"] or "", item["quantity"], item["unit"],
+            item["purchase_cost_per_unit"], item["selling_price"],
+            item["wholesale_price"], item["stock_cost_value"],
+            item["stock_retail_value"],
+        ])
+    return Response(
+        output.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="retail-mind-stock-valuation.csv"'},
+    )
 
 
 @router.get("/inventory/valuation")
@@ -383,13 +416,16 @@ def list_sales_returns(
         "total_amount": float(item.total_amount),
         "refund_status": item.refund_status,
         "refund_method": item.refund_method,
+        "refund_amount": float(item.refund_amount or 0),
+        "refunds": json.loads(item.refunds_json or "[]"),
         "created_at": _iso(item.created_at),
         "items": json.loads(item.lines_json or "[]"),
     } for item in records]
 
 
 class RefundRecordedRequest(BaseModel):
-    amount: Decimal = Field(..., ge=0)
+    idempotency_key: str = Field(..., min_length=8, max_length=128)
+    amount: Decimal = Field(..., gt=0)
     method: str = Field(..., min_length=2, max_length=40)
     reference: Optional[str] = Field(None, max_length=120)
 
@@ -408,16 +444,54 @@ def mark_return_refund_recorded(
     ).with_for_update().first()
     if not record:
         raise HTTPException(status_code=404, detail="Credit note not found.")
+    try:
+        refunds = json.loads(record.refunds_json or "[]")
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=409, detail="Refund history is invalid and needs manual reconciliation.")
+    if not isinstance(refunds, list):
+        raise HTTPException(status_code=409, detail="Refund history is invalid and needs manual reconciliation.")
+    if any(
+        isinstance(entry, dict) and str(entry.get("idempotency_key") or "") == request.idempotency_key
+        for entry in refunds
+    ):
+        return {
+            "success": True,
+            "duplicate": True,
+            "return_id": record.id,
+            "refund_status": record.refund_status,
+            "refund_amount": float(record.refund_amount or 0),
+        }
     amount = _money(request.amount)
-    if amount > Decimal(str(record.total_amount)):
-        raise HTTPException(status_code=422, detail="Refund amount cannot exceed the credit note total.")
-    record.refund_status = "RECORDED"
-    record.refund_amount = amount
+    already_refunded = sum(
+        (_money(entry.get("amount") or 0) for entry in refunds if isinstance(entry, dict)),
+        Decimal("0"),
+    )
+    new_total = already_refunded + amount
+    credit_total = Decimal(str(record.total_amount))
+    if new_total > credit_total:
+        raise HTTPException(status_code=422, detail="Cumulative refunds cannot exceed the credit note total.")
+    refunds.append({
+        "idempotency_key": request.idempotency_key,
+        "amount": float(amount),
+        "method": request.method.strip().upper(),
+        "reference": request.reference.strip() if request.reference else None,
+        "recorded_at": datetime.now(timezone.utc).isoformat(),
+    })
+    record.refunds_json = json.dumps(refunds, separators=(",", ":"))
+    record.refund_amount = new_total
+    record.refund_status = "REFUNDED" if new_total >= credit_total else "PARTIAL"
     record.refund_method = request.method.strip().upper()
     record.refund_reference = request.reference.strip() if request.reference else None
     record.refund_recorded_at = datetime.now(timezone.utc).replace(tzinfo=None)
     db.commit()
-    return {"success": True, "return_id": record.id, "refund_status": record.refund_status, "refund_amount": float(amount)}
+    return {
+        "success": True,
+        "duplicate": False,
+        "return_id": record.id,
+        "refund_status": record.refund_status,
+        "refund_amount": float(record.refund_amount),
+        "remaining_refund": float(max(Decimal("0"), credit_total - new_total)),
+    }
 
 
 class PurchaseInvoiceConfirmRequest(BaseModel):
@@ -425,6 +499,9 @@ class PurchaseInvoiceConfirmRequest(BaseModel):
     idempotency_key: str = Field(..., min_length=8, max_length=128)
     supplier_name: Optional[str] = Field(None, max_length=100)
     expected_delivery: Optional[date] = None
+    reviewed_items: Optional[list[dict[str, Any]]] = Field(None, max_length=200)
+    freight_cost: Optional[Decimal] = Field(None, ge=0)
+    other_charges: Optional[Decimal] = Field(None, ge=0)
 
 
 @router.post("/purchase-invoices/preview")
@@ -548,11 +625,13 @@ def confirm_purchase_invoice(
     supplier = (request.supplier_name or preview.supplier_name or "").strip()
     if not supplier:
         raise HTTPException(status_code=422, detail="Confirm the supplier name before creating a draft purchase order.")
+    # Owner-reviewed values override AI extraction. Only reviewed data creates the draft PO.
+    reviewed_rows = request.reviewed_items if request.reviewed_items is not None else payload.get("items") or []
     items = []
     base_total = Decimal("0")
-    for index, row in enumerate(payload.get("items") or []):
-        if row.get("needs_review") or not row.get("product_name"):
-            raise HTTPException(status_code=422, detail=f"Resolve item {index + 1} before confirming this invoice.")
+    for index, row in enumerate(reviewed_rows):
+        if not isinstance(row, dict) or not str(row.get("product_name") or "").strip():
+            raise HTTPException(status_code=422, detail=f"Resolve product name for item {index + 1} before confirming this invoice.")
         quantity = _number(row.get("quantity"), f"Item {index + 1} quantity", positive=True).quantize(Decimal("0.001"))
         unit_cost = _money(row.get("unit_cost"))
         product = db.query(Product).filter(
@@ -566,17 +645,22 @@ def confirm_purchase_invoice(
             "product_name": str(row["product_name"])[:100],
             "quantity": float(quantity),
             "unit_cost": float(unit_cost),
+            "discount_amount": float(_money(row.get("discount_amount") or 0)),
             "received_quantity": 0.0,
-            "hsn_code": row.get("hsn_code"),
+            "hsn_code": str(row.get("hsn_code") or "")[:16] or None,
+            "unit": str(row.get("unit") or "pcs")[:20],
         })
-        base_total += quantity * unit_cost
-    freight = _money(payload.get("freight_cost") or 0)
-    other = _money(payload.get("other_charges") or 0)
+        line_discount = _money(row.get("discount_amount") or 0)
+        if line_discount > quantity * unit_cost:
+            raise HTTPException(status_code=422, detail=f"Discount for item {index + 1} cannot exceed its line purchase amount.")
+        base_total += max(Decimal("0"), quantity * unit_cost - line_discount)
+    freight = _money(request.freight_cost if request.freight_cost is not None else payload.get("freight_cost") or 0)
+    other = _money(request.other_charges if request.other_charges is not None else payload.get("other_charges") or 0)
     order = PurchaseOrder(
         shop_id=shop_id,
         supplier_name=supplier,
         status="DRAFT",
-        total_cost=(base_total + freight + other).quantize(_CENT),
+        total_cost=base_total.quantize(_CENT),
         items_json=json.dumps(items, separators=(",", ":"), ensure_ascii=False),
         idempotency_key=request.idempotency_key,
         expected_delivery=request.expected_delivery,
@@ -599,7 +683,7 @@ def confirm_purchase_invoice(
         "supplier_name": supplier,
         "freight_cost_for_receipt": float(freight),
         "other_costs_for_receipt": float(other),
-        "message": "Draft PO created. Confirm receipt quantities and landed costs before stock is updated.",
+        "message": "Draft PO created. Confirm receipt quantities and landed costs separately before stock is updated.",
     }
 
 

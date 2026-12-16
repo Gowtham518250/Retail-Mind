@@ -50,6 +50,7 @@ def upgrade() -> None:
         sa.Column("refund_method", sa.String(40)),
         sa.Column("refund_reference", sa.String(120)),
         sa.Column("refund_recorded_at", sa.DateTime()),
+        sa.Column("refunds_json", sa.Text(), nullable=False, server_default="[]"),
         sa.Column("lines_json", sa.Text(), nullable=False),
         sa.Column("idempotency_key", sa.String(128), nullable=False),
         sa.Column("created_at", sa.DateTime(), nullable=False, server_default=sa.func.now()),
