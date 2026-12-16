@@ -111,6 +111,19 @@ def upgrade():
             "worker_billing_sessions",
             ["expires_at"],
         )
+    if "ix_worker_billing_sessions_offline_attribution_expires_at" not in indexes:
+        op.create_index(
+            "ix_worker_billing_sessions_offline_attribution_expires_at",
+            "worker_billing_sessions",
+            ["offline_attribution_expires_at"],
+        )
+    if "uq_worker_billing_sessions_offline_attribution_hash" not in indexes:
+        op.create_index(
+            "uq_worker_billing_sessions_offline_attribution_hash",
+            "worker_billing_sessions",
+            ["offline_attribution_hash"],
+            unique=True,
+        )
     if "ix_worker_billing_session_worker_active" not in indexes:
         op.create_index(
             "ix_worker_billing_session_worker_active",
