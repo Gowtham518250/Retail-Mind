@@ -1,0 +1,44 @@
+name: Customer Web CI
+
+on:
+  push:
+    branches:
+      - production-fix-2026-08-18-playstore
+      - predeploy-customer-web-reintegration-2026-12-08
+  pull_request:
+    branches:
+      - production-fix-2026-08-18-playstore
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend-web
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend-web/package-lock.json
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Check API and deployment contracts
+        run: node scripts/check-api-contracts.mjs
+
+      - name: Build Next.js customer storefront
+        env:
+          NEXT_PUBLIC_SITE_URL: https://retail-mind-web.onrender.com
+          NEXT_PUBLIC_API_URL: http://127.0.0.1:9
+          RETAIL_MIND_BACKEND_URL: http://127.0.0.1:9
+          NEXT_PUBLIC_KNOWN_SHOP_IDS: ''
+        run: npm run build

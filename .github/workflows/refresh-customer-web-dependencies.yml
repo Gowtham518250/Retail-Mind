@@ -1,0 +1,99 @@
+name: Refresh Customer Web Dependencies
+
+on:
+  push:
+    branches:
+      - predeploy-customer-web-reintegration-2026-12-08
+
+permissions:
+  contents: write
+
+concurrency:
+  group: customer-web-dependency-refresh
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend-web
+    steps:
+      - name: Checkout PR branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend-web/package-lock.json
+
+      - name: Upgrade patched Next.js and apply compatible npm security fixes
+        shell: bash
+        run: |
+          npm install --save-exact next@16.5.1
+          set +e
+          npm audit fix
+          audit_fix_status=$?
+          set -e
+          echo "npm audit fix exit code: ${audit_fix_status}"
+          npm ci
+
+      - name: Check customer-web API contracts
+        run: node scripts/check-api-contracts.mjs
+
+      - name: Build Next.js storefront
+        env:
+          NEXT_PUBLIC_SITE_URL: https://retail-mind-web.onrender.com
+          NEXT_PUBLIC_API_URL: http://127.0.0.1:9
+          RETAIL_MIND_BACKEND_URL: http://127.0.0.1:9
+          NEXT_PUBLIC_KNOWN_SHOP_IDS: ''
+        run: npm run build
+
+      - name: Produce npm vulnerability report
+        shell: bash
+        run: |
+          set +e
+          npm audit --json > npm-audit.json
+          audit_status=$?
+          set -e
+          echo "npm audit exit code: ${audit_status}"
+          node -e "const a=require('./npm-audit.json'); console.log(JSON.stringify({metadata:a.metadata?.vulnerabilities, advisories:Object.keys(a.vulnerabilities||{})},null,2))" > npm-audit-summary.txt
+
+      - name: Upload dependency audit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: customer-web-npm-audit
+          path: |
+            frontend-web/npm-audit.json
+            frontend-web/npm-audit-summary.txt
+          if-no-files-found: ignore
+
+      - name: Commit regenerated dependency lockfile
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd ..
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet -- frontend-web/package.json frontend-web/package-lock.json; then
+            echo "No dependency changes to commit."
+          else
+            git add frontend-web/package.json frontend-web/package-lock.json
+            git commit -m "fix(web): update Next.js and patched npm dependencies"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
+
+      - name: Report remaining npm vulnerabilities
+        if: always()
+        shell: bash
+        run: |
+          if [ -f frontend-web/npm-audit-summary.txt ]; then
+            cat frontend-web/npm-audit-summary.txt
+          fi
