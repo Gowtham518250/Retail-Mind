@@ -52,13 +52,16 @@ def refresh_token(
     import jwt as jose_jwt
     from security import SECRET_KEY, ALGORITHM, create_access_token, create_refresh_token
 
-    payload = None
-    try:
-        payload = jose_jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-    except JWTError:
-        payload = None  # Not a (valid) JWT - fall through to legacy path below.
+    # Opaque legacy refresh tokens are generated from url-safe random bytes
+    # and contain no JWT separators. Never send a JWT-shaped credential through
+    # the legacy path: an expired/invalid JWT is also stored by fingerprint and
+    # must not bypass JWT signature, expiry, role, or jti validation.
+    if token.count(".") == 2:
+        try:
+            payload = jose_jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        except JWTError:
+            raise HTTPException(status_code=401, detail="Invalid or expired JWT refresh token.")
 
-    if payload is not None:
         if payload.get("type") != "refresh":
             raise HTTPException(status_code=401, detail="Invalid token type. Expected refresh token.")
         return rotate_jwt_refresh_token(db, token)
