@@ -398,7 +398,10 @@ def delete_worker(
         raise HTTPException(status_code=404, detail="Worker not found")
 
     worker.status = "inactive"
+    worker.billing_pin_hash = None
     worker.billing_auth_version = int(worker.billing_auth_version or 1) + 1
+    worker.billing_pin_failed_attempts = 0
+    worker.billing_pin_locked_until = None
     now = datetime.utcnow()
     db.query(WorkerBillingSession).filter(
         WorkerBillingSession.worker_id == worker_id,
