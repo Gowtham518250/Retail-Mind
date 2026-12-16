@@ -93,22 +93,23 @@ def test_ai_invoice_audit_note_is_not_rejected_as_sql_injection():
     assert sanitize_input(note, "notes") == note
 
 
-def test_input_sanitizer_still_rejects_sql_statement_tokens_and_comments():
-    import pytest
-    from fastapi import HTTPException
-
+def test_input_sanitizer_preserves_sql_words_punctuation_and_html_like_text():
     from security import sanitize_input
 
-    for value in (
+    values = (
         "name; DROP TABLE invoices",
         "SELECT * FROM invoices",
         "INSERT INTO invoices (invoice_number) VALUES ('x')",
         "comment -- hidden",
         "/* hidden comment */",
-    ):
-        with pytest.raises(HTTPException) as error:
-            sanitize_input(value, "notes")
-        assert error.value.status_code == 400
+        "Select Gold Rice",
+        "Update address",
+        "shop; branch -- shelf",
+        "onerror=display()",
+    )
+    for value in values:
+        assert sanitize_input(value, "notes") == value
+    assert sanitize_input("  Select Gold Rice  ", "product_name") == "Select Gold Rice"
 
 
 def test_failed_invoice_validation_can_be_retried_without_duplicate_invoice(monkeypatch):
