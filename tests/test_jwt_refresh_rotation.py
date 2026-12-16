@@ -110,7 +110,16 @@ def test_untracked_legacy_jwt_is_upgraded_once_then_replay_is_rejected(monkeypat
         with pytest.raises(HTTPException) as error:
             rotate_jwt_refresh_token(db, legacy_token)
         assert error.value.status_code == 401
-        db.rollback()
+
+        # Reusing the tombstoned legacy JWT revokes the replacement session.
+        db.expire_all()
+        assert db.query(RefreshToken).filter(
+            RefreshToken.token_hash == token_fingerprint(result["refresh_token"])
+        ).one().is_valid is False
+        assert db.query(SessionToken).filter(
+            SessionToken.user_id == user.id,
+            SessionToken.is_active == True,
+        ).count() == 0
     finally:
         _cleanup_user(db, user.id)
         db.close()
