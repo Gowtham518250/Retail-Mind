@@ -308,10 +308,8 @@ class InvoiceSyncCreate(BaseModel):
     sale_timestamp: Optional[str] = None
     due_date: Optional[str] = None
     notes: Optional[str] = None
-    # FEATURE (staff sales leaderboard): optional, self-reported by the
-    # client's active-worker selector. See models.py Invoice.sold_by_worker_id
-    # for why this is not used for any authorization decision.
-    sold_by_worker_id: Optional[int] = None
+    # Seller attribution is derived from the authenticated server-side
+    # billing session. Client-supplied worker IDs are deliberately not accepted.
     
     @validator('line_items')
     def validate_line_items(cls, v):
