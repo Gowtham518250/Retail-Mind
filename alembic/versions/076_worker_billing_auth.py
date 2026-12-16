@@ -66,11 +66,27 @@ def upgrade():
                 nullable=False,
             ),
             sa.Column("token_hash", sa.String(length=64), nullable=False, unique=True),
+            sa.Column("offline_attribution_hash", sa.String(length=64), nullable=True, unique=True),
+            sa.Column("offline_attribution_expires_at", sa.DateTime(), nullable=True),
             sa.Column("device_id", sa.String(length=100), nullable=True),
             sa.Column("expires_at", sa.DateTime(), nullable=False),
             sa.Column("revoked_at", sa.DateTime(), nullable=True),
             sa.Column("created_at", sa.DateTime(), nullable=False, server_default=sa.func.now()),
             sa.Column("last_seen_at", sa.DateTime(), nullable=True),
+        )
+
+    session_columns = {
+        item["name"] for item in sa.inspect(bind).get_columns("worker_billing_sessions")
+    }
+    if "offline_attribution_hash" not in session_columns:
+        op.add_column(
+            "worker_billing_sessions",
+            sa.Column("offline_attribution_hash", sa.String(length=64), nullable=True, unique=True),
+        )
+    if "offline_attribution_expires_at" not in session_columns:
+        op.add_column(
+            "worker_billing_sessions",
+            sa.Column("offline_attribution_expires_at", sa.DateTime(), nullable=True),
         )
 
     indexes = {
