@@ -10,7 +10,7 @@ from typing import Optional
 import secrets
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, func, distinct, or_
@@ -411,7 +411,7 @@ def worker_billing_login(
 
 @router.post("/offline-sync")
 async def worker_offline_invoice_sync(
-    request: Request,
+    data_payload: dict = Body(...),
     credentials: HTTPAuthorizationCredentials = Depends(security_scheme),
     db: Session = Depends(get_db),
 ):
@@ -424,9 +424,9 @@ async def worker_offline_invoice_sync(
     payload = decode_token(token)
     actor = resolve_offline_seller_proof(db, token, payload)
     try:
-        raw_payload = await request.json()
         from invoices_billing import InvoiceSyncCreate, sync_offline_invoice
-        data = InvoiceSyncCreate.parse_obj(raw_payload)
+        validator = getattr(InvoiceSyncCreate, "model_validate", None)
+        data = validator(data_payload) if validator else InvoiceSyncCreate.parse_obj(data_payload)
     except HTTPException:
         raise
     except Exception as exc:
