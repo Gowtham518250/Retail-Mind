@@ -106,6 +106,45 @@ def test_discounted_partial_receipt_updates_landed_and_weighted_average_cost(sho
     assert allocation_row["landed_unit_cost"] == 42.5
 
 
+def test_discounted_partial_receipt_updates_landed_and_weighted_average_cost(shop_db):
+    db, user, product = shop_db
+    po = _order(db, user, product)
+    items = json.loads(po.items_json)
+    items[0]["discount_amount"] = 25.0
+    po.items_json = json.dumps(items)
+    db.commit()
+
+    result = _receive_po_items(
+        db,
+        user.id,
+        po.id,
+        "receipt-discount-freight-0001",
+        [{"item_index": 0, "quantity": Decimal("4")}],
+        freight_cost=Decimal("20.00"),
+        allocation_method="by_value",
+    )
+
+    db.refresh(product)
+    allocation = db.query(PurchaseCostAllocation).filter_by(
+        shop_id=user.id,
+        purchase_order_id=po.id,
+        idempotency_key="receipt-discount-freight-0001",
+    ).one()
+    allocation_row = json.loads(allocation.allocations_json)[0]
+
+    # The ₹25 discount is spread across all 10 ordered units:
+    # ₹40 gross -> ₹37.50 net. ₹20 receipt freight adds ₹5/unit.
+    # Four units at ₹42.50 are blended with three existing units at ₹40.
+    assert result["duplicate"] is False
+    assert Decimal(str(product.current_stock)) == Decimal("7.000")
+    assert Decimal(str(product.purchase_price)) == Decimal("41.43")
+    assert allocation_row["base_unit_cost"] == 40.0
+    assert allocation_row["line_discount_amount"] == 25.0
+    assert allocation_row["net_unit_cost"] == 37.5
+    assert allocation_row["allocated_additional_cost"] == 20.0
+    assert allocation_row["landed_unit_cost"] == 42.5
+
+
 def test_replaying_same_receipt_key_does_not_add_stock_twice(shop_db):
     db, user, product = shop_db
     po = _order(db, user, product)
