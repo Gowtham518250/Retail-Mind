@@ -106,6 +106,7 @@ from shop_settings import router as shop_settings_router
 from khata_ledger import router as khata_router
 from khata_router import router as new_khata_engine_router
 from purchase_orders import router as purchase_orders_router
+from retail_enhancements import router as retail_enhancements_router
 from online_store import router as online_store_router
 from customer_ai_shopping import router as customer_ai_router
 from growth_suite import router as growth_router, customer_router as customer_growth_router
@@ -700,6 +701,7 @@ api.include_router(shop_settings_router)          # /shop/*
 api.include_router(khata_router)                  # /khata/*
 api.include_router(new_khata_engine_router)          # /api/khata/*
 api.include_router(purchase_orders_router)        # /purchase-orders/*
+api.include_router(retail_enhancements_router)
 api.include_router(online_store_router)           # /store/*
 api.include_router(customer_ai_router)              # /store/customer-ai
 api.include_router(growth_router)                   # /growth/*

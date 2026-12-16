@@ -362,6 +362,9 @@ class Product(Base):
     reorder_level = Column(Integer, default=20)
     unit_price = Column(Numeric(10, 2), nullable=False)
     purchase_price = Column(Numeric(10, 2), default=0)  # For margin calculation (Feature 15)
+    wholesale_price = Column(Numeric(10, 2), nullable=False, default=0, server_default="0")
+    hsn_code = Column(String(16), nullable=True, index=True)
+    barcode = Column(String(50), nullable=True, index=True)
     category = Column(String(50), index=True)
     is_active = Column(Boolean, default=True, index=True)  # Soft-delete: False = deleted from catalogue
     branch_id = Column(Integer, ForeignKey("retail_branches.id", ondelete="SET NULL"), nullable=True, index=True)
@@ -2120,4 +2123,88 @@ class AgentDraftAudit(Base):
 
     __table_args__ = (
         Index("ix_agent_draft_audits_draft_created", "draft_id", "created_at", "id"),
+    )
+
+
+
+# ==================== REVIEW-DRIVEN RETAIL EXTENSIONS ====================
+
+class PurchaseCostAllocation(Base):
+    """Audit record for additional landed costs assigned to an actual receipt."""
+    __tablename__ = "purchase_cost_allocations"
+
+    id = Column(Integer, primary_key=True)
+    shop_id = Column(Integer, ForeignKey("user_details.id", ondelete="CASCADE"), nullable=False, index=True)
+    purchase_order_id = Column(Integer, ForeignKey("purchase_orders.id", ondelete="CASCADE"), nullable=False, index=True)
+    idempotency_key = Column(String(128), nullable=False)
+    request_hash = Column(String(64), nullable=False)
+    freight_cost = Column(Numeric(12, 2), nullable=False, default=0)
+    other_costs = Column(Numeric(12, 2), nullable=False, default=0)
+    allocation_method = Column(String(24), nullable=False)
+    allocations_json = Column(Text, nullable=False)
+    created_at = Column(DateTime, nullable=False, server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("shop_id", "idempotency_key", name="uq_purchase_cost_shop_idempotency"),
+    )
+
+
+class SalesReturn(Base):
+    """Append-only return/credit-note record linked to an original invoice."""
+    __tablename__ = "sales_returns"
+
+    id = Column(Integer, primary_key=True)
+    shop_id = Column(Integer, ForeignKey("user_details.id", ondelete="CASCADE"), nullable=False, index=True)
+    invoice_id = Column(Integer, ForeignKey("invoices.id", ondelete="RESTRICT"), nullable=False, index=True)
+    credit_note_number = Column(String(80), nullable=False)
+    status = Column(String(24), nullable=False, default="ISSUED", server_default="ISSUED")
+    reason = Column(String(200), nullable=False)
+    total_amount = Column(Numeric(12, 2), nullable=False)
+    refund_status = Column(String(24), nullable=False, default="NOT_REFUNDED", server_default="NOT_REFUNDED")
+    refund_amount = Column(Numeric(12, 2), nullable=False, default=0, server_default="0")
+    refund_method = Column(String(40), nullable=True)
+    refund_reference = Column(String(120), nullable=True)
+    refund_recorded_at = Column(DateTime, nullable=True)
+    lines_json = Column(Text, nullable=False)
+    idempotency_key = Column(String(128), nullable=False)
+    created_at = Column(DateTime, nullable=False, server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("shop_id", "idempotency_key", name="uq_sales_return_shop_idempotency"),
+        UniqueConstraint("shop_id", "credit_note_number", name="uq_sales_return_shop_credit_note"),
+    )
+
+
+class PurchaseInvoiceImport(Base):
+    """Short-lived reviewed OCR extraction; original image bytes are not retained."""
+    __tablename__ = "purchase_invoice_imports"
+
+    id = Column(Integer, primary_key=True)
+    shop_id = Column(Integer, ForeignKey("user_details.id", ondelete="CASCADE"), nullable=False, index=True)
+    supplier_name = Column(String(100), nullable=True)
+    invoice_number = Column(String(80), nullable=True)
+    status = Column(String(20), nullable=False, default="PREVIEW", server_default="PREVIEW")
+    extracted_json = Column(Text, nullable=False)
+    idempotency_key = Column(String(128), nullable=True)
+    purchase_order_id = Column(Integer, ForeignKey("purchase_orders.id", ondelete="SET NULL"), nullable=True)
+    created_at = Column(DateTime, nullable=False, server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("shop_id", "idempotency_key", name="uq_purchase_invoice_import_shop_idempotency"),
+    )
+
+
+class WorkerRolePolicy(Base):
+    """Owner-managed permission preset for a roster worker; not an auth credential."""
+    __tablename__ = "worker_role_policies"
+
+    id = Column(Integer, primary_key=True)
+    shop_id = Column(Integer, ForeignKey("user_details.id", ondelete="CASCADE"), nullable=False, index=True)
+    worker_id = Column(Integer, ForeignKey("workers.id", ondelete="CASCADE"), nullable=False, index=True)
+    role_code = Column(String(32), nullable=False)
+    permissions_json = Column(Text, nullable=False, default="[]", server_default="[]")
+    updated_at = Column(DateTime, nullable=False, server_default=func.now(), onupdate=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("shop_id", "worker_id", name="uq_worker_role_policy_shop_worker"),
     )

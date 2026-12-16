@@ -1098,6 +1098,9 @@ class ProductCreate(BaseModel):
     reorder_level: int = Field(20, ge=0)
     unit_price: float = Field(..., ge=0)
     purchase_price: float = Field(0, ge=0)
+    wholesale_price: float = Field(0, ge=0)
+    hsn_code: Optional[str] = Field(None, max_length=16)
+    barcode: Optional[str] = Field(None, max_length=50)
     category: Optional[str] = None
     image_url: Optional[str] = Field(None, max_length=_MAX_PRODUCT_IMAGE_VALUE_LENGTH)
 
@@ -1150,6 +1153,9 @@ class ProductUpdate(BaseModel):
     reorder_level: Optional[int] = Field(None, ge=0)
     unit_price: Optional[float] = Field(None, ge=0)
     purchase_price: Optional[float] = Field(None, ge=0)
+    wholesale_price: Optional[float] = Field(None, ge=0)
+    hsn_code: Optional[str] = Field(None, max_length=16)
+    barcode: Optional[str] = Field(None, max_length=50)
     category: Optional[str] = None
     image_url: Optional[str] = Field(None, max_length=_MAX_PRODUCT_IMAGE_VALUE_LENGTH)
 
@@ -1231,6 +1237,9 @@ class ProductResponse(BaseModel):
     max_stock: int
     unit_price: float
     purchase_price: float = 0
+    wholesale_price: float = 0
+    hsn_code: Optional[str] = None
+    barcode: Optional[str] = None
     category: Optional[str] = None
     image_url: Optional[str] = Field(None, max_length=_MAX_PRODUCT_IMAGE_VALUE_LENGTH)
 
