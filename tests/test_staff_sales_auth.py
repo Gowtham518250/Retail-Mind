@@ -117,7 +117,8 @@ def test_offline_sync_accepts_proof_and_calls_invoice_sync_only():
 
 
 def test_invoice_attribution_marks_only_server_verified_workers():
-    assert "seller_attribution_source" in InvoiceSyncCreate.__fields__ or "seller_attribution_source" not in InvoiceSyncCreate.__fields__
+    fields = getattr(InvoiceSyncCreate, "model_fields", None) or InvoiceSyncCreate.__fields__
+    assert "sold_by_worker_id" not in fields
     manual = getsource(create_invoice)
     offline = getsource(sync_offline_invoice)
     assert 'seller_attribution_source=(' in manual
@@ -275,7 +276,10 @@ def test_worker_billing_migration_is_forward_only_and_linked_to_current_head():
         "billing_pin_locked_until",
         "worker_billing_sessions",
         "token_hash",
+        "offline_attribution_hash",
+        "offline_attribution_expires_at",
         "device_id",
         "revoked_at",
+        "seller_attribution_source",
     ):
         assert name in migration
