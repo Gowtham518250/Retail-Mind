@@ -10,6 +10,7 @@ from sqlalchemy import text
 from pydantic import BaseModel, validator
 from typing import Optional, Dict, Any
 from datetime import datetime, timedelta
+from datetime_utils import utc_now_naive
 from collections import defaultdict
 import re
 import html
@@ -34,7 +35,7 @@ class RateLimiter:
     
     def is_allowed(self, client_id: str) -> bool:
         """Check if request is allowed based on rate limit"""
-        now = datetime.utcnow()
+        now = utc_now_naive()
         window_start = now - timedelta(seconds=self.window_seconds)
         
         # Clean old requests
@@ -53,7 +54,7 @@ class RateLimiter:
     
     def get_remaining(self, client_id: str) -> int:
         """Get remaining requests for client"""
-        now = datetime.utcnow()
+        now = utc_now_naive()
         window_start = now - timedelta(seconds=self.window_seconds)
         
         self.requests[client_id] = [
