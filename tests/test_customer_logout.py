@@ -1,4 +1,7 @@
 """Regression tests for storefront-customer session revocation."""
+import os
+os.environ.setdefault("SECRET_KEY", "retail-mind-customer-session-tests-only-not-production")
+
 from types import SimpleNamespace
 
 import pytest
