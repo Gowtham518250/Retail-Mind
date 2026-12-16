@@ -2657,6 +2657,12 @@ def update_invoice(
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice not found")
 
+    old_values = {
+        "status": str(getattr(invoice.status, "value", invoice.status)),
+        "notes": invoice.notes,
+        "due_date": invoice.due_date.isoformat() if invoice.due_date else None,
+    }
+
     if data.status is not None:
         invoice.status = _validate_invoice_update_status(data.status)
     
@@ -2698,6 +2704,24 @@ def update_invoice(
         logging.getLogger(__name__).exception('Failed to update invoice')
         raise HTTPException(status_code=500, detail="Failed to update invoice. Please try again.")
     
+    try:
+        AuditService.log_action(
+            db=db,
+            user_id=shop_id,
+            action=AuditAction.UPDATE,
+            table_name="invoices",
+            record_id=invoice.id,
+            old_values=old_values,
+            new_values={
+                "status": str(getattr(invoice.status, "value", invoice.status)),
+                "notes": invoice.notes,
+                "due_date": invoice.due_date.isoformat() if invoice.due_date else None,
+            },
+            description=f"Invoice {invoice.invoice_number} details updated.",
+        )
+    except Exception as audit_error:
+        logger.warning("Invoice update audit logging failed after commit: %s", audit_error)
+
     publish_realtime_event(update_event)
     line_items = db.query(InvoiceLineItem).filter(InvoiceLineItem.invoice_id == invoice_id).all()
     
