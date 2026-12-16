@@ -1220,6 +1220,8 @@ class WorkerBillingSession(Base):
     worker_id = Column(Integer, ForeignKey("workers.id", ondelete="CASCADE"), nullable=False, index=True)
     shop_id = Column(Integer, ForeignKey("user_details.id", ondelete="CASCADE"), nullable=False, index=True)
     token_hash = Column(String(64), nullable=False, unique=True)
+    offline_attribution_hash = Column(String(64), nullable=True, unique=True)
+    offline_attribution_expires_at = Column(DateTime, nullable=True, index=True)
     device_id = Column(String(100), nullable=True)
     expires_at = Column(DateTime, nullable=False, index=True)
     revoked_at = Column(DateTime, nullable=True)
