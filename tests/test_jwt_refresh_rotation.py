@@ -67,14 +67,24 @@ def test_jwt_refresh_token_rotates_once_and_persists_replacement():
         with pytest.raises(HTTPException) as error:
             rotate_jwt_refresh_token(db, old_refresh)
         assert error.value.status_code == 401
-        db.rollback()
+
+        # Reuse of the consumed credential revokes the replacement as well.
+        db.expire_all()
+        assert db.query(RefreshToken).filter(
+            RefreshToken.token_hash == token_fingerprint(result["refresh_token"])
+        ).one().is_valid is False
+        assert db.query(SessionToken).filter(
+            SessionToken.user_id == user.id,
+            SessionToken.is_active == True,
+        ).count() == 0
     finally:
         _cleanup_user(db, user.id)
         db.close()
 
 
-def test_untracked_legacy_jwt_is_upgraded_once_then_replay_is_rejected():
+def test_untracked_legacy_jwt_is_upgraded_once_then_replay_is_rejected(monkeypatch):
     import jwt
+    monkeypatch.setenv("LEGACY_JWT_REFRESH_ACCEPT_UNTIL", "2099-01-01T00:00:00Z")
 
     db = sessionLocal()
     user = _create_test_user(db)
@@ -101,6 +111,52 @@ def test_untracked_legacy_jwt_is_upgraded_once_then_replay_is_rejected():
             rotate_jwt_refresh_token(db, legacy_token)
         assert error.value.status_code == 401
         db.rollback()
+    finally:
+        _cleanup_user(db, user.id)
+        db.close()
+
+
+
+def test_customer_role_cannot_use_shop_refresh_rotation():
+    token = create_refresh_token(123, "CUSTOMER")
+    with pytest.raises(HTTPException) as error:
+        rotate_jwt_refresh_token(None, token)
+    assert error.value.status_code == 401
+
+
+def test_refresh_token_role_must_match_database_account_role():
+    db = sessionLocal()
+    user = _create_test_user(db)
+    mismatched_refresh = create_refresh_token(user.id, "WORKER")
+    try:
+        with pytest.raises(HTTPException) as error:
+            rotate_jwt_refresh_token(db, mismatched_refresh)
+        assert error.value.status_code == 401
+    finally:
+        _cleanup_user(db, user.id)
+        db.close()
+
+
+def test_untracked_legacy_jwt_is_rejected_after_migration_deadline(monkeypatch):
+    import jwt
+
+    monkeypatch.setenv("LEGACY_JWT_REFRESH_ACCEPT_UNTIL", "2020-01-01T00:00:00Z")
+    db = sessionLocal()
+    user = _create_test_user(db)
+    legacy_token = jwt.encode(
+        {
+            "sub": str(user.id),
+            "role": "OWNER",
+            "type": "refresh",
+            "exp": datetime.now(timezone.utc) + timedelta(days=7),
+        },
+        SECRET_KEY,
+        algorithm=ALGORITHM,
+    )
+    try:
+        with pytest.raises(HTTPException) as error:
+            rotate_jwt_refresh_token(db, legacy_token)
+        assert error.value.status_code == 401
     finally:
         _cleanup_user(db, user.id)
         db.close()
