@@ -29,13 +29,37 @@ def test_review_feature_routes_are_registered():
     assert "/api/retail/zakat/estimate" in paths
 
 
-def test_purchase_cost_helpers_apply_discount_before_freight():
-    from purchase_orders import _landed_unit_cost, _net_purchase_unit_cost
+def test_partial_receipt_uses_discounted_po_cost_before_freight():
+    from purchase_orders import _landed_unit_cost, _purchase_order_line_net_unit_cost
 
-    net = _net_purchase_unit_cost("40.00", "25.00", "10")
-    assert net == Decimal("37.50")
-    landed = _landed_unit_cost(net, "4", "20.00")
+    # A 25.00 discount applies across all 10 ordered units, even though
+    # this receipt only receives 4 units.
+    po_line = {
+        "quantity": "10",
+        "unit_cost": "40.00",
+        "discount_amount": "25.00",
+    }
+    net_unit_cost = _purchase_order_line_net_unit_cost(po_line)
+    assert net_unit_cost == Decimal("37.50")
+
+    # The by-value freight weight and receipt valuation both use net cost:
+    # 4 * 37.50 = 150.00; after 20.00 allocated freight, landed cost is 42.50/unit.
+    assert Decimal("4") * net_unit_cost == Decimal("150.00")
+    landed = _landed_unit_cost(net_unit_cost, "4", "20.00")
     assert landed == Decimal("42.50")
+
+
+def test_purchase_cost_helpers_reject_invalid_line_discount():
+    import pytest
+    from fastapi import HTTPException
+    from purchase_orders import _purchase_order_line_net_unit_cost
+
+    with pytest.raises(HTTPException):
+        _purchase_order_line_net_unit_cost({
+            "quantity": "10",
+            "unit_cost": "10",
+            "discount_amount": "101",
+        })
 
 
 def test_purchase_cost_helpers_reject_invalid_line_discount():
