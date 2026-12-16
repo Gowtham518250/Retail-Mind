@@ -7,6 +7,7 @@ Supports HTTPS transactional email via Brevo for Render and SMTP as a local/paid
 import logging
 import os
 from datetime import datetime
+from datetime_utils import utc_now_naive
 import smtplib
 import httpx
 from email.mime.text import MIMEText
@@ -308,10 +309,10 @@ class EmailNotificationService:
             
             if success:
                 notification.is_sent = True
-                notification.sent_at = datetime.utcnow()
+                notification.sent_at = utc_now_naive()
             else:
                 notification.send_attempts += 1
-                notification.last_attempt = datetime.utcnow()
+                notification.last_attempt = utc_now_naive()
             
             db.commit()
         
