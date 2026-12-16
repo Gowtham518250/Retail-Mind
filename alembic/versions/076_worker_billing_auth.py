@@ -119,7 +119,7 @@ def upgrade():
         )
     if "uq_worker_billing_session_offline_attribution_hash" not in indexes:
         op.create_index(
-            "uq_worker_billing_sessions_offline_attribution_hash",
+            "uq_worker_billing_session_offline_attribution_hash",
             "worker_billing_sessions",
             ["offline_attribution_hash"],
             unique=True,
