@@ -35,6 +35,22 @@ class _ActiveShopAccountDb:
         return _FakeAccountQuery(self.account_row)
 
 
+def test_shop_access_rejects_missing_or_inactive_database_account(monkeypatch):
+    monkeypatch.setattr(
+        security,
+        "decode_token",
+        lambda token: {"sub": "42", "role": "OWNER"},
+    )
+
+    with pytest.raises(HTTPException) as error:
+        security.get_current_user_dict(
+            _credentials(),
+            db=_ActiveShopAccountDb(account_row=None),
+        )
+
+    assert error.value.status_code == 401
+
+
 def test_access_token_role_is_normalized(monkeypatch):
     monkeypatch.setattr(
         security,
