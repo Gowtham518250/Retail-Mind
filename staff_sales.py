@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
-from sqlalchemy import func, distinct, or_
+from sqlalchemy import and_, func, distinct, or_
 from sqlalchemy.orm import Session
 
 from db import get_db
@@ -265,7 +265,8 @@ def _recognized_invoice_query(db: Session, shop_id: int, start_utc, end_utc):
 
 def _worker_sales_summary(db: Session, shop_id: int, worker_id: int, start_utc, end_utc) -> dict:
     invoices = _recognized_invoice_query(db, shop_id, start_utc, end_utc).filter(
-        Invoice.sold_by_worker_id == worker_id
+        Invoice.sold_by_worker_id == worker_id,
+        Invoice.seller_attribution_source == "AUTHENTICATED_WORKER",
     )
     bill_count, total_sales = invoices.with_entities(
         func.count(Invoice.id),
@@ -277,6 +278,7 @@ def _worker_sales_summary(db: Session, shop_id: int, worker_id: int, start_utc, 
         .filter(
             Invoice.user_id == shop_id,
             Invoice.sold_by_worker_id == worker_id,
+            Invoice.seller_attribution_source == "AUTHENTICATED_WORKER",
             Invoice.created_at >= start_utc,
             Invoice.created_at < end_utc,
             Invoice.status.notin_([InvoiceStatus.CANCELLED, InvoiceStatus.DRAFT]),
@@ -705,13 +707,18 @@ def get_staff_sales_leaderboard(
     current_user: dict = Depends(owner_only),
     db: Session = Depends(get_db),
 ):
-    """Owner-only seller ranking by net invoice value, bills and units sold."""
+    """Owner-only ranking; only backend-authenticated worker attribution is ranked."""
     shop_id = int(current_user["user_id"])
     _start_date, _end_date, start_utc, end_utc = _performance_range(days, start_date, end_date)
 
+    verified_worker_join = and_(
+        Worker.id == Invoice.sold_by_worker_id,
+        Worker.shopkeeper_id == shop_id,
+        Invoice.seller_attribution_source == "AUTHENTICATED_WORKER",
+    )
     invoice_rows = (
         _recognized_invoice_query(db, shop_id, start_utc, end_utc)
-        .outerjoin(Worker, Worker.id == Invoice.sold_by_worker_id)
+        .outerjoin(Worker, verified_worker_join)
         .with_entities(
             Worker.id,
             Worker.name,
@@ -724,11 +731,12 @@ def get_staff_sales_leaderboard(
     )
     units_rows = (
         db.query(
-            Invoice.sold_by_worker_id,
+            Worker.id,
             func.coalesce(func.sum(InvoiceLineItem.quantity), 0),
             func.count(distinct(InvoiceLineItem.product_id)),
         )
         .join(Invoice, Invoice.id == InvoiceLineItem.invoice_id)
+        .outerjoin(Worker, verified_worker_join)
         .filter(
             Invoice.user_id == shop_id,
             Invoice.created_at >= start_utc,
@@ -736,7 +744,7 @@ def get_staff_sales_leaderboard(
             Invoice.status.notin_([InvoiceStatus.CANCELLED, InvoiceStatus.DRAFT]),
             *recognized_invoice_filters(),
         )
-        .group_by(Invoice.sold_by_worker_id)
+        .group_by(Worker.id)
         .all()
     )
     units_by_worker = {
@@ -769,7 +777,7 @@ def get_staff_sales_leaderboard(
 
     return {
         "period": {"start": _start_date.isoformat(), "end": _end_date.isoformat()},
-        "ranking_basis": "total invoice value after discounts; cancelled and draft invoices excluded",
+        "ranking_basis": "authenticated worker invoice value after discounts; cancelled, draft and legacy self-attributed invoices are not ranked",
         "leaderboard": leaderboard,
         "unattributed": unattributed or {
             "worker_id": None,
@@ -812,6 +820,7 @@ def get_worker_product_performance(
         .filter(
             Invoice.user_id == shop_id,
             Invoice.sold_by_worker_id == worker_id,
+            Invoice.seller_attribution_source == "AUTHENTICATED_WORKER",
             Invoice.created_at >= start_utc,
             Invoice.created_at < end_utc,
             Invoice.status.notin_([InvoiceStatus.CANCELLED, InvoiceStatus.DRAFT]),
@@ -871,6 +880,7 @@ def get_worker_own_invoices(
         .filter(
             Invoice.user_id == actor["shop_id"],
             Invoice.sold_by_worker_id == actor["worker_id"],
+            Invoice.seller_attribution_source == "AUTHENTICATED_WORKER",
         )
         .order_by(Invoice.created_at.desc(), Invoice.id.desc())
         .limit(limit)
