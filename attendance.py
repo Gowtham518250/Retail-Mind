@@ -6,6 +6,7 @@ Check-in/Check-out, Attendance tracking, Leave management, Attendance analytics
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from sqlalchemy import and_, func, desc
+from sqlalchemy.exc import IntegrityError
 from pydantic import BaseModel, Field
 from datetime import datetime, date, time, timedelta
 from typing import List, Optional
@@ -15,7 +16,8 @@ import uuid
 import logging
 from db import sessionLocal, get_db
 from security import get_current_user as check_current_user, owner_only
-from models import Attendance, AttendanceStatus, LeaveRequest, User, Worker
+from models import Attendance, AttendanceStatus, LeaveRequest, User, Worker, WorkerBillingSession
+from worker_management import ensure_unique_worker_attendance_pin
 from durable_sync import append_sync_event
 from realtime import publish_realtime_event
 
@@ -266,22 +268,22 @@ def _completed_session_message(meta, current_key):
 # ==================== PYDANTIC MODELS FOR WORKERS ====================
 
 class WorkerCreate(BaseModel):
-    name: str
-    phone: Optional[str] = ""
-    address: Optional[str] = ""
-    salary: float = 0
-    assigned_work: Optional[str] = ""
-    position: Optional[str] = "Staff"
-    pin: Optional[str] = Field(default="", pattern=r"^(?:[0-9]{4})?$", max_length=4)
+    name: str = Field(..., min_length=2, max_length=100)
+    phone: Optional[str] = Field(default="", max_length=20)
+    address: Optional[str] = Field(default="", max_length=1000)
+    salary: Decimal = Field(..., gt=0)
+    assigned_work: Optional[str] = Field(default="", max_length=200)
+    position: Optional[str] = Field(default="Staff", max_length=100)
+    pin: str = Field(..., min_length=4, max_length=4, pattern=r"^[0-9]{4}$")
 
 class WorkerUpdate(BaseModel):
-    name: Optional[str] = None
-    phone: Optional[str] = None
-    address: Optional[str] = None
-    salary: Optional[float] = None
-    assigned_work: Optional[str] = None
-    position: Optional[str] = None
-    pin: Optional[str] = Field(default=None, pattern=r"^(?:[0-9]{4})?$", max_length=4)
+    name: Optional[str] = Field(default=None, min_length=2, max_length=100)
+    phone: Optional[str] = Field(default=None, max_length=20)
+    address: Optional[str] = Field(default=None, max_length=1000)
+    salary: Optional[Decimal] = Field(default=None, gt=0)
+    assigned_work: Optional[str] = Field(default=None, max_length=200)
+    position: Optional[str] = Field(default=None, max_length=100)
+    pin: Optional[str] = Field(default=None, min_length=4, max_length=4, pattern=r"^[0-9]{4}$")
 
 def _worker_public_payload(worker) -> dict:
     """Return worker profile fields without disclosing the attendance PIN."""
@@ -307,14 +309,19 @@ def create_worker(
     db: Session = Depends(get_db)
 ):
     """Create a new worker for a shopkeeper"""
+    pin = ensure_unique_worker_attendance_pin(db, user_id, worker_data.pin)
     worker = Worker(
         shopkeeper_id=user_id,
-        **worker_data.dict()
+        **{**worker_data.dict(), "pin": pin}
     )
     db.add(worker)
     try:
         db.commit()
         db.refresh(worker)
+    except IntegrityError as e:
+        db.rollback()
+        logging.getLogger(__name__).exception("Worker create conflicted with a unique database constraint")
+        raise HTTPException(status_code=409, detail="Worker PIN is already assigned in this shop. Choose another 4-digit PIN.") from e
     except Exception as e:
         db.rollback()
         logging.getLogger(__name__).exception('Failed to create worker')
@@ -344,7 +351,10 @@ def get_workers(
                 Worker.join_date,
                 Worker.status,
             )
-            .filter(Worker.shopkeeper_id == user_id)
+            .filter(
+                Worker.shopkeeper_id == user_id,
+                Worker.status.in_(["active", "on_leave"]),
+            )
             .order_by(Worker.id.asc())
             .all()
         )
@@ -376,11 +386,22 @@ def update_worker(
         raise HTTPException(status_code=404, detail="Worker not found")
     
     update_data = data.dict(exclude_unset=True)
+    if "salary" in update_data and update_data["salary"] is None:
+        raise HTTPException(status_code=422, detail="Salary must be greater than 0.")
+    if "pin" in update_data:
+        if update_data["pin"] is None:
+            raise HTTPException(status_code=422, detail="Worker PIN cannot be empty. Enter a new 4-digit PIN.")
+        update_data["pin"] = ensure_unique_worker_attendance_pin(
+            db, user_id, update_data["pin"], exclude_worker_id=worker_id
+        )
     for key, value in update_data.items():
         setattr(worker, key, value)
     try:
         db.commit()
         db.refresh(worker)
+    except IntegrityError as e:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Worker PIN is already assigned in this shop. Choose another 4-digit PIN.") from e
     except Exception as e:
         db.rollback()
         logging.getLogger(__name__).exception('Failed to update worker')
@@ -394,8 +415,6 @@ def delete_worker(
     db: Session = Depends(get_db)
 ):
     """Deactivate a worker without deleting attendance or attributed sales history."""
-    from models import WorkerBillingSession
-
     worker = db.query(Worker).filter(
         Worker.id == worker_id,
         Worker.shopkeeper_id == user_id,
@@ -404,6 +423,7 @@ def delete_worker(
         raise HTTPException(status_code=404, detail="Worker not found")
 
     worker.status = "inactive"
+    worker.pin = None
     worker.billing_pin_hash = None
     worker.billing_auth_version = int(worker.billing_auth_version or 1) + 1
     worker.billing_pin_failed_attempts = 0
@@ -424,6 +444,7 @@ def delete_worker(
         "message": "Worker deactivated. Historical attendance and sales records were retained.",
         "worker_id": worker_id,
         "status": "inactive",
+        "attendance_pin_cleared": True,
         "billing_sessions_revoked": True,
     }
 

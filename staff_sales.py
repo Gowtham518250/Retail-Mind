@@ -575,6 +575,7 @@ def deactivate_staff_sales_worker(
     if worker is None:
         raise HTTPException(status_code=404, detail="Worker not found.")
     worker.status = "inactive"
+    worker.pin = None
     worker.billing_pin_hash = None
     worker.billing_auth_version = int(worker.billing_auth_version or 1) + 1
     worker.billing_pin_failed_attempts = 0

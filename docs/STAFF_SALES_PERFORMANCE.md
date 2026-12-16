@@ -5,7 +5,7 @@ This module gives each staff member a separate cashier identity. The owner provi
 ## Identity and credentials
 
 - Reuse the existing shop-scoped `Worker` row.
-- Keep the existing attendance PIN unchanged.
+- Keep the attendance PIN separate from the cashier billing PIN. The attendance PIN is exactly four digits and unique per worker within a shop; the billing PIN remains a separate 6–8 digit bcrypt-hashed credential.
 - Billing uses a separate bcrypt-hashed 6–8 digit PIN.
 - No public worker registration is provided. Only the authenticated owner can enable, reset, disable, deactivate, or reactivate billing access.
 - A cashier access token lasts 8 hours and is accepted only on the explicitly supported staff-sales/catalog and invoice write routes. It is not an OWNER or generic WORKER JWT.
@@ -27,7 +27,7 @@ All owner endpoints require the normal owner bearer token.
 | GET | `/api/staff-sales/leaderboard?start_date=2026-12-01&end_date=2026-12-16` | Ranking for an explicit date range |
 | GET | `/api/staff-sales/workers/{worker_id}/products?days=30` | Products sold by one worker |
 
-Create the Worker record using the existing owner-only `POST /api/attendance/workers` endpoint first. Then enable billing using:
+Create the Worker record using the owner-only `POST /api/attendance/workers` endpoint first. Worker creation requires a salary greater than zero and a unique four-digit attendance PIN within that shop. The same validation is enforced by the legacy `POST /workers` route and worker PIN reset/update routes. An inactive/deleted worker has its attendance PIN and billing credentials cleared; historical attendance, payroll and sales records remain. Then enable billing using:
 
 ```http
 PUT /api/staff-sales/workers/42/billing-pin

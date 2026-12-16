@@ -267,6 +267,7 @@ def test_attendance_worker_delete_preserves_historical_identity():
     attendance_source = read_source("attendance.py")
     delete = attendance_source.split('@router.delete("/workers/{worker_id}")', 1)[1].split("# ==================== PYDANTIC MODELS", 1)[0]
     assert 'worker.status = "inactive"' in delete
+    assert "worker.pin = None" in delete
     assert "db.delete(worker)" not in delete
     assert "WorkerBillingSession" in delete
     assert "billing_auth_version" in delete

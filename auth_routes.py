@@ -24,6 +24,7 @@ from datetime import timedelta
 from models import PasswordReset
 from jwt import InvalidTokenError as JWTError  # Preserve refresh-token validation handling
 from otp_security import otp_fingerprint
+from worker_management import ensure_unique_worker_attendance_pin
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -506,10 +507,17 @@ def reset_worker_pin(
     if not worker:
         raise HTTPException(status_code=404, detail="Worker not found")
 
+    ensure_unique_worker_attendance_pin(db, user.id, new_pin, exclude_worker_id=worker.id)
     worker.pin = new_pin
     try:
         db.delete(record)
         db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="This 4-digit PIN is already assigned to another worker in this shop. Choose a different PIN.",
+        ) from exc
     except Exception:
         db.rollback()
         raise HTTPException(status_code=500, detail="Failed to reset worker PIN")
