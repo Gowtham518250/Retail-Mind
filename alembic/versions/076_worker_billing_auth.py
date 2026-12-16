@@ -22,6 +22,19 @@ def upgrade():
     if "workers" not in tables:
         raise RuntimeError("Required workers table is missing; refusing to install billing authentication.")
 
+    invoice_tables = set(sa.inspect(bind).get_table_names())
+    if "invoices" not in invoice_tables:
+        raise RuntimeError("Required invoices table is missing; refusing to add seller attribution.")
+
+    invoice_columns = {
+        item["name"] for item in sa.inspect(bind).get_columns("invoices")
+    }
+    if "seller_attribution_source" not in invoice_columns:
+        op.add_column(
+            "invoices",
+            sa.Column("seller_attribution_source", sa.String(length=32), nullable=True),
+        )
+
     columns = {
         item["name"] for item in sa.inspect(bind).get_columns("workers")
     }
