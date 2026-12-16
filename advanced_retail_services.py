@@ -1,5 +1,6 @@
 from sqlalchemy.orm import Session
 from datetime import datetime, timedelta
+from datetime_utils import utc_now_naive
 import json
 from models import Product, Customer, sales, Invoice, FlashSale
 
@@ -16,7 +17,7 @@ class AdvancedRetailServices:
         ).update({"is_active": False})
         
         # Create new active flash sale
-        now = datetime.utcnow()
+        now = utc_now_naive()
         expiry = now + timedelta(hours=hours_duration)
         
         flash_sale = FlashSale(
@@ -46,7 +47,7 @@ class AdvancedRetailServices:
     @staticmethod
     def get_active_flash_sale(db: Session, user_id: int):
         """Get the current active flash sale for a user (if any) that has not expired"""
-        now = datetime.utcnow()
+        now = utc_now_naive()
         active = db.query(FlashSale).filter(
             FlashSale.user_id == user_id,
             FlashSale.is_active == True,
@@ -68,7 +69,7 @@ class AdvancedRetailServices:
     @staticmethod
     def get_churn_risk_customers(db: Session, days_since_last_visit: int, user_id: int):
         """Feature 18: Churn Predictor - Identifies customers who haven't visited recently"""
-        cutoff_date = datetime.utcnow() - timedelta(days=days_since_last_visit)
+        cutoff_date = utc_now_naive() - timedelta(days=days_since_last_visit)
         
         # Query: Get each customer and their latest invoice date
         customers = db.query(Customer).filter(Customer.user_id == user_id, Customer.is_active == True).all()
