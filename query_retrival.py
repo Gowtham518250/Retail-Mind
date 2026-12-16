@@ -76,6 +76,77 @@ def _is_groq_rate_limit_error(exc: Exception) -> bool:
     message = str(exc).lower()
     return status == 429 or type(exc).__name__ == "RateLimitError" or "rate_limit_exceeded" in code or "429 too many requests" in message or "output tokens per minute" in message
 
+
+def _is_retryable_groq_error(exc: Exception) -> bool:
+    """Return whether changing Groq models may recover from this API failure."""
+    status = getattr(exc, "status_code", None)
+    response = getattr(exc, "response", None)
+    if status is None and response is not None:
+        status = getattr(response, "status_code", None)
+    name = type(exc).__name__
+    message = str(exc).lower()
+    if _is_groq_rate_limit_error(exc):
+        return True
+    if isinstance(status, int) and (status >= 500 or status == 404):
+        return True
+    if name in {
+        "APIConnectionError", "APITimeoutError", "TimeoutError",
+        "ServiceUnavailableError", "InternalServerError",
+    }:
+        return True
+    return any(marker in message for marker in (
+        "model_not_found", "model not found", "model is not available",
+        "model has been decommissioned", "model_decommissioned",
+    ))
+
+
+def _groq_chat_completion_with_fallback(model: str, operation: str, **completion_kwargs):
+    """Use a primary Groq model and retry transient/model-specific failures elsewhere.
+
+    Set GROQ_FALLBACK_MODELS to a comma-separated ordered list to customize the
+    fallback chain. The defaults are Groq production GPT-OSS models with separate
+    model quotas. Non-retryable request/authentication errors fail immediately.
+    """
+    primary = str(model or "").strip()
+    if not primary:
+        raise ValueError("A primary Groq model is required.")
+
+    configured = os.getenv("GROQ_FALLBACK_MODELS")
+    if configured is None:
+        configured = "openai/gpt-oss-120b,openai/gpt-oss-20b"
+    fallback_models = []
+    for value in configured.split(","):
+        candidate = value.strip()
+        if candidate and candidate != primary and candidate not in fallback_models:
+            fallback_models.append(candidate)
+
+    candidates = [primary, *fallback_models]
+    for index, candidate in enumerate(candidates):
+        try:
+            completion = client.chat.completions.create(
+                model=candidate,
+                **completion_kwargs,
+            )
+            if index:
+                print(
+                    "ASKQUERY STAGE=groq_model_fallback outcome=recovered "
+                    f"operation={operation} fallback_model={candidate} attempt={index + 1}"
+                )
+            return completion
+        except Exception as exc:
+            has_next = index + 1 < len(candidates)
+            if not has_next or not _is_retryable_groq_error(exc):
+                raise
+            next_model = candidates[index + 1]
+            reason = "rate_limit" if _is_groq_rate_limit_error(exc) else type(exc).__name__
+            print(
+                "ASKQUERY STAGE=groq_model_fallback outcome=retry "
+                f"operation={operation} failed_model={candidate} "
+                f"next_model={next_model} reason={reason}"
+            )
+
+    raise RuntimeError("No Groq model attempt was made.")
+
 # CPU-only embedding runtime for small Render instances.
 # Model assets are packaged at build time; importing this API module does not
 # make network requests or initialize an ONNX session before the port binds.
@@ -359,8 +430,9 @@ def _review_generated_sql_with_groq(
     )
 
     try:
-        completion = client.chat.completions.create(
-            model=model,
+        completion = _groq_chat_completion_with_fallback(
+            model,
+            "sql_review",
             messages=[
                 {
                     "role": "system",
@@ -439,8 +511,9 @@ def _repair_failed_sql_with_groq(
         "\nDatabase error:\n" + str(execution_error or "")[:1800]
     )
     try:
-        completion = client.chat.completions.create(
-            model=model,
+        completion = _groq_chat_completion_with_fallback(
+            model,
+            "sql_repair",
             messages=[
                 {"role": "system", "content": "You are a careful PostgreSQL schema-repair function. Follow the schema exactly."},
                 {"role": "user", "content": prompt},
@@ -733,8 +806,9 @@ def _generate_sql_with_groq(formatted_prompt: str, model: str) -> str:
     The endpoint returns a complete result rather than incremental tokens, so
     collecting streamed chunks adds overhead without user-visible benefit.
     """
-    completion = client.chat.completions.create(
-        model=model,
+    completion = _groq_chat_completion_with_fallback(
+        model,
+        "sql_generation",
         messages=[{"role": "user", "content": formatted_prompt}],
         temperature=0.1,
         max_tokens=_bounded_groq_max_tokens("GROQ_SQL_MAX_TOKENS", 800),
@@ -1583,6 +1657,13 @@ _PRODUCT_SALES_QUERY_STOPWORDS = {
     "row", "invoice", "invoices", "bill", "bills", "billing", "customer",
     "customers", "client", "clients", "worker", "workers", "staff", "employee",
     "employees", "supplier", "suppliers", "category", "categories",
+    # Units and grammatical fillers describe the requested quantity, not the item.
+    # E.g. "How many kilograms of మటన్ have been sold?" should search for మటన్.
+    "kilogram", "kilograms", "kilo", "kilos", "kg", "kgs",
+    "gram", "grams", "gramme", "grammes", "gm", "gms",
+    "litre", "litres", "liter", "liters", "ltr", "ltrs",
+    "millilitre", "millilitres", "milliliter", "milliliters", "ml",
+    "been", "being", "ever",
     # Translation/ASR filler that can appear around product entities, e.g.
     # "ghee based" when Telugu "nundi" is rendered as "based/from".
     "based", "name", "named", "called", "productname",
@@ -1596,8 +1677,19 @@ _PRODUCT_SALES_QUERY_STOPWORDS = {
 def _extract_product_sales_search_terms(query: str) -> list[str]:
     """Keep product-identifying words while removing sales-question vocabulary."""
     normalized = re.sub(r"\s+", " ", str(query or "").casefold()).strip()
-    # Remove possessive punctuation and keep safe alphanumeric search tokens.
-    tokens = re.findall(r"[a-z0-9]+", normalized)
+    # Preserve Unicode product names as well as Latin text. Some shops store
+    # names in Telugu or another local script, so ASCII-only tokenization drops
+    # the very entity that the invoice/catalogue lookup needs to match.
+    tokens = []
+    current_token = []
+    for character in normalized:
+        if character.isalnum() or unicodedata.category(character).startswith("M"):
+            current_token.append(character)
+        elif current_token:
+            tokens.append("".join(current_token))
+            current_token = []
+    if current_token:
+        tokens.append("".join(current_token))
     terms = []
     for token in tokens:
         if token in _PRODUCT_SALES_QUERY_STOPWORDS:
@@ -1920,7 +2012,7 @@ def _fast_product_sales_history_query(
                 if truncated else
                 f"\nShowing all {total_rows} matching sale lines."
             )
-            + "\nEach row contains the price actually charged on that sale; the current catalogue price is shown separately."
+            + "\nEach row contains the actual price charged on that sale; the current catalogue price is shown separately."
         )
         return {
             "answer": answer,
@@ -3436,8 +3528,9 @@ def _verify_uncertain_translation(
         "If the source meaning is genuinely uncertain, use low translation_confidence rather than guessing."
     )
     try:
-        completion = client.chat.completions.create(
-            model=model,
+        completion = _groq_chat_completion_with_fallback(
+            model,
+            "translation_verification",
             messages=[
                 {"role": "system", "content": system_prompt},
                 {
@@ -3674,8 +3767,9 @@ def _translate_query_and_classify(query: str, language_code: str) -> dict:
         or "openai/gpt-oss-120b"
     )
     try:
-        completion = client.chat.completions.create(
-            model=translation_model,
+        completion = _groq_chat_completion_with_fallback(
+            translation_model,
+            "query_translation",
             messages=[
                 {
                     "role": "system",

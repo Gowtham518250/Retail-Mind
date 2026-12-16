@@ -233,6 +233,7 @@ jobs:
           pytest -q tests/test_universal_transaction_enum_migration_postgres.py
           pytest -q tests/test_legacy_enum_name_migration_postgres.py
           pytest -q tests/test_billing.py
+          pytest -q tests/test_product_sales_history_query_contract.py
           pytest -q tests/test_access_token_boundaries.py
           pytest -q tests/test_production_edge_hardening.py
           pytest -q tests/test_jwt_refresh_rotation.py
