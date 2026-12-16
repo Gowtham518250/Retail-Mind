@@ -11,6 +11,7 @@ from sqlalchemy import and_, func, desc
 from pydantic import BaseModel, Field
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timedelta
+from datetime_utils import utc_now_naive
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from uuid import uuid4
 import logging
@@ -116,7 +117,7 @@ def _duplicate_stock_response(product, existing_movement) -> StockDeductionRespo
         previous_stock=current_stock,
         new_stock=current_stock,
         message="Already processed (idempotent)",
-        sync_timestamp=existing_movement.created_at or datetime.utcnow(),
+        sync_timestamp=existing_movement.created_at or utc_now_naive(),
     )
 
 
@@ -252,7 +253,7 @@ def deduct_stock_with_idempotency(
             previous_stock=previous_stock,
             new_stock=product.current_stock,
             message="Stock deducted successfully",
-            sync_timestamp=movement.created_at or datetime.utcnow(),
+            sync_timestamp=movement.created_at or utc_now_naive(),
         )
     except HTTPException:
         raise
@@ -642,7 +643,7 @@ def get_current_stock(
             "current_stock": product.current_stock,
             "min_stock": product.min_stock,
             "max_stock": product.max_stock,
-            "last_updated": datetime.utcnow(),
+            "last_updated": utc_now_naive(),
             "recent_movements": [
                 {
                     "type": m.movement_type,
@@ -691,7 +692,7 @@ def get_all_stock(
         
         return {
             "user_id": user_id,
-            "timestamp": datetime.utcnow(),
+            "timestamp": utc_now_naive(),
             "total_products": len(products),
             "products": [
                 {

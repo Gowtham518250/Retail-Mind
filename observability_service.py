@@ -9,6 +9,7 @@ from sqlalchemy import text, func
 from pydantic import BaseModel
 from typing import Dict, Any, Optional
 from datetime import datetime, timedelta
+from datetime_utils import utc_now_naive
 import logging
 import json
 import traceback
@@ -85,7 +86,7 @@ def health_check(request: Request):
         overall_status = "healthy" if all(c.get("status") == "healthy" for c in components.values()) else "degraded"
         return HealthCheckResponse(
             status=overall_status,
-            timestamp=datetime.utcnow(),
+            timestamp=utc_now_naive(),
             version="3.0.0",
             uptime_seconds=uptime.total_seconds(),
             components=components
@@ -107,11 +108,11 @@ def readiness_check(db: Session = Depends(get_db)):
                 table_obj = table(table_name)
                 db.execute(select(1).select_from(table_obj).limit(1))
             except Exception:
-                return {"status": "not_ready", "message": f"Critical table {table_name} not accessible", "timestamp": datetime.utcnow()}
-        return {"status": "ready", "message": "Application is ready to serve traffic", "timestamp": datetime.utcnow()}
+                return {"status": "not_ready", "message": f"Critical table {table_name} not accessible", "timestamp": utc_now_naive()}
+        return {"status": "ready", "message": "Application is ready to serve traffic", "timestamp": utc_now_naive()}
     except Exception as e:
         logger.error(f"Readiness check failed: {e}")
-        return {"status": "not_ready", "message": "Readiness check failed. Required dependencies are unavailable.", "timestamp": datetime.utcnow()}
+        return {"status": "not_ready", "message": "Readiness check failed. Required dependencies are unavailable.", "timestamp": utc_now_naive()}
 
 
 @router.get("/metrics")
@@ -124,7 +125,7 @@ def get_metrics(db: Session = Depends(get_db), current_user: dict = Depends(plat
             metrics["products_total"] = db.query(func.count(Product.id)).scalar()
             metrics["invoices_total"] = db.query(func.count(Invoice.id)).scalar()
             metrics["products_active"] = db.query(func.count(Product.id)).filter(Product.is_active == True).scalar()
-            yesterday = datetime.utcnow() - timedelta(days=1)
+            yesterday = utc_now_naive() - timedelta(days=1)
             metrics["invoices_last_24h"] = db.query(func.count(Invoice.id)).filter(Invoice.created_at >= yesterday).scalar()
         except Exception as e:
             metrics["database_error"] = "Database metrics unavailable."
@@ -138,7 +139,7 @@ def get_metrics(db: Session = Depends(get_db), current_user: dict = Depends(plat
         except Exception as e:
             metrics["system_error"] = "System metrics unavailable."
 
-        metrics["timestamp"] = datetime.utcnow().isoformat()
+        metrics["timestamp"] = utc_now_naive().isoformat()
         metrics["version"] = "3.0.0"
         return metrics
     except Exception as e:
@@ -159,14 +160,14 @@ class LogEntry(BaseModel):
 def log_event(entry: LogEntry, current_user: dict = Depends(owner_only)):
     try:
         log_data = {
-            "timestamp": entry.timestamp.isoformat() if entry.timestamp else datetime.utcnow().isoformat(),
+            "timestamp": entry.timestamp.isoformat() if entry.timestamp else utc_now_naive().isoformat(),
             "level": entry.level.upper(),
             "message": entry.message,
             "context": entry.context or {}
         }
         log_level = getattr(logging, entry.level.upper(), logging.INFO)
         logger.log(log_level, json.dumps(log_data))
-        return {"status": "logged", "timestamp": datetime.utcnow()}
+        return {"status": "logged", "timestamp": utc_now_naive()}
     except Exception as e:
         logger.error(f"Logging failed: {e}")
         raise HTTPException(status_code=500, detail="Logging failed")
@@ -176,7 +177,7 @@ def log_event(entry: LogEntry, current_user: dict = Depends(owner_only)):
 def log_error(error_data: Dict[str, Any], current_user: dict = Depends(owner_only)):
     try:
         error_entry = {
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": utc_now_naive().isoformat(),
             "level": "ERROR",
             "message": error_data.get("message", "Unknown error"),
             "stack_trace": error_data.get("stack_trace"),
@@ -186,7 +187,7 @@ def log_error(error_data: Dict[str, Any], current_user: dict = Depends(owner_onl
             "method": error_data.get("method")
         }
         logger.error(json.dumps(error_entry))
-        return {"status": "logged", "error_id": f"ERR_{datetime.utcnow().strftime('%Y%m%d%H%M%S')}"}
+        return {"status": "logged", "error_id": f"ERR_{utc_now_naive().strftime('%Y%m%d%H%M%S')}"}
     except Exception as e:
         logger.error(f"Error logging failed: {e}")
         raise HTTPException(status_code=500, detail="Logging failed")
@@ -199,9 +200,9 @@ def get_performance_summary(db: Session = Depends(get_db), current_user: dict = 
     try:
         summary = {}
         try:
-            start_time = datetime.utcnow()
+            start_time = utc_now_naive()
             db.execute(text("SELECT COUNT(*) FROM user_details"))
-            query_time = (datetime.utcnow() - start_time).total_seconds() * 1000
+            query_time = (utc_now_naive() - start_time).total_seconds() * 1000
             summary["db_query_time_ms"] = query_time
             summary["db_query_status"] = "healthy" if query_time < 100 else "degraded"
         except Exception as e:
@@ -212,7 +213,7 @@ def get_performance_summary(db: Session = Depends(get_db), current_user: dict = 
         summary["error_rate"] = 0.0
         summary["total_requests"] = 0
         summary["error_count"] = 0
-        summary["timestamp"] = datetime.utcnow().isoformat()
+        summary["timestamp"] = utc_now_naive().isoformat()
         return summary
     except Exception as e:
         logger.error(f"Performance summary failed: {e}")
@@ -233,7 +234,7 @@ def get_database_performance(db: Session = Depends(get_db), current_user: dict =
             except Exception:
                 metrics[f"{table_name}_count"] = "error"
         metrics["connection_pool_status"] = "active"
-        metrics["timestamp"] = datetime.utcnow().isoformat()
+        metrics["timestamp"] = utc_now_naive().isoformat()
         return metrics
     except Exception as e:
         logger.error(f"Database performance check failed: {e}")
@@ -250,7 +251,7 @@ def get_business_overview(
     """Business metrics overview scoped to the authenticated shop owner."""
     try:
         overview = {}
-        today = datetime.utcnow().date()
+        today = utc_now_naive().date()
         month_start = today.replace(day=1)
 
         try:
@@ -302,7 +303,7 @@ def get_business_overview(
         except Exception as e:
             overview["inventory_error"] = "Inventory metrics unavailable."
 
-        overview["timestamp"] = datetime.utcnow().isoformat()
+        overview["timestamp"] = utc_now_naive().isoformat()
         return overview
     except Exception as e:
         logger.error(f"Business overview failed: {e}")

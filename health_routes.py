@@ -1,5 +1,6 @@
 """Lightweight liveness and dependency readiness probes for deployment platforms."""
 import logging
+import os
 import time
 
 from fastapi import APIRouter
@@ -26,7 +27,7 @@ def liveness():
 
 @router.get("/health/ready")
 def readiness():
-    """Readiness probe. Redis is intentionally optional because the app has a fallback."""
+    """Readiness probe for the database and any mandatory shared limiter."""
     try:
         _check_database_ready()
     except Exception as error:
@@ -39,8 +40,25 @@ def readiness():
             content={"status": "not_ready", "database": "unreachable"},
         )
 
+    redis_status = "optional"
+    if os.getenv("REQUIRE_DISTRIBUTED_RATE_LIMITING", "").strip().lower() in {
+        "1", "true", "yes", "on"
+    }:
+        from rate_limiter import _redis_available
+        if not _redis_available():
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "not_ready",
+                    "database": "connected",
+                    "rate_limiter": "unavailable",
+                },
+            )
+        redis_status = "connected"
+
     return {
         "status": "ready",
         "database": "connected",
+        "rate_limiter": redis_status,
         "timestamp": time.time(),
     }

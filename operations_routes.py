@@ -1,6 +1,7 @@
 import logging
 import hashlib
 from datetime import datetime
+from datetime_utils import utc_now_naive
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -178,8 +179,8 @@ async def _handle_create_sale(
             payment_method=operation.payload.get('payment_method'),
             customer_id=operation.payload.get('customer_id'),
             items=operation.payload.get('items', []),
-            created_at=datetime.utcnow(),
-            updated_at=datetime.utcnow(),
+            created_at=utc_now_naive(),
+            updated_at=utc_now_naive(),
             version=operation.payload.get('version', 1),
             device_id=operation.device_id,
             sync_status='synced'
@@ -225,7 +226,7 @@ async def _handle_update_sale(
         if key not in ['uuid', 'version', 'created_at', 'metadata']:
             setattr(sale, key, value)
     
-    sale.updated_at = datetime.utcnow()
+    sale.updated_at = utc_now_naive()
     sale.version = incoming_version + 1
     sale.sync_status = 'synced'
     
@@ -257,7 +258,7 @@ async def _handle_delete_sale(
     
     # Soft delete
     sale.deleted = True
-    sale.deleted_at = datetime.utcnow()
+    sale.deleted_at = utc_now_naive()
     sale.sync_status = 'synced'
     
     try:
@@ -291,7 +292,7 @@ async def _handle_update_stock(
     new_quantity = operation.payload.get('quantity', old_quantity)
     
     product.stock_quantity = new_quantity
-    product.updated_at = datetime.utcnow()
+    product.updated_at = utc_now_naive()
     product.sync_status = 'synced'
     
     try:
@@ -331,8 +332,8 @@ async def _handle_create_customer(
         phone=operation.payload.get('phone'),
         email=operation.payload.get('email'),
         address=operation.payload.get('address'),
-        created_at=datetime.utcnow(),
-        updated_at=datetime.utcnow(),
+        created_at=utc_now_naive(),
+        updated_at=utc_now_naive(),
         version=1,
         device_id=operation.device_id,
         sync_status='synced'
@@ -426,7 +427,7 @@ def _record_operation(db: Session, operation: OperationRequest, user_id: int):
                 "op_type": operation.operation_type,
                 "user_id": user_id,
                 "device_id": operation.device_id,
-                "processed_at": datetime.utcnow(),
+                "processed_at": utc_now_naive(),
             },
         )
         db.commit()

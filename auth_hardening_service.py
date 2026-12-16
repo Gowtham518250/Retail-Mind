@@ -10,7 +10,7 @@ from sqlalchemy import and_, or_
 from pydantic import BaseModel, Field, validator
 from typing import Optional, List
 from datetime import datetime, timedelta
-from datetime_utils import is_before_utc
+from datetime_utils import is_before_utc, utc_now_naive
 from passlib.context import CryptContext
 import jwt
 import secrets
@@ -498,8 +498,8 @@ def _create_tokens(user_id: int, email: str, role: str) -> tuple[str, str]:
         "user_type": normalized_role,
         "type": "access",
         "jti": secrets.token_urlsafe(32),
-        "iat": datetime.utcnow(),
-        "exp": datetime.utcnow() + access_token_expires
+        "iat": utc_now_naive(),
+        "exp": utc_now_naive() + access_token_expires
     }
     access_token = jwt.encode(access_token_payload, SECRET_KEY, algorithm=ALGORITHM)
     
@@ -511,7 +511,7 @@ def _create_tokens(user_id: int, email: str, role: str) -> tuple[str, str]:
         "role": normalized_role,
         "user_type": normalized_role,
         "type": "refresh",
-        "exp": datetime.utcnow() + refresh_token_expires,
+        "exp": utc_now_naive() + refresh_token_expires,
         "jti": secrets.token_urlsafe(32)  # Unique identifier for rotation
     }
     refresh_token = jwt.encode(refresh_token_payload, SECRET_KEY, algorithm=ALGORITHM)
@@ -521,7 +521,7 @@ def _create_tokens(user_id: int, email: str, role: str) -> tuple[str, str]:
 
 def _store_refresh_token(db: Session, user_id: int, token: str):
     """Store refresh token in database"""
-    expires_at = datetime.utcnow() + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
+    expires_at = utc_now_naive() + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
     
     refresh_token_record = RefreshToken(
         user_id=user_id,
@@ -578,7 +578,7 @@ def _update_session_token(
     if session:
         session.access_token_hash = token_fingerprint(new_access_token)
         session.refresh_token_id = refresh_record.id
-        session.last_activity = datetime.utcnow()
+        session.last_activity = utc_now_naive()
     else:
         # Compatibility for refresh records from older clients that were never
         # linked to a session row. Create a new session instead of hijacking a

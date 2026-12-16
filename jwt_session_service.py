@@ -1,24 +1,58 @@
 """Database-backed, single-use JWT refresh-session handling.
 
-New JWT refresh tokens are persisted and consumed exactly once. Pre-existing
-JWT refresh tokens without a database row are accepted for one final rotation;
-a revoked tombstone is inserted so they cannot be replayed again.
+Refresh tokens are restricted to shop OWNER/WORKER accounts. Untracked legacy
+JWTs are accepted only until a configured migration deadline. Reuse of a
+revoked token invalidates every active session for that account.
 """
-from datetime import datetime
+import os
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from models import User, RefreshToken, SessionToken
-from security import VALID_ROLES, create_access_token, create_refresh_token, decode_token, token_fingerprint
+from security import ROLE_OWNER, ROLE_WORKER, create_access_token, create_refresh_token, decode_token, token_fingerprint
+from datetime_utils import is_before_utc
 
 
 def _expiry_from_payload(payload: dict) -> datetime:
+    """Convert a JWT Unix expiry to the naive-UTC convention of DB DateTime columns."""
     try:
-        return datetime.utcfromtimestamp(int(payload["exp"]))
-    except (KeyError, TypeError, ValueError, OverflowError):
+        return datetime.fromtimestamp(
+            int(payload["exp"]), timezone.utc
+        ).replace(tzinfo=None)
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
         raise HTTPException(status_code=401, detail="Invalid refresh token expiry.")
+
+
+def _legacy_refresh_migration_open() -> bool:
+    """Allow pre-session-table JWTs only during a short, explicit migration window."""
+    raw_cutoff = os.getenv(
+        "LEGACY_JWT_REFRESH_ACCEPT_UNTIL", "2026-12-30T00:00:00Z"
+    ).strip()
+    try:
+        cutoff = datetime.fromisoformat(raw_cutoff.replace("Z", "+00:00"))
+        if cutoff.tzinfo is None or cutoff.utcoffset() is None:
+            cutoff = cutoff.replace(tzinfo=timezone.utc)
+        else:
+            cutoff = cutoff.astimezone(timezone.utc)
+    except (TypeError, ValueError):
+        return False
+    return datetime.now(timezone.utc) < cutoff
+
+
+def _revoke_all_user_sessions(db: Session, user_id: int) -> None:
+    """Revoke every refresh and access session after confirmed token reuse."""
+    db.query(RefreshToken).filter(
+        RefreshToken.user_id == user_id,
+        RefreshToken.is_valid == True,
+    ).update({"is_valid": False}, synchronize_session=False)
+    db.query(SessionToken).filter(
+        SessionToken.user_id == user_id,
+        SessionToken.is_active == True,
+    ).update({"is_active": False}, synchronize_session=False)
+    db.commit()
 
 
 def persist_jwt_session(
@@ -32,6 +66,17 @@ def persist_jwt_session(
     payload = decode_token(refresh_token)
     if payload.get("type") != "refresh" or str(payload.get("sub")) != str(user_id):
         raise ValueError("Refresh token identity does not match the authenticated user.")
+
+    account = db.query(User).filter(User.id == user_id).first()
+    account_role = str(getattr(account, "user_type", "") or "").strip().upper()
+    token_role = str(payload.get("role", "") or "").strip().upper()
+    if (
+        not account
+        or not account.is_active
+        or account_role not in {ROLE_OWNER, ROLE_WORKER}
+        or token_role != account_role
+    ):
+        raise ValueError("Refresh token role does not match an active shop account.")
 
     refresh_record = RefreshToken(
         user_id=user_id,
@@ -55,7 +100,7 @@ def persist_jwt_session(
 
 
 def rotate_jwt_refresh_token(db: Session, refresh_token: str) -> dict[str, Any]:
-    """Consume the submitted refresh token and atomically issue a replacement."""
+    """Consume a shop-account refresh token and atomically issue a replacement."""
     token = (refresh_token or "").strip()
     if not token:
         raise HTTPException(status_code=401, detail="Missing refresh token.")
@@ -71,15 +116,19 @@ def rotate_jwt_refresh_token(db: Session, refresh_token: str) -> dict[str, Any]:
     if user_id <= 0:
         raise HTTPException(status_code=401, detail="Invalid refresh token subject.")
 
-    # Lock the account first. This serializes concurrent rotations for the
-    # same account, including the one-time compatibility path for older JWTs.
+    token_role = str(payload.get("role", "") or "").strip().upper()
+    if token_role not in {ROLE_OWNER, ROLE_WORKER}:
+        raise HTTPException(status_code=401, detail="This refresh-token role is not supported.")
+
+    # Lock the account first; all token/session mutations for this identity
+    # happen inside the same transaction.
     user = db.query(User).filter(User.id == user_id).with_for_update().first()
     if not user or not user.is_active:
         raise HTTPException(status_code=401, detail="User not found or inactive.")
 
     role = str(getattr(user, "user_type", "") or "").strip().upper()
-    if role not in VALID_ROLES:
-        raise HTTPException(status_code=401, detail="Account role is invalid.")
+    if role not in {ROLE_OWNER, ROLE_WORKER} or token_role != role:
+        raise HTTPException(status_code=401, detail="Refresh token role does not match this account.")
 
     old_record = (
         db.query(RefreshToken)
@@ -88,20 +137,35 @@ def rotate_jwt_refresh_token(db: Session, refresh_token: str) -> dict[str, Any]:
         .first()
     )
     if old_record is not None:
-        if old_record.user_id != user_id or not old_record.is_valid:
-            raise HTTPException(status_code=401, detail="Refresh token has already been used or revoked.")
-        if old_record.expires_at < datetime.utcnow():
+        if old_record.user_id != user_id:
+            raise HTTPException(status_code=401, detail="Refresh token identity is invalid.")
+        if not old_record.is_valid:
+            # A revoked token being presented again is a reuse signal. Revoke
+            # the account's remaining sessions, not merely this token.
+            try:
+                _revoke_all_user_sessions(db, user_id)
+            except Exception:
+                db.rollback()
+                raise
+            raise HTTPException(
+                status_code=401,
+                detail="Refresh token reuse detected. All sessions were revoked; please sign in again.",
+            )
+        if is_before_utc(old_record.expires_at):
             old_record.is_valid = False
+            db.commit()
             raise HTTPException(status_code=401, detail="Refresh token expired.")
+
         old_record.is_valid = False
         db.query(SessionToken).filter(
             SessionToken.refresh_token_id == old_record.id,
             SessionToken.is_active == True,
         ).update({"is_active": False}, synchronize_session=False)
     else:
-        # Pre-deploy tokens had no jti and no DB row. Permit one final rotation,
-        # but store a revoked tombstone so the same token cannot be replayed.
-        if payload.get("jti"):
+        # Older JWTs predate jti and DB session persistence. Permit one final
+        # exchange only before the migration deadline; all newer tokens must
+        # have a registered refresh row.
+        if payload.get("jti") or not _legacy_refresh_migration_open():
             raise HTTPException(status_code=401, detail="Refresh token session is not registered.")
         db.add(
             RefreshToken(
@@ -124,8 +188,6 @@ def rotate_jwt_refresh_token(db: Session, refresh_token: str) -> dict[str, Any]:
         new_refresh_token,
         device_id="jwt-refresh",
     )
-    # Commit the revocation and replacement session in one transaction before
-    # returning tokens; get_db closes the session after the request.
     try:
         db.commit()
     except Exception:

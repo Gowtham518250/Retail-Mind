@@ -67,14 +67,24 @@ def test_jwt_refresh_token_rotates_once_and_persists_replacement():
         with pytest.raises(HTTPException) as error:
             rotate_jwt_refresh_token(db, old_refresh)
         assert error.value.status_code == 401
-        db.rollback()
+
+        # Reuse of the consumed credential revokes the replacement as well.
+        db.expire_all()
+        assert db.query(RefreshToken).filter(
+            RefreshToken.token_hash == token_fingerprint(result["refresh_token"])
+        ).one().is_valid is False
+        assert db.query(SessionToken).filter(
+            SessionToken.user_id == user.id,
+            SessionToken.is_active == True,
+        ).count() == 0
     finally:
         _cleanup_user(db, user.id)
         db.close()
 
 
-def test_untracked_legacy_jwt_is_upgraded_once_then_replay_is_rejected():
+def test_untracked_legacy_jwt_is_upgraded_once_then_replay_is_rejected(monkeypatch):
     import jwt
+    monkeypatch.setenv("LEGACY_JWT_REFRESH_ACCEPT_UNTIL", "2099-01-01T00:00:00Z")
 
     db = sessionLocal()
     user = _create_test_user(db)
@@ -100,7 +110,106 @@ def test_untracked_legacy_jwt_is_upgraded_once_then_replay_is_rejected():
         with pytest.raises(HTTPException) as error:
             rotate_jwt_refresh_token(db, legacy_token)
         assert error.value.status_code == 401
-        db.rollback()
+
+        # Reusing the tombstoned legacy JWT revokes the replacement session.
+        db.expire_all()
+        assert db.query(RefreshToken).filter(
+            RefreshToken.token_hash == token_fingerprint(result["refresh_token"])
+        ).one().is_valid is False
+        assert db.query(SessionToken).filter(
+            SessionToken.user_id == user.id,
+            SessionToken.is_active == True,
+        ).count() == 0
+    finally:
+        _cleanup_user(db, user.id)
+        db.close()
+
+
+
+
+def test_expired_jwt_refresh_never_falls_back_to_opaque_rotation(monkeypatch):
+    import jwt
+    from session_routes import RefreshRequest, refresh_token as refresh_endpoint
+    from session_service import SessionService
+
+    expired_token = jwt.encode(
+        {
+            "sub": "123",
+            "role": "OWNER",
+            "type": "refresh",
+            "jti": "expired-refresh-test",
+            "exp": datetime.now(timezone.utc) - timedelta(minutes=1),
+        },
+        SECRET_KEY,
+        algorithm=ALGORITHM,
+    )
+
+    def should_not_fall_back(*_args, **_kwargs):
+        pytest.fail("An expired JWT must never be treated as an opaque legacy token.")
+
+    monkeypatch.setattr(SessionService, "refresh_access_token", should_not_fall_back)
+    with pytest.raises(HTTPException) as error:
+        refresh_endpoint(
+            RefreshRequest(refresh_token=expired_token),
+            db=None,
+            _rl=None,
+        )
+    assert error.value.status_code == 401
+
+
+
+def test_customer_role_cannot_use_shop_refresh_rotation():
+    import jwt
+
+    token = jwt.encode(
+        {
+            "sub": "123",
+            "role": "CUSTOMER",
+            "type": "refresh",
+            "jti": "customer-refresh-test",
+            "exp": datetime.now(timezone.utc) + timedelta(days=7),
+        },
+        SECRET_KEY,
+        algorithm=ALGORITHM,
+    )
+    with pytest.raises(HTTPException) as error:
+        rotate_jwt_refresh_token(None, token)
+    assert error.value.status_code == 401
+
+
+def test_refresh_token_role_must_match_database_account_role():
+    db = sessionLocal()
+    user = _create_test_user(db)
+    mismatched_refresh = create_refresh_token(user.id, "WORKER")
+    try:
+        with pytest.raises(HTTPException) as error:
+            rotate_jwt_refresh_token(db, mismatched_refresh)
+        assert error.value.status_code == 401
+    finally:
+        _cleanup_user(db, user.id)
+        db.close()
+
+
+def test_untracked_legacy_jwt_is_rejected_after_migration_deadline(monkeypatch):
+    import jwt
+
+    monkeypatch.setenv("LEGACY_JWT_REFRESH_ACCEPT_UNTIL", "2020-01-01T00:00:00Z")
+    db = sessionLocal()
+    user = _create_test_user(db)
+    legacy_token = jwt.encode(
+        {
+            "sub": str(user.id),
+            "role": "OWNER",
+            "type": "refresh",
+            "exp": datetime.now(timezone.utc) + timedelta(days=7),
+        },
+        SECRET_KEY,
+        algorithm=ALGORITHM,
+    )
+    try:
+        with pytest.raises(HTTPException) as error:
+            rotate_jwt_refresh_token(db, legacy_token)
+        assert error.value.status_code == 401
     finally:
         _cleanup_user(db, user.id)
         db.close()
@@ -223,7 +332,7 @@ def test_legacy_opaque_refresh_token_rotates_to_tracked_jwt_session():
     old_row = RefreshToken(
         user_id=user.id,
         token_hash=token_fingerprint(old_refresh),
-        expires_at=datetime.utcnow() + timedelta(days=7),
+        expires_at=datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(days=7),
         is_valid=True,
     )
     try:
@@ -273,7 +382,18 @@ def test_legacy_opaque_refresh_token_rotates_to_tracked_jwt_session():
         ).one()
         assert new_session.refresh_token_id == new_record.id
 
-        assert SessionService.refresh_access_token(db, old_refresh)["error"] == "Invalid refresh token"
+        replay = SessionService.refresh_access_token(db, old_refresh)
+        assert "reuse detected" in replay["error"].lower()
+
+        db.expire_all()
+        new_record = db.query(RefreshToken).filter(
+            RefreshToken.token_hash == token_fingerprint(result["refresh_token"])
+        ).one()
+        new_session = db.query(SessionToken).filter(
+            SessionToken.access_token_hash == token_fingerprint(result["access_token"])
+        ).one()
+        assert new_record.is_valid is False
+        assert new_session.is_active is False
     finally:
         _cleanup_user(db, user.id)
         db.close()

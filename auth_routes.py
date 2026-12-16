@@ -1,5 +1,6 @@
 import logging
 from datetime import datetime
+from datetime_utils import utc_now_naive
 from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks, Request
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
@@ -246,7 +247,7 @@ def _new_otp() -> str:
 
 def _expire_pending_otps(db: Session, user_id: int, purpose: str) -> None:
     """Invalidate earlier OTPs but retain recent issuance records for throttling."""
-    now = datetime.utcnow()
+    now = utc_now_naive()
     db.query(PasswordReset).filter(
         PasswordReset.user_id == user_id,
         PasswordReset.description == purpose,
@@ -276,7 +277,7 @@ def _store_db_otp(db: Session, user_id: int, otp: str, purpose: str, minutes: in
         PasswordReset(
             user_id=user_id,
             token_hash=_hash_otp(otp, purpose=purpose),
-            expires_at=datetime.utcnow() + timedelta(minutes=minutes),
+            expires_at=utc_now_naive() + timedelta(minutes=minutes),
             description=purpose,
         )
     )
@@ -287,7 +288,7 @@ def _find_db_otp(db: Session, user_id: int, otp: str, purpose: str):
     record = db.query(PasswordReset).filter(
         PasswordReset.user_id == user_id,
         PasswordReset.description == purpose,
-        PasswordReset.expires_at > datetime.utcnow(),
+        PasswordReset.expires_at > utc_now_naive(),
     ).order_by(PasswordReset.id.desc()).with_for_update().first()
     if not record:
         return None
@@ -330,7 +331,7 @@ def send_otp(
 
     purpose = (otp_request.purpose or "Verification").strip() or "Verification"
     purpose = purpose[:64]
-    now = datetime.utcnow()
+    now = utc_now_naive()
 
     # Enforce per-email send limits as well as per-IP decorator limits. This
     # prevents distributed IPs from repeatedly mailing the same recipient.
@@ -381,7 +382,7 @@ def send_otp(
         if not success:
             db.query(EmailOtpChallenge).filter(
                 EmailOtpChallenge.id == challenge.id
-            ).update({"used_at": datetime.utcnow()}, synchronize_session=False)
+            ).update({"used_at": utc_now_naive()}, synchronize_session=False)
             db.commit()
             raise HTTPException(
                 status_code=503,
@@ -398,7 +399,7 @@ def send_otp(
         try:
             db.query(EmailOtpChallenge).filter(
                 EmailOtpChallenge.id == challenge.id
-            ).update({"used_at": datetime.utcnow()}, synchronize_session=False)
+            ).update({"used_at": utc_now_naive()}, synchronize_session=False)
             db.commit()
         except Exception:
             db.rollback()
@@ -420,7 +421,7 @@ def verify_otp(
     if not normalized_email or len(normalized_email) > 255:
         raise HTTPException(status_code=400, detail="Valid email is required")
 
-    now = datetime.utcnow()
+    now = utc_now_naive()
     record = db.query(EmailOtpChallenge).filter(
         EmailOtpChallenge.email == normalized_email,
         EmailOtpChallenge.used_at.is_(None),
@@ -609,7 +610,7 @@ def send_owner_otp(
     if not normalized_email:
         raise HTTPException(status_code=400, detail="Owner account has no registered email")
 
-    now = datetime.utcnow()
+    now = utc_now_naive()
     recent_count = db.query(PasswordReset).filter(
         PasswordReset.user_id == user.id,
         PasswordReset.description == OWNER_VERIFICATION_OTP_PURPOSE,
@@ -716,7 +717,7 @@ def request_password_reset_otp(
     if not user:
         return generic_response
 
-    send_window_start = datetime.utcnow() - timedelta(minutes=10)
+    send_window_start = utc_now_naive() - timedelta(minutes=10)
     recent_count = db.query(PasswordReset).filter(
         PasswordReset.user_id == user.id,
         PasswordReset.description == PASSWORD_RESET_OTP_PURPOSE,

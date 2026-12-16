@@ -7,7 +7,7 @@ Prevents data loss on logout/login
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import SQLAlchemyError
 from models import User, RefreshToken, SessionToken, OfflineDataQueue
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from datetime_utils import is_before_utc
 import secrets
 import json
@@ -44,7 +44,7 @@ class SessionService:
     @staticmethod
     def create_refresh_token(db: Session, user_id: int, device_id: str = None) -> dict:
         """Create a persisted opaque refresh token and a JWT access session."""
-        from security import VALID_ROLES, create_access_token
+        from security import create_access_token
 
         try:
             with transaction_handler(db, "create_refresh_token"):
@@ -52,14 +52,14 @@ class SessionService:
                 if not user or not user.is_active:
                     raise ValueError("User is not active.")
                 role = str(getattr(user, "user_type", "") or "").strip().upper()
-                if role not in VALID_ROLES:
+                if role not in {"OWNER", "WORKER"}:
                     raise ValueError("Account role is invalid.")
 
                 refresh_value = secrets.token_urlsafe(64)
                 refresh_record = RefreshToken(
                     user_id=user_id,
                     token_hash=token_fingerprint(refresh_value),
-                    expires_at=datetime.utcnow() + timedelta(days=7),
+                    expires_at=datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(days=7),
                     is_valid=True,
                 )
                 db.add(refresh_record)
@@ -96,7 +96,7 @@ class SessionService:
     @staticmethod
     def refresh_access_token(db: Session, refresh_token: str, device_id: str = None) -> dict:
         """Rotate a legacy DB-backed refresh token into a new JWT session."""
-        from security import VALID_ROLES, create_access_token
+        from security import create_access_token
 
         token_value = (refresh_token or "").strip()
         if not token_value:
@@ -110,13 +110,30 @@ class SessionService:
                     db.query(RefreshToken)
                     .filter(
                         RefreshToken.token_hash == token_fingerprint(token_value),
-                        RefreshToken.is_valid == True,
                     )
                     .with_for_update(of=RefreshToken)
                     .first()
                 )
                 if not token_record:
                     return {"error": "Invalid refresh token"}
+
+                if not token_record.is_valid:
+                    # Reuse of a previously consumed/revoked opaque refresh
+                    # token is a compromise signal. This legacy schema has no
+                    # token-family identifier, so revoke all of this account's
+                    # remaining refresh and access sessions.
+                    db.query(RefreshToken).filter(
+                        RefreshToken.user_id == token_record.user_id,
+                        RefreshToken.is_valid == True,
+                    ).update({"is_valid": False}, synchronize_session=False)
+                    db.query(SessionToken).filter(
+                        SessionToken.user_id == token_record.user_id,
+                        SessionToken.is_active == True,
+                    ).update({"is_active": False}, synchronize_session=False)
+                    db.commit()
+                    return {
+                        "error": "Refresh token reuse detected. All sessions were revoked; please sign in again."
+                    }
 
                 if is_before_utc(token_record.expires_at):
                     token_record.is_valid = False
@@ -135,7 +152,7 @@ class SessionService:
                     return {"error": "User not found or inactive"}
 
                 role = str(getattr(user, "user_type", "") or "").strip().upper()
-                if role not in VALID_ROLES:
+                if role not in {"OWNER", "WORKER"}:
                     token_record.is_valid = False
                     db.commit()
                     return {"error": "Account role is invalid"}
@@ -151,7 +168,7 @@ class SessionService:
                 rotated_refresh_record = RefreshToken(
                     user_id=user.id,
                     token_hash=token_fingerprint(rotated_refresh_value),
-                    expires_at=datetime.utcnow() + timedelta(days=7),
+                    expires_at=datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(days=7),
                     is_valid=True,
                 )
                 db.add(rotated_refresh_record)
@@ -275,7 +292,7 @@ class SessionService:
                 return {"valid": False, "error": "Invalid or expired access token"}
             
             # Update last activity
-            session.last_activity = datetime.utcnow()
+            session.last_activity = datetime.now(timezone.utc).replace(tzinfo=None)
             db.commit()
             
             user = db.query(User).filter_by(id=session.user_id).first()
@@ -340,7 +357,7 @@ class SessionService:
                     # In real implementation, process each item based on type
                     # For now, just mark as synced
                     item.synced = True
-                    item.sync_timestamp = datetime.utcnow()
+                    item.sync_timestamp = datetime.now(timezone.utc).replace(tzinfo=None)
                     synced_items.append({
                         "id": item.id,
                         "type": item.data_type,
@@ -375,7 +392,7 @@ class SessionService:
         """Cleanup expired refresh tokens"""
         try:
             expired = db.query(RefreshToken).filter(
-                RefreshToken.expires_at < datetime.utcnow()
+                RefreshToken.expires_at < datetime.now(timezone.utc).replace(tzinfo=None)
             ).delete(synchronize_session=False)
             db.commit()
             logger.info(f"Deleted {expired} expired refresh tokens")

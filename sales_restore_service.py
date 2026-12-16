@@ -9,6 +9,7 @@ from sqlalchemy import and_, func, desc, case, true
 from pydantic import BaseModel, Field
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timedelta
+from datetime_utils import utc_now_naive
 import logging
 
 from db import get_db
@@ -269,7 +270,7 @@ def restore_all_sales(
         
         return SalesRestoreResponse(
             user_id=user_id,
-            timestamp=datetime.utcnow(),
+            timestamp=utc_now_naive(),
             total_invoices_restored=len(restored_invoices),
             total_line_items_restored=total_line_items,
             customers_restored=len(customers_restored),
@@ -346,7 +347,7 @@ def get_restore_summary(
                 "total_revenue": float(total_revenue),
                 "customer_count": customer_count
             },
-            "timestamp": datetime.utcnow()
+            "timestamp": utc_now_naive()
         }
         
     except Exception as e:
@@ -396,7 +397,7 @@ def restore_customers(
         
         return {
             "user_id": user_id,
-            "timestamp": datetime.utcnow(),
+            "timestamp": utc_now_naive(),
             "total_customers_restored": len(restored_customers),
             "customers": restored_customers
         }

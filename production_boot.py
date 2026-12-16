@@ -6,6 +6,7 @@ Render should start this file after Alembic migrations.
 """
 
 from datetime import datetime, time, timedelta
+from datetime_utils import utc_now_naive
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 import threading
@@ -335,7 +336,7 @@ def _expire_stale_unpaid_online_order_reservations(now=None, batch_size=100):
     except (TypeError, ValueError):
         timeout_minutes = 30
     timeout_minutes = min(1440, max(5, timeout_minutes))
-    cutoff = (now or datetime.utcnow()) - timedelta(minutes=timeout_minutes)
+    cutoff = (now or utc_now_naive()) - timedelta(minutes=timeout_minutes)
 
     from db import SessionLocal
     from models import OnlineOrder

@@ -3,7 +3,7 @@
 Covers:
   - Role-Based Access Control (RBAC): OWNER, CUSTOMER, WORKER
   - Secure JWT decoding and validation
-  - Input sanitization (SQL injection / XSS prevention)
+  - Free-text normalization; SQL uses bound parameters and output sinks encode content
   - Rate limiter (in-memory, per IP)
   - Brute-force login protection
   - Sensitive data field masking utilities
@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import Depends, HTTPException, status, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from sqlalchemy import text
+from sqlalchemy import text, func
 from sqlalchemy.orm import Session
 from db import get_db
 import jwt
@@ -93,10 +93,13 @@ def create_access_token_simple(data: dict) -> str:
     return create_access_token(data)
 
 def create_refresh_token(user_id: int, role: str) -> str:
-    """Create a unique, single-use refresh JWT; its token row is persisted by auth flows."""
+    """Create a unique, single-use refresh JWT for a shop OWNER or WORKER."""
+    normalized_role = str(role or "").strip().upper()
+    if normalized_role not in {ROLE_OWNER, ROLE_WORKER}:
+        raise ValueError("Refresh tokens are only supported for shop OWNER/WORKER accounts.")
     data = {
         "sub": str(user_id),
-        "role": role,
+        "role": normalized_role,
         "type": "refresh",
         "jti": secrets.token_urlsafe(32),
     }
@@ -162,33 +165,52 @@ def _require_active_access_session(
     user_id: int,
     role: str,
 ) -> Optional[int]:
-    """Reject revoked tracked owner/worker access tokens.
-
-    Access JWTs issued before session persistence have no jti and remain valid
-    only until their original short expiry. Every newly issued tracked token
-    must have a live SessionToken row; logout, refresh rotation and password
-    reset deactivate that row.
-    """
-    if role not in {ROLE_OWNER, ROLE_WORKER} or not payload.get("jti"):
+    """Validate the account role and, for jti tokens, the active session row."""
+    if role not in {ROLE_OWNER, ROLE_WORKER}:
         return None
     if db is None or not hasattr(db, "query"):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Access session is not registered.",
+            detail="Access session cannot be validated.",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
     from models import SessionToken, User
+    try:
+        account = (
+            db.query(User.id)
+            .filter(
+                User.id == user_id,
+                User.is_active.is_(True),
+                func.upper(func.trim(User.user_type)) == role,
+            )
+            .first()
+        )
+    except Exception:
+        logger.exception("Unable to validate shop-account role")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to validate this account right now. Please retry.",
+        )
+    if account is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Account is inactive or its role no longer matches this token.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    # Pre-session tokens had no jti and remain valid only until their original
+    # short expiry. They still must match the active database role above.
+    if not payload.get("jti"):
+        return None
 
     try:
         active_session = (
             db.query(SessionToken.id)
-            .join(User, User.id == SessionToken.user_id)
             .filter(
                 SessionToken.user_id == user_id,
                 SessionToken.access_token_hash == token_fingerprint(access_token),
-                SessionToken.is_active == True,
-                User.is_active == True,
+                SessionToken.is_active.is_(True),
             )
             .first()
         )
@@ -205,7 +227,6 @@ def _require_active_access_session(
             headers={"WWW-Authenticate": "Bearer"},
         )
     return int(active_session[0])
-
 
 def get_current_user(
     credentials: HTTPAuthorizationCredentials = Depends(security_scheme),
@@ -464,22 +485,36 @@ def _security_ip_key(ip: str) -> str:
     return hashlib.sha256((ip or "unknown").encode("utf-8")).hexdigest()[:32]
 
 
+def _shared_rate_limits_required() -> bool:
+    return os.getenv("REQUIRE_DISTRIBUTED_RATE_LIMITING", "").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+
+
+def _shared_rate_limiter_unavailable() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="Shared rate limiting is temporarily unavailable. Please retry.",
+    )
+
+
 def check_rate_limit(request: Request):
-    """Block over-limit IPs using a shared Redis counter when configured."""
+    """Block over-limit IPs; production may require the shared Redis counter."""
     from rate_limiter import get_client_ip
+
     ip = get_client_ip(request)
     now = time.time()
     window = max(1, RATE_LIMIT_WINDOW_SECS)
     redis_client = _get_security_redis_client()
+
+    if redis_client is None and _shared_rate_limits_required():
+        raise _shared_rate_limiter_unavailable()
 
     if redis_client is not None:
         bucket = int(now // window)
         key = f"retail_mind:security:rate:{bucket}:{_security_ip_key(ip)}"
         try:
             current_count = int(redis_client.incr(key))
-            # Refresh TTL on every hit so a transient EXPIRE failure on the first
-            # increment cannot leave a permanent counter behind. The bucket is
-            # part of the key, so this does not merge adjacent windows.
             redis_client.expire(key, window * 2)
             if current_count > RATE_LIMIT_CALLS:
                 raise HTTPException(
@@ -490,10 +525,18 @@ def check_rate_limit(request: Request):
         except HTTPException:
             raise
         except Exception as exc:
-            logger.warning("Shared request rate limiter unavailable; using local fallback (%s)", type(exc).__name__)
+            logger.warning(
+                "Shared request rate limiter unavailable (%s)",
+                type(exc).__name__,
+            )
+            if _shared_rate_limits_required():
+                raise _shared_rate_limiter_unavailable()
 
     window_start = now - window
-    _rate_limit_store[ip] = [timestamp for timestamp in _rate_limit_store[ip] if timestamp > window_start]
+    _rate_limit_store[ip] = [
+        timestamp for timestamp in _rate_limit_store[ip]
+        if timestamp > window_start
+    ]
     if len(_rate_limit_store[ip]) >= RATE_LIMIT_CALLS:
         raise HTTPException(
             status_code=429,
@@ -503,8 +546,11 @@ def check_rate_limit(request: Request):
 
 
 def check_login_lockout(ip: str):
-    """Raise 429 when the shared/local failed-login lockout is active."""
+    """Raise 429 for a lockout; fail closed when shared Redis is mandatory."""
     redis_client = _get_security_redis_client()
+    if redis_client is None and _shared_rate_limits_required():
+        raise _shared_rate_limiter_unavailable()
+
     if redis_client is not None:
         lockout_key = f"retail_mind:security:login-lockout:{_security_ip_key(ip)}"
         try:
@@ -515,12 +561,15 @@ def check_login_lockout(ip: str):
                     status_code=429,
                     detail=f"Too many failed login attempts. Try again in {secs_remaining} seconds.",
                 )
-            # Also honor any local lockout created while Redis was unavailable.
-            # Successful authentication clears local and shared state together.
         except HTTPException:
             raise
         except Exception as exc:
-            logger.warning("Shared login lockout unavailable; using local fallback (%s)", type(exc).__name__)
+            logger.warning(
+                "Shared login lockout unavailable (%s)",
+                type(exc).__name__,
+            )
+            if _shared_rate_limits_required():
+                raise _shared_rate_limiter_unavailable()
 
     if _login_lockout[ip] > time.time():
         secs_remaining = max(1, int(_login_lockout[ip] - time.time()))
@@ -531,21 +580,28 @@ def check_login_lockout(ip: str):
 
 
 def record_login_failure(ip: str):
-    """Track failed logins in Redis so the threshold is shared across workers."""
+    """Record failed logins in Redis; local state is non-production fallback only."""
     redis_client = _get_security_redis_client()
+    if redis_client is None and _shared_rate_limits_required():
+        raise _shared_rate_limiter_unavailable()
+
     if redis_client is not None:
         failures_key = f"retail_mind:security:login-failures:{_security_ip_key(ip)}"
         lockout_key = f"retail_mind:security:login-lockout:{_security_ip_key(ip)}"
         try:
             failures = int(redis_client.incr(failures_key))
-            # Expire the failure count so old attempts do not persist forever.
             redis_client.expire(failures_key, max(1, LOGIN_LOCKOUT_SECS))
             if failures >= LOGIN_MAX_FAILS:
                 redis_client.set(lockout_key, "1", ex=max(1, LOGIN_LOCKOUT_SECS))
                 redis_client.delete(failures_key)
             return
         except Exception as exc:
-            logger.warning("Shared login failure counter unavailable; using local fallback (%s)", type(exc).__name__)
+            logger.warning(
+                "Shared login failure counter unavailable (%s)",
+                type(exc).__name__,
+            )
+            if _shared_rate_limits_required():
+                raise _shared_rate_limiter_unavailable()
 
     _login_fail_store[ip] += 1
     if _login_fail_store[ip] >= LOGIN_MAX_FAILS:
@@ -554,8 +610,11 @@ def record_login_failure(ip: str):
 
 
 def record_login_success(ip: str):
-    """Clear failed-login and lockout state from the shared/local stores."""
+    """Clear lockout state; fail closed when Redis is the required authority."""
     redis_client = _get_security_redis_client()
+    if redis_client is None and _shared_rate_limits_required():
+        raise _shared_rate_limiter_unavailable()
+
     if redis_client is not None:
         try:
             redis_client.delete(
@@ -563,37 +622,29 @@ def record_login_success(ip: str):
                 f"retail_mind:security:login-lockout:{_security_ip_key(ip)}",
             )
         except Exception as exc:
-            logger.warning("Shared login success reset unavailable (%s)", type(exc).__name__)
+            logger.warning(
+                "Shared login success reset unavailable (%s)",
+                type(exc).__name__,
+            )
+            if _shared_rate_limits_required():
+                raise _shared_rate_limiter_unavailable()
+
     _login_fail_store[ip] = 0
     _login_lockout[ip] = 0
 
 # =====================
-# INPUT SANITIZATION
+# INPUT NORMALIZATION
 # =====================
-_SQL_INJECTION_PATTERN = re.compile(
-    # Keep SQL operators/comments detectable, but match SQL words as complete
-    # tokens. Without boundaries, innocent words such as "Created" contain
-    # "CREATE" and block every AI-generated invoice audit note.
-    r"(--|;|/\*|\*/|(?<![A-Za-z0-9_])xp_[A-Za-z0-9_]*|"
-    r"(?<![A-Za-z0-9_])(?:EXEC|DROP|INSERT|UPDATE|DELETE|SELECT|UNION|ALTER|CREATE|TRUNCATE)(?![A-Za-z0-9_]))",
-    re.IGNORECASE,
-)
-_XSS_PATTERN = re.compile(r"(<script|</script|javascript:|on\w+=)", re.IGNORECASE)
-
 def sanitize_input(value: str, field_name: str = "input") -> str:
-    """Block SQL injection and XSS in string inputs"""
+    """Normalize free text without treating SQL/XSS keywords as executable code.
+
+    SQL safety must come from bound parameters/ORM expressions. HTML and
+    JavaScript output must be encoded at the rendering sink for its context;
+    stripping arbitrary words or punctuation here corrupts legitimate shop data.
+    The field_name argument remains for backward compatibility with callers.
+    """
     if not isinstance(value, str):
         return value
-    if _SQL_INJECTION_PATTERN.search(value):
-        raise HTTPException(
-            status_code=400,
-            detail=f"Malicious SQL pattern detected in field '{field_name}'. Request blocked."
-        )
-    if _XSS_PATTERN.search(value):
-        raise HTTPException(
-            status_code=400,
-            detail=f"Malicious script pattern detected in field '{field_name}'. Request blocked."
-        )
     return value.strip()
 
 # =====================

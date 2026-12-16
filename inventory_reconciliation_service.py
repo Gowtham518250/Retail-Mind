@@ -9,6 +9,7 @@ from sqlalchemy import and_, func, desc
 from pydantic import BaseModel, Field
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timedelta
+from datetime_utils import utc_now_naive
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import logging
 
@@ -168,7 +169,7 @@ def full_inventory_reconciliation(
         
         return ReconciliationReport(
             user_id=user_id,
-            timestamp=datetime.utcnow(),
+            timestamp=utc_now_naive(),
             total_products=len(backend_products),
             discrepancies_found=len(discrepancies),
             fixes_applied=fixes_applied,
@@ -225,7 +226,7 @@ def correct_stock_manually(
             movement_type="ADJUSTMENT",
             quantity=abs(difference),
             reason=f"MANUAL_CORRECTION: {correction.reason}",
-            reference_id=f"RECONCILIATION_{datetime.utcnow().strftime('%Y%m%d%H%M%S')}"
+            reference_id=f"RECONCILIATION_{utc_now_naive().strftime('%Y%m%d%H%M%S')}"
         )
         db.add(movement)
         
@@ -241,7 +242,7 @@ def correct_stock_manually(
             "new_stock": correction.correct_stock,
             "difference": difference,
             "reason": correction.reason,
-            "timestamp": datetime.utcnow()
+            "timestamp": utc_now_naive()
         }
         
     except HTTPException:
@@ -272,7 +273,7 @@ def get_stock_audit_trail(
         if not product:
             raise HTTPException(status_code=404, detail="Product not found")
         
-        cutoff_date = datetime.utcnow() - timedelta(days=days)
+        cutoff_date = utc_now_naive() - timedelta(days=days)
         
         movements = db.query(StockMovement).filter(
             and_(
@@ -347,7 +348,7 @@ def auto_fix_discrepancies(
         return {
             "success": True,
             "user_id": user_id,
-            "timestamp": datetime.utcnow(),
+            "timestamp": utc_now_naive(),
             "total_products_corrected": fixes_count,
             "corrected_inventory": corrected_inventory,
             "message": "Local cache should be replaced with this data"

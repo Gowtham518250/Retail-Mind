@@ -16,6 +16,41 @@ def _credentials():
     return HTTPAuthorizationCredentials(scheme="Bearer", credentials="test-token")
 
 
+class _FakeAccountQuery:
+    def __init__(self, row=(42,)):
+        self.row = row
+
+    def filter(self, *args, **kwargs):
+        return self
+
+    def first(self):
+        return self.row
+
+
+class _ActiveShopAccountDb:
+    def __init__(self, account_row=(42,)):
+        self.account_row = account_row
+
+    def query(self, *args, **kwargs):
+        return _FakeAccountQuery(self.account_row)
+
+
+def test_shop_access_rejects_missing_or_inactive_database_account(monkeypatch):
+    monkeypatch.setattr(
+        security,
+        "decode_token",
+        lambda token: {"sub": "42", "role": "OWNER"},
+    )
+
+    with pytest.raises(HTTPException) as error:
+        security.get_current_user_dict(
+            _credentials(),
+            db=_ActiveShopAccountDb(account_row=None),
+        )
+
+    assert error.value.status_code == 401
+
+
 def test_access_token_role_is_normalized(monkeypatch):
     monkeypatch.setattr(
         security,
@@ -23,7 +58,7 @@ def test_access_token_role_is_normalized(monkeypatch):
         lambda token: {"sub": "42", "role": "owner"},
     )
 
-    result = security.get_current_user_dict(_credentials())
+    result = security.get_current_user_dict(_credentials(), db=_ActiveShopAccountDb())
 
     assert result["user_id"] == 42
     assert result["role"] == "OWNER"
@@ -95,8 +130,9 @@ def test_owner_access_identity_remains_accepted(monkeypatch):
         lambda token: {"sub": "42", "role": "owner", "user_type": "OWNER"},
     )
 
-    assert security.get_current_user(_credentials()) == 42
-    assert security.get_current_user_dict(_credentials())["role"] == "OWNER"
+    db = _ActiveShopAccountDb()
+    assert security.get_current_user(_credentials(), db=db) == 42
+    assert security.get_current_user_dict(_credentials(), db=db)["role"] == "OWNER"
 
 
 def test_worker_token_cannot_enter_owner_shop_id_endpoints(monkeypatch):
@@ -118,7 +154,7 @@ def test_worker_token_cannot_enter_owner_shop_id_endpoints(monkeypatch):
         def all(self):
             return [{"shop_id": 99}]
 
-    class FakeDb:
+    class FakeDb(_ActiveShopAccountDb):
         def execute(self, *args, **kwargs):
             return FakeResult()
 

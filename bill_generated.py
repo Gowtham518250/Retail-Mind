@@ -1,6 +1,7 @@
 from fastapi import APIRouter,Form
 import uuid
 from datetime import date,datetime, timedelta
+from datetime_utils import utc_now_naive
 import qrcode
 from fastapi.responses import HTMLResponse,FileResponse
 import os
@@ -8,7 +9,7 @@ os.makedirs("temp",exist_ok=True)
 Temp_Bills={}
 def generate_bill_id(bill_details):
     bill_id=str(uuid.uuid4())
-    Temp_Bills[bill_id]={"Bill Data":bill_details,"Expired_at":datetime.utcnow()+timedelta(minutes=100)}
+    Temp_Bills[bill_id]={"Bill Data":bill_details,"Expired_at":utc_now_naive()+timedelta(minutes=100)}
     print(Temp_Bills)
     return bill_id
 def generate_qr_path(bill_id:str):
@@ -29,8 +30,8 @@ async def get_bill(bill_id):
     bill=Temp_Bills.get(bill_id)
     if not bill:
         return HTMLResponse("<h3>Bill expired</h3>")
-    print(bill["Expired_at"] < datetime.utcnow())
-    if bill["Expired_at"] < datetime.utcnow():
+    print(bill["Expired_at"] < utc_now_naive())
+    if bill["Expired_at"] < utc_now_naive():
         Temp_Bills.pop(bill_id, None)
         qr_path=f"temp/{bill_id}.png"
         if os.path.exists(qr_path):

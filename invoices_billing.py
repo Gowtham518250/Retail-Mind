@@ -16,6 +16,7 @@ import json
 import os
 import secrets
 from datetime import datetime, date, timedelta, timezone
+from datetime_utils import utc_now_naive
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, BackgroundTasks, Request
@@ -147,7 +148,7 @@ def _invoice_event_timestamp(invoice: Invoice) -> datetime:
     """Return the sale event time in naive UTC for DateTime database columns."""
     timestamp = getattr(invoice, "created_at", None)
     if timestamp is None:
-        return datetime.utcnow()
+        return utc_now_naive()
     if timestamp.tzinfo is not None:
         return timestamp.astimezone(timezone.utc).replace(tzinfo=None)
     return timestamp
@@ -824,7 +825,7 @@ def _apply_payment_write(
         invoice_id=invoice.id,
         payment_method=payment_method,
         amount=delta,
-        payment_date=_parse_client_timestamp(data.timestamp) or datetime.utcnow(),
+        payment_date=_parse_client_timestamp(data.timestamp) or utc_now_naive(),
         reference_number=(data.reference_id or "").strip() or None,
         notes=(
             data.notes
@@ -1101,7 +1102,7 @@ def sync_offline_invoice(
     try:
         sub_t = Decimal(str(data.total_amount)) - Decimal(str(data.tax))
 
-        now_utc = datetime.utcnow()
+        now_utc = utc_now_naive()
         active_flash_sale = (
             db.query(FlashSale)
             .filter(
@@ -1229,7 +1230,7 @@ def sync_offline_invoice(
             invoice_number=invoice_number,
             offline_id=data.offline_id,
             invoice_date=inv_date,
-            created_at=client_timestamp or datetime.utcnow(),
+            created_at=client_timestamp or utc_now_naive(),
             due_date=due_date,
             subtotal=float(sub_t),
             tax=data.tax,
@@ -1674,7 +1675,7 @@ def create_invoice(
     # Resolve the currently active shop Flash Sale once per invoice. The
     # backend is authoritative: a client cannot accidentally omit a live
     # discount just because its local cache is stale.
-    now_utc = datetime.utcnow()
+    now_utc = utc_now_naive()
     active_flash_sale = None
     if not ai_assistant_invoice:
         active_flash_sale = (
@@ -1784,7 +1785,7 @@ def create_invoice(
         customer_phone=data.customer_phone,
         invoice_number=invoice_number,
         invoice_date=inv_date,
-        created_at=datetime.utcnow(),
+        created_at=utc_now_naive(),
         due_date=due_date,
         subtotal=float(sub_t2),
         tax=data.tax,
@@ -2103,7 +2104,7 @@ def create_verified_payment_intent(
         currency="INR",
         destination_vpa=destination_vpa,
         status="PENDING",
-        expires_at=datetime.utcnow() + timedelta(minutes=_payment_intent_ttl_minutes()),
+        expires_at=utc_now_naive() + timedelta(minutes=_payment_intent_ttl_minutes()),
     )
     db.add(intent)
     try:
@@ -2188,7 +2189,7 @@ async def verified_payment_provider_webhook(
             )
         if intent.status != "PENDING":
             raise HTTPException(status_code=409, detail="Payment intent is not pending.")
-        if intent.expires_at and datetime.utcnow() > intent.expires_at:
+        if intent.expires_at and utc_now_naive() > intent.expires_at:
             raise HTTPException(status_code=409, detail="Payment intent expired; create a new intent.")
 
         invoice = (
@@ -2243,7 +2244,7 @@ async def verified_payment_provider_webhook(
 
         intent.status = "PAID"
         intent.provider_transaction_id = transaction_id
-        intent.confirmed_at = datetime.utcnow()
+        intent.confirmed_at = utc_now_naive()
         db.commit()
         db.refresh(invoice)
         payment_events = payment_result.get("events", [])
@@ -2363,7 +2364,7 @@ def create_payment_detection_evidence(
         if invoice is None:
             raise HTTPException(status_code=404, detail="Invoice not found for this shop.")
 
-    detected_at = _parse_client_timestamp(data.detected_at) or datetime.utcnow()
+    detected_at = _parse_client_timestamp(data.detected_at) or utc_now_naive()
     payer_phone = re.sub(r"[^0-9+]", "", data.payer_phone or "") or None
     account_suffix = re.sub(r"\D", "", data.account_suffix or "")[-4:] or None
     direction = data.direction

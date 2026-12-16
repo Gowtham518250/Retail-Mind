@@ -13,7 +13,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Literal
 
-from datetime_utils import is_after_utc, is_before_utc
+from datetime_utils import is_after_utc, is_before_utc, utc_now_naive
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
@@ -1119,7 +1119,7 @@ def growth_analytics(
     branch = _owner_branch(db, user_id, branch_id)
     # Model DateTime columns are stored as naive UTC in this application.
     # Use the same convention for range predicates to avoid offset mismatches.
-    since = datetime.utcnow() - timedelta(days=days)
+    since = utc_now_naive() - timedelta(days=days)
 
     invoice_q = db.query(
         func.coalesce(func.sum(Invoice.total_amount), 0),
