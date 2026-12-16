@@ -7,6 +7,7 @@ from sqlalchemy import Column, Integer, BigInteger, String, Float, DateTime, Boo
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 from datetime import datetime, date
+from datetime_utils import utc_now_naive
 import enum
 from db import Base
 
@@ -196,7 +197,7 @@ class OnlineCustomerAuth(Base):
     is_active = Column(Boolean, default=True, nullable=False)
     # Incremented on password reset to revoke existing customer access/realtime tickets.
     auth_version = Column(Integer, nullable=False, default=1, server_default="1")
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now_naive)
 
 class OnlineOrderDeliveryOtp(Base):
     """One-time customer verification challenge required before an owner marks an online order delivered."""
@@ -933,8 +934,8 @@ class ShopSettings(Base):
     
     
     # Timestamps
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now_naive)
+    updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)
     
     # Relationships
     shop_profile = relationship("ShopProfile", back_populates="shop_settings")
@@ -1400,8 +1401,8 @@ class ShopProfile(Base):
     logo_version = Column(Integer, default=0)
     
     # Timestamps
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now_naive)
+    updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)
 
     # Relationships
     shop_settings = relationship("ShopSettings", back_populates="shop_profile", uselist=False, cascade="all, delete-orphan")
