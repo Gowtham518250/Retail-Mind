@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Body
 from sqlalchemy.orm import Session
 from datetime import date, datetime, timedelta
+from datetime_utils import utc_now_naive
 from zoneinfo import ZoneInfo
 from pydantic import BaseModel, Field
 from typing import Optional, List
@@ -1057,7 +1058,7 @@ def _apply_synced_invoice(db: Session, user_id: int, inv: dict) -> str:
         customer_id=facts["customer_id"],
         customer_name=str(inv.get("customer_name") or "")[:100] or None,
         customer_phone=str(inv.get("customer_phone") or "")[:20] or None,
-        created_at=datetime.utcnow(),
+        created_at=utc_now_naive(),
     )
     db.add(new_invoice)
     db.flush()
@@ -1265,7 +1266,7 @@ async def sync_khata_batch(
 
             delta = new_balance - current
             khata.khata_balance = new_balance
-            khata.last_transaction = datetime.utcnow()
+            khata.last_transaction = utc_now_naive()
             db.add(KhataHistory(
                 khata_id=khata.id,
                 transaction_type="ADJUSTMENT",
