@@ -44,7 +44,10 @@ router = APIRouter(prefix="/api/staff-sales", tags=["Staff Sales"])
 IST = ZoneInfo("Asia/Kolkata")
 WORKER_BILLING_TOKEN_TYPE = "billing_worker_access"
 WORKER_BILLING_TOKEN_ROLE = "BILLING_WORKER"
+WORKER_OFFLINE_PROOF_TYPE = "worker_offline_attribution"
+WORKER_OFFLINE_PROOF_ROLE = "WORKER_BILLING_OFFLINE"
 WORKER_BILLING_SESSION_HOURS = 8
+WORKER_OFFLINE_PROOF_DAYS = 7
 WORKER_BILLING_MAX_FAILED_PINS = 5
 WORKER_BILLING_LOCK_MINUTES = 5
 
@@ -129,6 +132,68 @@ def resolve_billing_worker_token(db: Session, token: str, payload: dict) -> dict
         "worker_name": worker.name,
         "role": WORKER_BILLING_TOKEN_ROLE,
         "session_id": session.id,
+        "payload": payload,
+    }
+
+
+def resolve_offline_seller_proof(db: Session, token: str, payload: dict) -> dict:
+    """Validate a 7-day, sync-only proof tied to the original cashier session.
+
+    This proof cannot authenticate normal API routes. It only identifies the
+    worker who created queued bills while their cashier session was active.
+    """
+    if (
+        payload.get("type") != WORKER_OFFLINE_PROOF_TYPE
+        or str(payload.get("role") or "").strip().upper() != WORKER_OFFLINE_PROOF_ROLE
+    ):
+        raise HTTPException(status_code=401, detail="Invalid offline seller proof.")
+
+    try:
+        shop_id = int(payload.get("shop_id"))
+        worker_id = int(payload.get("worker_id"))
+        session_id = int(payload.get("sid"))
+        token_version = int(payload.get("billing_auth_version"))
+        subject_shop_id = int(payload.get("sub"))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=401, detail="Invalid offline seller proof.")
+
+    if min(shop_id, worker_id, session_id) <= 0 or subject_shop_id != shop_id:
+        raise HTTPException(status_code=401, detail="Invalid offline seller proof.")
+
+    now = _now_utc_naive()
+    owner = db.query(User).filter(
+        User.id == shop_id,
+        User.user_type == "OWNER",
+        User.is_active.is_(True),
+    ).first()
+    worker = db.query(Worker).filter(
+        Worker.id == worker_id,
+        Worker.shopkeeper_id == shop_id,
+    ).first()
+    if owner is None or not _active_worker(worker) or not worker.billing_pin_hash:
+        raise HTTPException(status_code=401, detail="Offline seller access is no longer active.")
+    if int(worker.billing_auth_version or 1) != token_version:
+        raise HTTPException(status_code=401, detail="Offline seller proof has been revoked.")
+
+    session = db.query(WorkerBillingSession).filter(
+        WorkerBillingSession.id == session_id,
+        WorkerBillingSession.worker_id == worker_id,
+        WorkerBillingSession.shop_id == shop_id,
+        WorkerBillingSession.offline_attribution_hash == token_fingerprint(token),
+        WorkerBillingSession.offline_attribution_expires_at > now,
+        WorkerBillingSession.revoked_at.is_(None),
+    ).first()
+    if session is None:
+        raise HTTPException(status_code=401, detail="Offline seller proof has expired or been revoked.")
+
+    return {
+        "user_id": shop_id,
+        "shop_id": shop_id,
+        "worker_id": worker_id,
+        "worker_name": worker.name,
+        "role": WORKER_BILLING_TOKEN_ROLE,
+        "session_id": session.id,
+        "offline_attribution": True,
         "payload": payload,
     }
 
@@ -296,19 +361,33 @@ def worker_billing_login(
     db.add(session)
     try:
         db.flush()
+        auth_claims = {
+            "sub": str(worker.shopkeeper_id),
+            "shop_id": worker.shopkeeper_id,
+            "worker_id": worker.id,
+            "billing_auth_version": int(worker.billing_auth_version or 1),
+            "sid": session.id,
+        }
         token = create_access_token(
             {
-                "sub": str(worker.shopkeeper_id),
-                "shop_id": worker.shopkeeper_id,
-                "worker_id": worker.id,
-                "billing_auth_version": int(worker.billing_auth_version or 1),
-                "sid": session.id,
+                **auth_claims,
                 "role": WORKER_BILLING_TOKEN_ROLE,
                 "type": WORKER_BILLING_TOKEN_TYPE,
             },
             expires_delta=timedelta(hours=WORKER_BILLING_SESSION_HOURS),
         )
+        offline_expires_at = now + timedelta(days=WORKER_OFFLINE_PROOF_DAYS)
+        offline_proof = create_access_token(
+            {
+                **auth_claims,
+                "role": WORKER_OFFLINE_PROOF_ROLE,
+                "type": WORKER_OFFLINE_PROOF_TYPE,
+            },
+            expires_delta=timedelta(days=WORKER_OFFLINE_PROOF_DAYS),
+        )
         session.token_hash = token_fingerprint(token)
+        session.offline_attribution_hash = token_fingerprint(offline_proof)
+        session.offline_attribution_expires_at = offline_expires_at
         db.commit()
     except Exception:
         db.rollback()
@@ -320,9 +399,37 @@ def worker_billing_login(
         "role": WORKER_BILLING_TOKEN_ROLE,
         "expires_in": WORKER_BILLING_SESSION_HOURS * 60 * 60,
         "expires_at": expires_at.isoformat() + "Z",
+        "offline_attribution_token": offline_proof,
+        "offline_attribution_expires_at": offline_expires_at.isoformat() + "Z",
+        "offline_attribution_valid_days": WORKER_OFFLINE_PROOF_DAYS,
         "worker": _worker_public(worker),
         "shop_id": worker.shopkeeper_id,
     }
+
+
+@router.post("/offline-sync")
+async def worker_offline_invoice_sync(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials = Depends(security_scheme),
+    db: Session = Depends(get_db),
+):
+    """Sync queued invoices using the signed seller proof from the original login.
+
+    Only this route accepts WORKER_OFFLINE_PROOF_TYPE. The proof cannot read
+    catalogs or use normal billing/payment endpoints.
+    """
+    token = credentials.credentials
+    payload = decode_token(token)
+    actor = resolve_offline_seller_proof(db, token, payload)
+    try:
+        raw_payload = await request.json()
+        from invoices_billing import InvoiceSyncCreate, sync_offline_invoice
+        data = InvoiceSyncCreate.parse_obj(raw_payload)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail="Invalid offline invoice payload.") from exc
+    return sync_offline_invoice(data, db=db, current_user=actor)
 
 
 @router.get("/me")
