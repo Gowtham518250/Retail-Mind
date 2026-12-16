@@ -31,3 +31,9 @@ reinit_db.py
 cleanup_database.py
 flutter_flow_sim.py
 CREDENTIALS_CLEANUP_DONE.txt
+
+# OCI deployment secrets and local environment files (never bake into images)
+.env.oci
+.env.oci.app
+**/.env.oci
+**/.env.oci.app
