@@ -6,6 +6,7 @@ import uuid
 import time
 import logging
 from datetime import datetime, timezone
+from datetime_utils import utc_now_naive
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
@@ -943,7 +944,7 @@ def cancel_agent_action(
     if action.status != "PENDING":
         raise HTTPException(status_code=409, detail=f"Action cannot be cancelled in state {action.status}.")
     action.status = "CANCELLED"
-    action.updated_at = datetime.utcnow()
+    action.updated_at = utc_now_naive()
     db.flush()
     db.commit()
     from .service import record_action_outcome
