@@ -1269,15 +1269,18 @@ def sync_offline_invoice(
 
         # Every receipt declared at the counter must have a durable payment row.
         # This stays OWNER_RECORDED until a provider callback independently verifies it.
+        initial_payment = None
         if resolved_paid_amount > 0:
-            db.add(_build_initial_invoice_payment(
+            initial_payment = _build_initial_invoice_payment(
                 invoice=invoice,
                 shop_id=shop_id,
                 amount=resolved_paid_amount,
                 payment_method=data.payment_method,
                 happened_at=client_timestamp or invoice.created_at,
                 source="OFFLINE_SYNC",
-            ))
+            )
+            if initial_payment is not None:
+                db.add(initial_payment)
 
         inventory_changes = []
         sale_loss_total = Decimal("0.00")
@@ -1408,8 +1411,12 @@ def sync_offline_invoice(
                 "invoice_number": invoice.invoice_number,
                 "customer_id": customer_id,
                 "amount": float(invoice.paid_amount),
+                "paid_amount": float(invoice.paid_amount),
                 "payment_status": invoice.payment_status,
+                "payment_id": initial_payment.id if initial_payment is not None else None,
+                "payment_method": getattr(initial_payment.payment_method, "value", initial_payment.payment_method) if initial_payment is not None else None,
                 "source": "OFFLINE_SYNC",
+                "verification_status": initial_payment.verification_status if initial_payment is not None else "OWNER_RECORDED",
             })
 
         if inventory_changes:
