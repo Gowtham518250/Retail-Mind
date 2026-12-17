@@ -16,7 +16,11 @@ import pytest
 from durable_sync import _safe_kafka_event_data, _KAFKA_NOTIFICATION_EVENT_TYPES
 from notification_service import _notification_spec, _notification_key, process_domain_event
 from notification_worker import _kafka_config, _retry_delay, _topics
-from notification_worker import _pending_outbox_query, _publish_outbox_batch
+from notification_worker import (
+    _pending_outbox_query,
+    _prune_outbox_history,
+    _publish_outbox_batch,
+)
 
 
 def test_kafka_event_projection_excludes_personal_and_payment_reference_fields():
@@ -344,6 +348,65 @@ def test_kafka_config_rejects_sasl_without_both_credentials(monkeypatch):
 
     with pytest.raises(RuntimeError, match="username and password"):
         _kafka_config()
+
+
+def test_outbox_retention_keeps_published_events_until_consumed(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from db import Base
+    from models import DomainEventOutbox
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(bind=engine, tables=[DomainEventOutbox.__table__])
+    db = sessionmaker(bind=engine)()
+    now = datetime.now(timezone.utc)
+    old = now - timedelta(days=60)
+    monkeypatch.setattr("notification_worker._NEXT_OUTBOX_PRUNE_AT", 0.0)
+    monkeypatch.setenv("KAFKA_OUTBOX_CONSUMED_RETENTION_DAYS", "30")
+    monkeypatch.setenv("KAFKA_OUTBOX_DLQ_RETENTION_DAYS", "30")
+
+    unconsumed = DomainEventOutbox(
+        event_id="published-not-consumed",
+        shop_id=1,
+        event_type="order.created",
+        payload={},
+        available_at=old,
+        published_at=old,
+        consumed_at=None,
+    )
+    consumed = DomainEventOutbox(
+        event_id="consumed-old-event",
+        shop_id=1,
+        event_type="invoice.created",
+        payload={},
+        available_at=old,
+        published_at=old,
+        consumed_at=old,
+    )
+    dead_lettered = DomainEventOutbox(
+        event_id="dead-letter-old-event",
+        shop_id=1,
+        event_type="payment.updated",
+        payload={},
+        available_at=old,
+        dead_lettered_at=old,
+    )
+    db.add_all([unconsumed, consumed, dead_lettered])
+    db.commit()
+
+    try:
+        _prune_outbox_history(db, now)
+        db.commit()
+        remaining = {
+            row.event_id for row in db.query(DomainEventOutbox).all()
+        }
+        assert remaining == {"published-not-consumed"}
+    finally:
+        db.close()
+        engine.dispose()
 
 
 def test_outbox_publisher_flushes_batch_once_and_checks_each_ack():
