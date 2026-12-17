@@ -621,6 +621,18 @@ def _dispatch_pending_pushes(*, batch_size: int = 25) -> int:
         db.close()
 
 
+def _mark_outbox_consumed(db: Session, event_id: str) -> bool:
+    """Acknowledge an outbox event in the same transaction as its projection."""
+    row = db.query(DomainEventOutbox).filter(
+        DomainEventOutbox.event_id == str(event_id)
+    ).with_for_update().first()
+    if row is None:
+        return False
+    if row.consumed_at is None:
+        row.consumed_at = datetime.now(timezone.utc)
+    return True
+
+
 def _mark_outbox_dead_lettered(message) -> None:
     """Mark a matching outbox row failed after its poison event reached the DLQ."""
     raw = message.value()
@@ -642,7 +654,7 @@ def _mark_outbox_dead_lettered(message) -> None:
         row = db.query(DomainEventOutbox).filter(
             DomainEventOutbox.event_id == event_id
         ).with_for_update().first()
-        if row is not None and row.dead_lettered_at is None:
+        if row is not None and row.consumed_at is None and row.dead_lettered_at is None:
             row.dead_lettered_at = datetime.now(timezone.utc)
             row.last_error = "InvalidNotificationEvent"
         db.commit()
@@ -665,11 +677,7 @@ def _process_message(message) -> None:
     live_events: list[dict[str, Any]] = []
     try:
         notifications = process_domain_event(db, event)
-        outbox_event = db.query(DomainEventOutbox).filter(
-            DomainEventOutbox.event_id == str(event.get("event_id") or "")
-        ).with_for_update().first()
-        if outbox_event is not None and outbox_event.consumed_at is None:
-            outbox_event.consumed_at = datetime.now(timezone.utc)
+        _mark_outbox_consumed(db, str(event.get("event_id") or ""))
 
         # Capture scalar data before commit/close expires ORM instances.
         for row in notifications:
