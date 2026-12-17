@@ -6,6 +6,8 @@ Check-in/Check-out, Attendance tracking, Leave management, Attendance analytics
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from sqlalchemy import and_, func, desc
+from sqlalchemy.exc import IntegrityError
+from worker_pins import ensure_unique_worker_pin
 from pydantic import BaseModel, Field
 from datetime import datetime, date, time, timedelta
 from typing import List, Optional
@@ -266,22 +268,23 @@ def _completed_session_message(meta, current_key):
 # ==================== PYDANTIC MODELS FOR WORKERS ====================
 
 class WorkerCreate(BaseModel):
-    name: str
-    phone: Optional[str] = ""
-    address: Optional[str] = ""
-    salary: float = 0
-    assigned_work: Optional[str] = ""
-    position: Optional[str] = "Staff"
-    pin: Optional[str] = Field(default="", pattern=r"^(?:[0-9]{4})?$", max_length=4)
+    name: str = Field(..., min_length=2, max_length=100)
+    phone: Optional[str] = Field(default="", max_length=20)
+    address: Optional[str] = Field(default="", max_length=500)
+    salary: float = Field(..., gt=0)
+    assigned_work: Optional[str] = Field(default="", max_length=200)
+    position: Optional[str] = Field(default="Staff", max_length=100)
+    # Attendance PINs are required, exactly four ASCII digits.
+    pin: str = Field(..., min_length=4, max_length=4, pattern=r"^[0-9]{4}$")
 
 class WorkerUpdate(BaseModel):
-    name: Optional[str] = None
-    phone: Optional[str] = None
-    address: Optional[str] = None
-    salary: Optional[float] = None
-    assigned_work: Optional[str] = None
-    position: Optional[str] = None
-    pin: Optional[str] = Field(default=None, pattern=r"^(?:[0-9]{4})?$", max_length=4)
+    name: Optional[str] = Field(default=None, min_length=2, max_length=100)
+    phone: Optional[str] = Field(default=None, max_length=20)
+    address: Optional[str] = Field(default=None, max_length=500)
+    salary: Optional[float] = Field(default=None, gt=0)
+    assigned_work: Optional[str] = Field(default=None, max_length=200)
+    position: Optional[str] = Field(default=None, max_length=100)
+    pin: Optional[str] = Field(default=None, min_length=4, max_length=4, pattern=r"^[0-9]{4}$")
 
 def _worker_public_payload(worker) -> dict:
     """Return worker profile fields without disclosing the attendance PIN."""
@@ -307,18 +310,26 @@ def create_worker(
     db: Session = Depends(get_db)
 ):
     """Create a new worker for a shopkeeper"""
+    pin = ensure_unique_worker_pin(db, shop_id=user_id, pin=worker_data.pin)
     worker = Worker(
         shopkeeper_id=user_id,
-        **worker_data.dict()
+        **{**worker_data.dict(), "pin": pin}
     )
     db.add(worker)
     try:
         db.commit()
         db.refresh(worker)
+    except IntegrityError as exc:
+        db.rollback()
+        logger.info("Worker create conflict for shopkeeper_id=%s", user_id)
+        raise HTTPException(
+            status_code=409,
+            detail="This attendance PIN is already assigned to another worker in your shop.",
+        ) from exc
     except Exception as e:
         db.rollback()
         logging.getLogger(__name__).exception('Failed to create worker')
-        raise HTTPException(status_code=500, detail="Failed to create worker. Please try again.")
+        raise HTTPException(status_code=500, detail="Failed to create worker. Please try again.") from e
     return _worker_public_payload(worker)
 
 @router.get("/workers")
@@ -344,7 +355,10 @@ def get_workers(
                 Worker.join_date,
                 Worker.status,
             )
-            .filter(Worker.shopkeeper_id == user_id)
+            .filter(
+                Worker.shopkeeper_id == user_id,
+                func.lower(func.coalesce(Worker.status, "active")) == "active",
+            )
             .order_by(Worker.id.asc())
             .all()
         )
@@ -376,15 +390,28 @@ def update_worker(
         raise HTTPException(status_code=404, detail="Worker not found")
     
     update_data = data.dict(exclude_unset=True)
+    if update_data.get("pin") is not None:
+        update_data["pin"] = ensure_unique_worker_pin(
+            db,
+            shop_id=user_id,
+            pin=update_data["pin"],
+            exclude_worker_id=worker_id,
+        )
     for key, value in update_data.items():
         setattr(worker, key, value)
     try:
         db.commit()
         db.refresh(worker)
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="This attendance PIN is already assigned to another worker in your shop.",
+        ) from exc
     except Exception as e:
         db.rollback()
         logging.getLogger(__name__).exception('Failed to update worker')
-        raise HTTPException(status_code=500, detail="Failed to update worker. Please try again.")
+        raise HTTPException(status_code=500, detail="Failed to update worker. Please try again.") from e
     return _worker_public_payload(worker)
 
 @router.delete("/workers/{worker_id}")
@@ -404,6 +431,9 @@ def delete_worker(
         raise HTTPException(status_code=404, detail="Worker not found")
 
     worker.status = "inactive"
+    # Release the attendance PIN and disable all credentials when a worker is
+    # removed. Attendance and invoice attribution rows remain for audit history.
+    worker.pin = None
     worker.billing_pin_hash = None
     worker.billing_auth_version = int(worker.billing_auth_version or 1) + 1
     worker.billing_pin_failed_attempts = 0
@@ -421,7 +451,7 @@ def delete_worker(
         logging.getLogger(__name__).exception("Failed to deactivate worker")
         raise HTTPException(status_code=500, detail="Failed to deactivate worker. Please try again.")
     return {
-        "message": "Worker deactivated. Historical attendance and sales records were retained.",
+        "message": "Worker removed from the active roster. Historical attendance and sales records were retained.",
         "worker_id": worker_id,
         "status": "inactive",
         "billing_sessions_revoked": True,
