@@ -397,21 +397,56 @@ Thank you for the payment.
         return subject, body
 
     @classmethod
-    def send_otp_template(cls, otp: str, purpose: str = "Verification") -> tuple:
-        """Generate OTP email"""
-        subject = f"{otp} is your AI Shop {purpose} OTP"
-        body = f"""
-        Your One-Time Password (OTP) for {purpose} is:
-        
-        {otp}
-        
-        This OTP is valid for the next 10 minutes. 
-        Do not share this code with anyone.
-        
-        Best Regards,
-        The AI Shop Enterprise Team
-        """
-        return subject, body
+    def send_otp_template(
+        cls,
+        otp: str,
+        purpose: str = "Verification",
+        name: str = "there",
+    ) -> tuple:
+        """Generate the branded Retail Mind OTP email (plain text + HTML)."""
+        from html import escape
+
+        safe_name = escape(str(name or "there").strip())
+        safe_otp = escape(str(otp))
+        normalized_purpose = (purpose or "Verification").strip()
+
+        subject = (
+            "Retail Mind - Email Verification"
+            if normalized_purpose.lower() == "verification"
+            else f"Retail Mind - {normalized_purpose}"
+        )
+        body = (
+            f"Hello {name or 'there'},\n\n"
+            "Welcome to Retail Mind!\n\n"
+            "Your One-Time Password (OTP) for email verification is:\n\n"
+            f"{otp}\n\n"
+            "This OTP is valid for 5 minutes. Please do not share it with anyone.\n\n"
+            "If you did not request this verification, you can safely ignore this email.\n\n"
+            "Thank you for choosing Retail Mind.\n\n"
+            "Team Retail Mind\n"
+            "Smart Retail Management. Simplified."
+        )
+        html = f"""<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+<body style="margin:0;padding:32px 16px;background-color:#f3f4f6;font-family:Arial,Helvetica,sans-serif;color:#1f2937;">
+  <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="max-width:600px;margin:0 auto;background:#ffffff;border-radius:12px;overflow:hidden;">
+    <tr><td style="padding:32px 36px;">
+      <p style="margin:0 0 22px;font-size:16px;">Hello {safe_name},</p>
+      <h1 style="margin:0 0 14px;font-size:24px;line-height:1.3;color:#111827;">Welcome to <span style="color:#2563eb;">Retail Mind!</span></h1>
+      <p style="margin:0 0 22px;font-size:15px;line-height:1.7;color:#4b5563;">Your One-Time Password (OTP) for email verification is:</p>
+      <div style="margin:0 0 22px;padding:22px 16px;text-align:center;background:#eff6ff;border:1px solid #dbeafe;border-radius:10px;">
+        <div style="font-size:32px;line-height:1.2;font-weight:700;letter-spacing:8px;color:#1d4ed8;">{safe_otp}</div>
+      </div>
+      <p style="margin:0 0 14px;font-size:14px;line-height:1.7;color:#374151;">This OTP is valid for <strong>5 minutes</strong>. Please do not share it with anyone.</p>
+      <p style="margin:0 0 18px;font-size:14px;line-height:1.7;color:#4b5563;">If you did not request this verification, you can safely ignore this email.</p>
+      <p style="margin:0 0 22px;font-size:14px;line-height:1.7;color:#4b5563;">Thank you for choosing Retail Mind.</p>
+      <p style="margin:0;font-size:14px;line-height:1.7;"><strong>Team Retail Mind</strong><br><span style="color:#6b7280;">Smart Retail Management. Simplified.</span></p>
+    </td></tr>
+  </table>
+</body>
+</html>"""
+        return subject, body, html
 
     @classmethod
     def backup_complete_template(timestamp: str, records_backed_up: int) -> tuple:
