@@ -14,7 +14,7 @@ os.environ.setdefault(
 import pytest
 
 from durable_sync import _safe_kafka_event_data, _KAFKA_NOTIFICATION_EVENT_TYPES
-from notification_service import _notification_spec, _notification_key
+from notification_service import _notification_spec, _notification_key, process_domain_event
 from notification_worker import _kafka_config, _retry_delay, _topics
 from notification_worker import _pending_outbox_query
 
@@ -163,6 +163,126 @@ def test_in_app_notification_model_has_durable_push_retry_state():
         "read_at",
         "is_resolved",
     } <= columns
+
+
+def _notification_session():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from db import Base
+    from models import InAppNotification, Product, User
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(
+        bind=engine,
+        tables=[User.__table__, Product.__table__, InAppNotification.__table__],
+    )
+    session = sessionmaker(bind=engine)()
+    owner = User(
+        user_name="notification-test-owner",
+        email="notification-test-owner@example.com",
+        password="hashed",
+        user_type="OWNER",
+        is_active=True,
+    )
+    session.add(owner)
+    session.commit()
+    session.refresh(owner)
+    return engine, session, owner
+
+
+def test_notification_consumer_is_idempotent_and_shop_scoped():
+    from models import InAppNotification
+
+    engine, db, owner = _notification_session()
+    event = {
+        "event_id": "order-event-0001",
+        "event_type": "order.created",
+        "shop_id": owner.id,
+        "data": {"order_id": 123, "total_amount": 250, "status": "PENDING"},
+    }
+    try:
+        first = process_domain_event(db, event)
+        db.commit()
+        replay = process_domain_event(db, event)
+        db.commit()
+
+        assert len(first) == 1
+        assert replay == []
+        assert db.query(InAppNotification).filter(
+            InAppNotification.shop_id == owner.id
+        ).count() == 1
+
+        foreign_event = {
+            "event_id": "foreign-event-0001",
+            "event_type": "order.created",
+            "shop_id": owner.id + 999,
+            "data": {"order_id": 999, "total_amount": 1, "status": "PENDING"},
+        }
+        assert process_domain_event(db, foreign_event) == []
+        db.commit()
+        assert db.query(InAppNotification).filter(
+            InAppNotification.shop_id == owner.id
+        ).count() == 1
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_low_stock_notification_dedupes_and_resolves_after_restock():
+    from models import InAppNotification, Product
+
+    engine, db, owner = _notification_session()
+    product = Product(
+        user_id=owner.id,
+        product_name="Milk",
+        sku="MILK-1",
+        current_stock=1,
+        min_stock=2,
+        unit_price=10,
+    )
+    db.add(product)
+    db.commit()
+    db.refresh(product)
+
+    def event(event_id):
+        return {
+            "event_id": event_id,
+            "event_type": "inventory.changed",
+            "shop_id": owner.id,
+            "data": {"product_id": product.id},
+        }
+
+    try:
+        first = process_domain_event(db, event("stock-event-0001"))
+        db.commit()
+        repeated = process_domain_event(db, event("stock-event-0002"))
+        db.commit()
+
+        assert len(first) == 1
+        assert first[0].notification_type == "LOW_STOCK"
+        assert repeated == []
+        alert = db.query(InAppNotification).filter(
+            InAppNotification.shop_id == owner.id,
+            InAppNotification.notification_type == "LOW_STOCK",
+        ).one()
+        assert alert.is_resolved is False
+
+        product.current_stock = 5
+        db.commit()
+        resolved_events = process_domain_event(db, event("stock-event-0003"))
+        db.commit()
+
+        assert resolved_events == []
+        db.refresh(alert)
+        assert alert.is_resolved is True
+        assert db.query(InAppNotification).filter(
+            InAppNotification.shop_id == owner.id,
+            InAppNotification.notification_type == "LOW_STOCK",
+        ).count() == 1
+    finally:
+        db.close()
+        engine.dispose()
 
 
 def test_notification_dedupe_key_distinguishes_products_in_one_inventory_event():
