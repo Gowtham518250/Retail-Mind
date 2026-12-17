@@ -454,6 +454,32 @@ def test_relay_republishes_only_stale_unconsumed_events(monkeypatch):
         engine.dispose()
 
 
+def test_malformed_kafka_event_can_be_matched_to_outbox_by_header():
+    from notification_worker import _message_event_id
+
+    class FakeMessage:
+        def value(self):
+            return b"{not-valid-json"
+
+        def headers(self):
+            return [("event_id", b"stable-event-123")]
+
+    assert _message_event_id(FakeMessage()) == "stable-event-123"
+
+
+def test_event_id_from_valid_json_takes_precedence_over_header():
+    from notification_worker import _message_event_id
+
+    class FakeMessage:
+        def value(self):
+            return b'{"event_id":"json-event-123"}'
+
+        def headers(self):
+            return [("event_id", b"header-event-456")]
+
+    assert _message_event_id(FakeMessage()) == "json-event-123"
+
+
 def test_consumer_ack_is_persisted_and_idempotent():
     from datetime import datetime, timezone
 
@@ -563,12 +589,12 @@ def test_outbox_publisher_flushes_batch_once_and_checks_each_ack():
             self.messages = []
             self.flush_calls = 0
 
-        def produce(self, topic, key, value, on_delivery):
-            self.messages.append((topic, key, value, on_delivery))
+        def produce(self, topic, key, value, on_delivery, headers=None):
+            self.messages.append((topic, key, value, headers, on_delivery))
 
         def flush(self, timeout):
             self.flush_calls += 1
-            for _topic, _key, _value, callback in self.messages:
+            for _topic, _key, _value, _headers, callback in self.messages:
                 callback(None, object())
             return 0
 
@@ -591,6 +617,10 @@ def test_outbox_publisher_flushes_batch_once_and_checks_each_ack():
         "domain-events",
     ]
     assert [message[1] for message in producer.messages] == ["11", "12"]
+    assert [message[3] for message in producer.messages] == [
+        [("event_id", b"event-1")],
+        [("event_id", b"event-2")],
+    ]
     assert results == {"event-1": None, "event-2": None}
 
 
