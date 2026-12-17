@@ -7,6 +7,7 @@ Retail Mind uses a transactional outbox rather than producing to Kafka from an H
 1. A business transaction writes its existing durable `SyncEvent` and a sanitized `DomainEventOutbox` row in the same PostgreSQL transaction.
 2. The API commits. It does not wait for Kafka and does not fail checkout, billing, or stock updates when Kafka is unavailable.
 3. A separate relay process locks pending outbox rows with `FOR UPDATE SKIP LOCKED`, publishes them to Kafka, and marks them published only after broker acknowledgement.
+   If the consumer does not acknowledge a published event within the republish grace period (15 minutes by default), the relay publishes it again; downstream dedupe makes this safe.
 4. A consumer group reads the domain-event topic, projects supported events into `InAppNotification` rows, commits PostgreSQL, and only then commits the Kafka offset.
    The same database transaction marks the matching outbox row `consumed_at`; a broker publish acknowledgement alone never makes the event eligible for outbox cleanup.
 5. After persistence, the consumer best-effort publishes `notification.created` over the existing Redis/WebSocket channel. The authenticated REST inbox is the durable source of truth if Redis is unavailable.
@@ -72,6 +73,7 @@ Use a secret manager for credentials; never commit them to the repository or put
 
 The relay also supports bounded operational tuning through `KAFKA_OUTBOX_BATCH_SIZE`, `KAFKA_OUTBOX_IDLE_SECONDS`, `KAFKA_OUTBOX_MAX_ATTEMPTS`, `KAFKA_MESSAGE_TIMEOUT_MS`, and `KAFKA_COMPRESSION`. Defaults are safe for a small initial deployment.
 The outbox cleanup window is controlled by `KAFKA_OUTBOX_CONSUMED_RETENTION_DAYS` and `KAFKA_OUTBOX_DLQ_RETENTION_DAYS`; read-notification cleanup uses `NOTIFICATION_RETENTION_DAYS`. Unconsumed events and unread notifications are retained.
+`KAFKA_OUTBOX_UNCONSUMED_REPUBLISH_SECONDS` controls the consumer-ack grace period (default: 900 seconds; bounded to 60–86,400 seconds). The relay keeps later events for the same shop blocked until the earlier event is consumed or dead-lettered.
 
 In AWS runtimes the worker rejects unencrypted Kafka transport. Configure `SSL` or `SASL_SSL`; `PLAINTEXT` is intended for isolated local development only. `KAFKA_ALLOW_INSECURE=true` is an explicit test-only escape hatch and should not be set in production.
 
