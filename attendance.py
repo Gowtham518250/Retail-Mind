@@ -415,43 +415,26 @@ def delete_worker(
     user_id: int = Depends(owner_shop_id),
     db: Session = Depends(get_db)
 ):
-    """Deactivate a worker without deleting attendance or attributed sales history."""
-    from models import WorkerBillingSession
+    """Permanently remove the worker profile while retaining attributable history."""
+    from worker_deletion import hard_delete_worker
 
-    worker = db.query(Worker).filter(
-        Worker.id == worker_id,
-        Worker.shopkeeper_id == user_id,
-    ).with_for_update().first()
-    if not worker:
-        raise HTTPException(status_code=404, detail="Worker not found")
-
-    worker.status = "inactive"
-    # Release the attendance PIN and disable all credentials when a worker is
-    # removed. Attendance and invoice attribution rows remain for audit history.
-    worker.pin = None
-    worker.billing_pin_hash = None
-    worker.billing_auth_version = int(worker.billing_auth_version or 1) + 1
-    worker.billing_pin_failed_attempts = 0
-    worker.billing_pin_locked_until = None
-    now = datetime.utcnow()
-    db.query(WorkerBillingSession).filter(
-        WorkerBillingSession.worker_id == worker_id,
-        WorkerBillingSession.shop_id == user_id,
-        WorkerBillingSession.revoked_at.is_(None),
-    ).update({"revoked_at": now}, synchronize_session=False)
     try:
+        result = hard_delete_worker(db, shop_id=user_id, worker_id=worker_id)
         db.commit()
-    except Exception as e:
+    except HTTPException:
         db.rollback()
-        logging.getLogger(__name__).exception("Failed to deactivate worker")
-        raise HTTPException(status_code=500, detail="Failed to deactivate worker. Please try again.")
-    return {
-        "message": "Worker removed from the active roster. Historical attendance and sales records were retained.",
-        "worker_id": worker_id,
-        "status": "inactive",
-        "billing_sessions_revoked": True,
-    }
+        raise
+    except Exception as exc:
+        db.rollback()
+        logging.getLogger(__name__).exception("Failed to hard-delete worker")
+        raise HTTPException(status_code=500, detail="Failed to remove worker. Please try again.") from exc
 
+    return {
+        "success": True,
+        **result,
+        "deleted": True,
+        "message": "Worker profile and access were permanently removed. Historical sales, attendance and leave records remain available.",
+    }
 
 # ==================== PYDANTIC MODELS ====================
 
