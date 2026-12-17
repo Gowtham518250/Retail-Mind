@@ -381,7 +381,11 @@ def send_otp(
     recipient = db.query(User).filter(func.lower(func.trim(User.email)) == normalized_email).first()
     recipient_name = recipient.user_name if recipient else "there"
     subject, body, html_body = EmailNotificationService.send_otp_template(
-        otp_code, purpose, name=recipient_name
+        otp_code,
+        purpose,
+        name=recipient_name,
+        email=normalized_email,
+        expiry_minutes=5,
     )
     try:
         success = EmailNotificationService.send_email(
@@ -652,8 +656,10 @@ def send_owner_otp(
 
     subject, body, html_body = EmailNotificationService.send_otp_template(
         otp_code,
-        otp_request.purpose or "Owner Verification",
+        "Owner Identity Verification",
         name=user.user_name,
+        email=normalized_email,
+        expiry_minutes=5,
     )
 
     try:
@@ -797,6 +803,8 @@ def request_password_reset_otp(
             otp_code,
             "Password Reset",
             name=user.user_name,
+            email=user.email,
+            expiry_minutes=5,
         )
         success = EmailNotificationService.send_email(
             recipient_email=user.email,
