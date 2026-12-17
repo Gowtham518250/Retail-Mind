@@ -2069,6 +2069,7 @@ class DomainEventOutbox(Base):
     payload = Column(JSON, nullable=False)
     available_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     published_at = Column(DateTime(timezone=True), nullable=True)
+    consumed_at = Column(DateTime(timezone=True), nullable=True)
     dead_lettered_at = Column(DateTime(timezone=True), nullable=True)
     attempts = Column(Integer, nullable=False, default=0, server_default="0")
     last_error = Column(String(500), nullable=True)
