@@ -34,7 +34,13 @@ from sqlalchemy import func, or_, cast, String, case, and_
 from sqlalchemy.exc import IntegrityError
 
 from db import get_db
-from rate_limiter import get_client_ip
+from rate_limiter import (
+    get_client_ip,
+    enforce_keyed_rate_limit,
+    check_keyed_failure_limit,
+    record_keyed_failure,
+    clear_keyed_failures,
+)
 from models import (
     User,
     ShopProfile,
@@ -988,6 +994,7 @@ def _customer_reset_token_hash(value: str) -> str:
 @router.post("/customer/request-password-reset-otp")
 def request_customer_password_reset_otp(
     data: CustomerPasswordResetOtpRequest,
+    http_request: Request,
     db: Session = Depends(get_db),
     _rl: None = Depends(check_rate_limit),
 ):
@@ -998,6 +1005,34 @@ def request_customer_password_reset_otp(
     """
     normalized_email = data.email.strip().lower()
     generic_response = _customer_reset_generic_message()
+
+    # Apply IP limits before account lookup, and account limits before delivery.
+    # A throttled email still receives the same generic response as an unknown
+    # account so this route does not disclose whether the address is registered.
+    enforce_keyed_rate_limit(
+        "customer-password-reset-ip",
+        get_client_ip(http_request),
+        max_requests=10,
+        window_seconds=900,
+        detail="Too many password-reset requests from this network. Please try again later.",
+    )
+    for suffix, limit, window in (
+        ("minute", 1, 60),
+        ("hour", 5, 3600),
+        ("day", 10, 86400),
+    ):
+        try:
+            enforce_keyed_rate_limit(
+                f"customer-password-reset-{suffix}",
+                normalized_email,
+                max_requests=limit,
+                window_seconds=window,
+                detail="Password-reset request limit reached. Please try again later.",
+            )
+        except HTTPException as exc:
+            if exc.status_code == 429:
+                return generic_response
+            raise
 
     user = db.query(OnlineCustomerAuth).filter(
         func.lower(func.trim(OnlineCustomerAuth.email)) == normalized_email
@@ -1072,17 +1107,34 @@ def request_customer_password_reset_otp(
 @router.post("/customer/verify-password-reset-otp")
 def verify_customer_password_reset_otp(
     data: CustomerVerifyPasswordResetOtp,
+    http_request: Request,
     db: Session = Depends(get_db),
     _rl: None = Depends(check_rate_limit),
 ):
     """Verify the backend-generated OTP and issue a short-lived reset token."""
     normalized_email = data.email.strip().lower()
+    failure_scope = "customer-password-reset-otp"
+    enforce_keyed_rate_limit(
+        "customer-password-reset-verify-ip",
+        get_client_ip(http_request),
+        max_requests=20,
+        window_seconds=900,
+        detail="Too many OTP verification requests from this network. Please try again later.",
+    )
+    check_keyed_failure_limit(
+        failure_scope,
+        normalized_email,
+        max_failures=5,
+        window_seconds=900,
+        detail="Too many incorrect OTP attempts. Please request a new OTP later.",
+    )
 
     user = db.query(OnlineCustomerAuth).filter(
         func.lower(func.trim(OnlineCustomerAuth.email)) == normalized_email
     ).first()
 
     if not user or not user.is_active:
+        record_keyed_failure(failure_scope, normalized_email, window_seconds=900)
         raise HTTPException(
             status_code=400,
             detail="Invalid or expired reset OTP.",
@@ -1095,6 +1147,7 @@ def verify_customer_password_reset_otp(
     ).order_by(CustomerPasswordResetOtp.id.desc()).with_for_update().first()
 
     if not challenge:
+        record_keyed_failure(failure_scope, normalized_email, window_seconds=900)
         raise HTTPException(
             status_code=400,
             detail="Invalid or expired reset OTP.",
@@ -1103,6 +1156,7 @@ def verify_customer_password_reset_otp(
     if challenge.otp_attempts >= 5:
         challenge.used = True
         db.commit()
+        record_keyed_failure(failure_scope, normalized_email, window_seconds=900)
         raise HTTPException(
             status_code=429,
             detail="Too many incorrect OTP attempts. Request a new OTP.",
@@ -1113,11 +1167,13 @@ def verify_customer_password_reset_otp(
         if challenge.otp_attempts >= 5:
             challenge.used = True
         db.commit()
+        record_keyed_failure(failure_scope, normalized_email, window_seconds=900)
         raise HTTPException(
             status_code=400,
             detail="Invalid or expired reset OTP.",
         )
 
+    clear_keyed_failures(failure_scope, normalized_email)
     reset_token = secrets.token_urlsafe(48)
     challenge.reset_token_hash = _customer_reset_token_hash(reset_token)
     challenge.reset_token_expires_at = utc_now_naive() + timedelta(minutes=10)
@@ -1188,6 +1244,7 @@ def reset_customer_password(
 @router.post("/customer/forgot-password")
 def forgot_password(
     data: CustomerForgot,
+    http_request: Request,
     db: Session = Depends(get_db),
     _rl: None = Depends(check_rate_limit),
 ):
@@ -1195,7 +1252,7 @@ def forgot_password(
     if not data.email:
         return _customer_reset_generic_message()
     request = CustomerPasswordResetOtpRequest(email=data.email)
-    return request_customer_password_reset_otp(request, db, _rl)
+    return request_customer_password_reset_otp(request, http_request, db, _rl)
 
 
 # =====================
