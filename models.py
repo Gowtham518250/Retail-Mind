@@ -324,6 +324,11 @@ class sales(Base):
     reference_order_id = Column(Integer, nullable=True, index=True)
     # Retry-safe identity for /sync/sales (unique per shop when present).
     idempotency_key = Column(String(128), nullable=True)
+    # Shop ownership and the employee who completed the sale are separate.
+    seller_attribution_source = Column(String(32), nullable=False, default="OWNER", server_default="OWNER")
+    sold_by_worker_id = Column(Integer, nullable=True, index=True)
+    sold_by_worker_id_snapshot = Column(Integer, nullable=True, index=True)
+    sold_by_worker_name_snapshot = Column(String(100), nullable=True)
 
     __table_args__ = (
         Index(
@@ -527,6 +532,9 @@ class Attendance(Base):
     id = Column(Integer, primary_key=True)
     employee_id = Column(Integer, ForeignKey("user_details.id", ondelete="CASCADE"), nullable=False)
     worker_id = Column(Integer, ForeignKey("workers.id", ondelete="SET NULL"), nullable=True)  # Track which worker (if any)
+    # Stable, non-FK identity for reports after hard deletion.
+    worker_id_snapshot = Column(Integer, nullable=True, index=True)
+    worker_name_snapshot = Column(String(100), nullable=True)
     attendance_date = Column(Date, nullable=False)
     check_in_time = Column(DateTime)
     check_out_time = Column(DateTime)
@@ -549,6 +557,8 @@ class LeaveRequest(Base):
     # worker_id records which worker the leave is actually for (NULL = the owner).
     employee_id = Column(Integer, ForeignKey("user_details.id", ondelete="CASCADE"), nullable=False)
     worker_id = Column(Integer, ForeignKey("workers.id", ondelete="SET NULL"), nullable=True, index=True)
+    worker_id_snapshot = Column(Integer, nullable=True, index=True)
+    worker_name_snapshot = Column(String(100), nullable=True)
     leave_type = Column(Enum(LeaveType, name="leave_type"), nullable=False)
     from_date = Column(Date, nullable=False)
     to_date = Column(Date, nullable=False)
@@ -614,6 +624,9 @@ class Invoice(Base):
     # AUTHENTICATED_WORKER is only written by a validated cashier session.
     # Legacy seller IDs without this marker are unverified historical data.
     seller_attribution_source = Column(String(32), nullable=True)
+    # Stable seller identity survives the FK's ON DELETE SET NULL behavior.
+    sold_by_worker_id_snapshot = Column(Integer, nullable=True, index=True)
+    sold_by_worker_name_snapshot = Column(String(100), nullable=True)
     notes = Column(Text)
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
@@ -1219,6 +1232,38 @@ class Worker(Base):
     # Relationship to shopkeeper (User)
     shopkeeper = relationship("User", foreign_keys=[shopkeeper_id])
     attendance = relationship("Attendance", foreign_keys="Attendance.worker_id", back_populates="worker")
+
+
+class WorkerIdentityArchive(Base):
+    """Immutable identity record retained after operational worker deletion."""
+    __tablename__ = "worker_identity_archive"
+
+    worker_id = Column(Integer, primary_key=True)  # Original workers.id; no FK.
+    shop_id = Column(Integer, ForeignKey("user_details.id", ondelete="CASCADE"), nullable=False, index=True)
+    worker_name = Column(String(100), nullable=False)
+    position = Column(String(100), nullable=True)
+    salary = Column(Numeric(10, 2), nullable=True)
+    join_date = Column(Date, nullable=True)
+    deleted_at = Column(DateTime, nullable=False, server_default=func.now())
+
+
+class WorkerOfflineAttributionProof(Base):
+    """Sync-only grant for bills queued before a worker was hard-deleted."""
+    __tablename__ = "worker_offline_attribution_proofs"
+    __table_args__ = (
+        Index("uq_worker_offline_proof_hash", "offline_attribution_hash", unique=True),
+        Index("ix_worker_offline_proof_lookup", "shop_id", "worker_id", "session_id", "expires_at"),
+    )
+
+    id = Column(Integer, primary_key=True)
+    worker_id = Column(Integer, nullable=False, index=True)  # No FK to workers.
+    shop_id = Column(Integer, ForeignKey("user_details.id", ondelete="CASCADE"), nullable=False, index=True)
+    session_id = Column(Integer, nullable=False, index=True)  # Original session id; no FK.
+    worker_name = Column(String(100), nullable=False)
+    billing_auth_version = Column(Integer, nullable=False)
+    offline_attribution_hash = Column(String(64), nullable=False, unique=True)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    created_at = Column(DateTime, nullable=False, server_default=func.now())
 
 
 class WorkerBillingSession(Base):
