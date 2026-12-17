@@ -1087,7 +1087,9 @@ def request_customer_password_reset_otp(
         subject, body, html_body = EmailNotificationService.send_otp_template(
             otp,
             "Customer Password Reset",
-            name=getattr(user, "customer_name", None) or "there",
+            name=getattr(user, "user_name", None) or "there",
+            email=user.email,
+            expiry_minutes=10,
         )
         sent = EmailNotificationService.send_email(
             recipient_email=user.email,
@@ -3415,7 +3417,9 @@ def request_order_delivery_otp(
     subject, body, html_body = EmailNotificationService.send_otp_template(
         otp,
         f"Order #{order.id} Delivery Verification",
-        name="there",
+        name=getattr(customer, "user_name", None) or "there",
+        email=customer_email,
+        expiry_minutes=10,
     )
 
     try:
