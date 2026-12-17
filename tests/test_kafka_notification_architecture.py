@@ -1,0 +1,197 @@
+"""Focused contracts for Kafka domain events and owner notifications."""
+
+import os
+
+os.environ.setdefault(
+    "DATABASE_URL",
+    "postgresql://postgres:postgres@localhost:5432/retail_mind_test",
+)
+os.environ.setdefault(
+    "SECRET_KEY",
+    "kafka-notification-test-secret-key-1234567890",
+)
+
+import pytest
+
+from durable_sync import _safe_kafka_event_data, _KAFKA_NOTIFICATION_EVENT_TYPES
+from notification_service import _notification_spec, _notification_key
+from notification_worker import _kafka_config, _retry_delay, _topics
+
+
+def test_kafka_event_projection_excludes_personal_and_payment_reference_fields():
+    event = {
+        "event_id": "event-1",
+        "type": "order.payment_confirmed",
+        "shop_id": 44,
+        "order_id": 123,
+        "amount": 125.50,
+        "payment_status": "PAID",
+        "payment_method": "UPI",
+        "payment_reference": "bank-ref-do-not-export",
+        "customer_email": "private@example.com",
+        "customer_phone": "9999999999",
+        "source": "untrusted-free-form-source",
+        "notes": "private notes",
+    }
+
+    safe = _safe_kafka_event_data(event)
+
+    assert safe == {
+        "order_id": 123,
+        "amount": 125.50,
+        "payment_status": "PAID",
+        "payment_method": "UPI",
+    }
+    assert "customer_email" not in safe
+    assert "customer_phone" not in safe
+    assert "payment_reference" not in safe
+    assert "notes" not in safe
+
+
+def test_inventory_projection_sanitizes_nested_product_changes():
+    event = {
+        "payload": {
+            "product_id": 7,
+            "current_stock": 2,
+            "changes": [
+                {
+                    "product_id": 7,
+                    "product_name": "Rice",
+                    "new_stock": 2,
+                    "quantity": 3,
+                    "customer_phone": "9999999999",
+                },
+            ],
+        },
+        "email": "private@example.com",
+    }
+
+    safe = _safe_kafka_event_data(event)
+
+    assert safe["product_id"] == 7
+    assert safe["current_stock"] == 2
+    assert safe["changes"] == [{
+        "product_id": 7,
+        "product_name": "Rice",
+        "new_stock": 2,
+        "quantity": 3,
+    }]
+    assert "email" not in safe
+    assert "customer_phone" not in safe["changes"][0]
+
+
+def test_only_explicit_notification_event_types_enter_kafka_outbox():
+    assert {
+        "order.created",
+        "order.payment_confirmed",
+        "invoice.created",
+        "payment.updated",
+        "inventory.changed",
+    } <= _KAFKA_NOTIFICATION_EVENT_TYPES
+    assert "customer.password_reset" not in _KAFKA_NOTIFICATION_EVENT_TYPES
+
+
+def test_new_order_event_maps_to_owner_notification():
+    specs = _notification_spec({
+        "event_type": "order.created",
+        "data": {
+            "order_id": 123,
+            "total_amount": 425.5,
+            "status": "PENDING",
+        },
+    })
+
+    assert len(specs) == 1
+    assert specs[0]["notification_type"] == "NEW_ORDER"
+    assert specs[0]["subject_type"] == "ORDER"
+    assert specs[0]["subject_id"] == 123
+    assert "123" in specs[0]["body"]
+    assert "₹425.50" in specs[0]["body"]
+
+
+def test_order_payment_event_maps_to_payment_notification():
+    specs = _notification_spec({
+        "event_type": "order.payment_confirmed",
+        "data": {
+            "order_id": 123,
+            "amount": 90,
+            "payment_method": "UPI",
+        },
+    })
+
+    assert len(specs) == 1
+    assert specs[0]["notification_type"] == "PAYMENT_RECEIVED"
+    assert specs[0]["data"]["payment_method"] == "UPI"
+
+
+def test_invoice_payment_event_requires_paid_or_partial_status():
+    ignored = _notification_spec({
+        "event_type": "payment.updated",
+        "data": {"invoice_id": 55, "payment_status": "UNPAID", "amount": 0},
+    })
+    notified = _notification_spec({
+        "event_type": "payment.updated",
+        "data": {
+            "invoice_id": 55,
+            "invoice_number": "INV-55",
+            "payment_status": "PARTIAL",
+            "amount": 40,
+        },
+    })
+
+    assert ignored == []
+    assert notified[0]["notification_type"] == "INVOICE_PAYMENT"
+    assert notified[0]["subject_id"] == 55
+
+
+def test_notification_dedupe_key_distinguishes_products_in_one_inventory_event():
+    first = _notification_key("event-1", "LOW_STOCK", 7)
+    second = _notification_key("event-1", "LOW_STOCK", 8)
+    assert first != second
+    assert len(first) <= 190
+
+
+def test_kafka_config_requires_bootstrap_servers(monkeypatch):
+    monkeypatch.delenv("KAFKA_BOOTSTRAP_SERVERS", raising=False)
+    with pytest.raises(RuntimeError, match="KAFKA_BOOTSTRAP_SERVERS"):
+        _kafka_config()
+
+
+def test_kafka_config_supports_sasl_ssl_scram(monkeypatch):
+    monkeypatch.setenv("KAFKA_BOOTSTRAP_SERVERS", "broker.example:9092")
+    monkeypatch.setenv("KAFKA_SECURITY_PROTOCOL", "SASL_SSL")
+    monkeypatch.setenv("KAFKA_SASL_MECHANISM", "SCRAM-SHA-512")
+    monkeypatch.setenv("KAFKA_SASL_USERNAME", "retailmind")
+    monkeypatch.setenv("KAFKA_SASL_PASSWORD", "test-only-password")
+
+    config = _kafka_config(consumer_group="test-group")
+
+    assert config["bootstrap.servers"] == "broker.example:9092"
+    assert config["security.protocol"] == "SASL_SSL"
+    assert config["sasl.mechanism"] == "SCRAM-SHA-512"
+    assert config["enable.auto.commit"] is False
+    assert config["enable.auto.offset.store"] is False
+    assert config["group.id"] == "test-group"
+
+
+def test_kafka_config_rejects_sasl_without_both_credentials(monkeypatch):
+    monkeypatch.setenv("KAFKA_BOOTSTRAP_SERVERS", "broker.example:9092")
+    monkeypatch.setenv("KAFKA_SECURITY_PROTOCOL", "SASL_SSL")
+    monkeypatch.setenv("KAFKA_SASL_USERNAME", "retailmind")
+    monkeypatch.delenv("KAFKA_SASL_PASSWORD", raising=False)
+
+    with pytest.raises(RuntimeError, match="username and password"):
+        _kafka_config()
+
+
+def test_kafka_backoff_is_bounded_and_topics_are_distinct(monkeypatch):
+    assert _retry_delay(1) == 5
+    assert _retry_delay(2) == 10
+    assert _retry_delay(100) == 3600
+
+    monkeypatch.setenv("KAFKA_NOTIFICATION_TOPIC", "events-v1")
+    monkeypatch.setenv("KAFKA_NOTIFICATION_DLQ_TOPIC", "events-dlq-v1")
+    assert _topics() == ("events-v1", "events-dlq-v1")
+    monkeypatch.setenv("KAFKA_NOTIFICATION_DLQ_TOPIC", "events-v1")
+    with pytest.raises(RuntimeError, match="distinct"):
+        _topics()
