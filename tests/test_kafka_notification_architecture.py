@@ -82,7 +82,6 @@ def test_inventory_projection_sanitizes_nested_product_changes():
     assert safe["current_stock"] == 2
     assert safe["changes"] == [{
         "product_id": 7,
-        "product_name": "Rice",
         "new_stock": 2,
         "quantity": 3,
     }]
