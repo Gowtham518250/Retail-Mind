@@ -95,16 +95,23 @@ def _notification_spec(event: dict[str, Any]) -> list[dict[str, Any]]:
         if invoice_id <= 0 or status not in {"PAID", "PARTIAL"}:
             return []
         invoice_number = str(data.get("invoice_number") or invoice_id)
+        paid_to_date = data.get("paid_amount")
+        if paid_to_date is not None:
+            body = (
+                f"Invoice {invoice_number}: total paid to date is "
+                f"{_money(paid_to_date)} ({status.lower()})."
+            )
+        else:
+            body = f"Payment status updated for invoice {invoice_number} ({status.lower()})."
         return [{
             "notification_type": "INVOICE_PAYMENT",
             "title": "Invoice payment updated",
-            "body": f"{_money(data.get('amount') or data.get('paid_amount'))} recorded for invoice {invoice_number}.",
+            "body": body,
             "data": {
                 "route": "/invoices",
                 "invoice_id": invoice_id,
                 "invoice_number": invoice_number,
-                "amount": data.get("amount"),
-                "paid_amount": data.get("paid_amount"),
+                "paid_amount": paid_to_date,
                 "payment_status": status,
             },
             "subject_type": "INVOICE",
