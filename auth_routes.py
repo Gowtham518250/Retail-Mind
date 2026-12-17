@@ -18,6 +18,7 @@ from rate_limiter import (
     rate_limit_endpoint, get_client_ip, ip_rate_limiter,
     enforce_keyed_rate_limit, check_keyed_failure_limit,
     record_keyed_failure, clear_keyed_failures,
+    enforce_password_reset_delivery_budget,
 )
 import random
 import time
@@ -769,6 +770,13 @@ def request_password_reset_otp(
     if recent_count >= 3:
         return generic_response
 
+    try:
+        enforce_password_reset_delivery_budget()
+    except HTTPException as exc:
+        if exc.status_code == 429:
+            return generic_response
+        raise
+
     otp_code = _new_otp()
     _store_db_otp(
         db,
@@ -813,6 +821,13 @@ def check_reset_otp(
     db: Session = Depends(get_db),
 ):
     email = request.email.strip().lower()
+    enforce_keyed_rate_limit(
+        "owner-password-reset-verify-ip",
+        get_client_ip(http_request),
+        max_requests=20,
+        window_seconds=900,
+        detail="Too many OTP verification requests from this network. Please try again later.",
+    )
     failure_scope = "owner-password-reset-otp"
     check_keyed_failure_limit(failure_scope, email, max_failures=5, window_seconds=900)
 
