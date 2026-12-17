@@ -143,6 +143,12 @@ def upgrade():
             ["push_sent_at", "push_dead_lettered_at", "push_next_attempt_at", "id"],
         )
 
+    if "ix_in_app_notifications_read_retention" not in _indexes(bind, "in_app_notifications"):
+        op.create_index(
+            "ix_in_app_notifications_read_retention",
+            "in_app_notifications",
+            ["read_at", "created_at", "id"],
+        )
     if "ix_in_app_notifications_recipient_created" not in _indexes(bind, "in_app_notifications"):
         op.create_index(
             "ix_in_app_notifications_recipient_created",
@@ -169,6 +175,7 @@ def downgrade():
     if "in_app_notifications" in tables:
         for index_name in (
             "ix_in_app_notifications_push_pending",
+            "ix_in_app_notifications_read_retention",
             "ix_in_app_notifications_subject_active",
             "ix_in_app_notifications_shop_unread",
             "ix_in_app_notifications_recipient_created",
