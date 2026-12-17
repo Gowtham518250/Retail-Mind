@@ -240,6 +240,67 @@ def _publish_json(producer, topic: str, key: str, payload: dict[str, Any]) -> No
         raise RuntimeError("Kafka broker rejected the event.")
 
 
+def _publish_outbox_batch(
+    producer,
+    *,
+    topic: str,
+    rows: list[DomainEventOutbox],
+) -> dict[str, Any]:
+    """Enqueue a batch and flush once, returning one broker result per event."""
+    results: dict[str, Any] = {}
+
+    for row in rows:
+        payload = row.payload if isinstance(row.payload, dict) else {}
+        value = json.dumps(
+            payload,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            default=str,
+        )
+        callback = lambda error, _message, event_id=row.event_id: results.__setitem__(
+            event_id, error
+        )
+
+        try:
+            producer.produce(
+                topic,
+                key=str(row.shop_id),
+                value=value,
+                on_delivery=callback,
+            )
+        except BufferError as first_error:
+            # Drain a delivery callback and retry enqueue exactly once. If the
+            # local queue remains full, this event stays pending in PostgreSQL.
+            producer.poll(1.0)
+            try:
+                producer.produce(
+                    topic,
+                    key=str(row.shop_id),
+                    value=value,
+                    on_delivery=callback,
+                )
+            except Exception as second_error:
+                results[row.event_id] = second_error
+        except Exception as error:
+            results[row.event_id] = error
+
+    outstanding = producer.flush(30.0)
+    if outstanding:
+        for row in rows:
+            if row.event_id not in results:
+                results[row.event_id] = TimeoutError(
+                    "Kafka delivery acknowledgement timed out."
+                )
+
+    for row in rows:
+        if row.event_id not in results:
+            results[row.event_id] = TimeoutError(
+                "Kafka delivery callback was not received."
+            )
+
+    return results
+
+
 def _retry_delay(attempts: int) -> int:
     return min(3600, max(5, 5 * (2 ** min(max(attempts - 1, 0), 10))))
 
@@ -294,49 +355,50 @@ def relay_once(producer, *, batch_size: int = 25) -> tuple[int, int, int]:
             db.commit()
             return 0, 0, 0
 
+        delivery_results = _publish_outbox_batch(
+            producer,
+            topic=main_topic,
+            rows=rows,
+        )
         for row in rows:
-            event_payload = row.payload if isinstance(row.payload, dict) else {}
-            try:
-                _publish_json(
-                    producer,
-                    main_topic,
-                    str(row.shop_id),
-                    event_payload,
-                )
+            event_error = delivery_results.get(row.event_id)
+            if event_error is None:
                 row.published_at = datetime.now(timezone.utc)
                 row.last_error = None
                 published += 1
                 continue
-            except Exception as error:
-                row.attempts = int(row.attempts or 0) + 1
-                row.last_error = type(error).__name__[:500]
 
-                if row.attempts >= _bounded_int(
-                    "KAFKA_OUTBOX_MAX_ATTEMPTS", 10, 1, 100
-                ):
-                    dead_letter = {
-                        "event_id": row.event_id,
-                        "event_type": row.event_type,
-                        "shop_id": row.shop_id,
-                        "failed_at": datetime.now(timezone.utc).isoformat(),
-                        "attempts": row.attempts,
-                        "error_type": type(error).__name__,
-                        "original_event": event_payload,
-                    }
-                    try:
-                        _publish_json(producer, dlq_topic, str(row.shop_id), dead_letter)
-                        row.dead_lettered_at = datetime.now(timezone.utc)
-                        dead_lettered += 1
-                    except Exception:
-                        row.available_at = datetime.now(timezone.utc) + timedelta(
-                            seconds=_retry_delay(row.attempts)
-                        )
-                        retried += 1
-                else:
+            row.attempts = int(row.attempts or 0) + 1
+            error_type = type(event_error).__name__
+            row.last_error = error_type[:500]
+
+            if row.attempts >= _bounded_int(
+                "KAFKA_OUTBOX_MAX_ATTEMPTS", 10, 1, 100
+            ):
+                event_payload = row.payload if isinstance(row.payload, dict) else {}
+                dead_letter = {
+                    "event_id": row.event_id,
+                    "event_type": row.event_type,
+                    "shop_id": row.shop_id,
+                    "failed_at": datetime.now(timezone.utc).isoformat(),
+                    "attempts": row.attempts,
+                    "error_type": error_type,
+                    "original_event": event_payload,
+                }
+                try:
+                    _publish_json(producer, dlq_topic, str(row.shop_id), dead_letter)
+                    row.dead_lettered_at = datetime.now(timezone.utc)
+                    dead_lettered += 1
+                except Exception:
                     row.available_at = datetime.now(timezone.utc) + timedelta(
                         seconds=_retry_delay(row.attempts)
                     )
                     retried += 1
+            else:
+                row.available_at = datetime.now(timezone.utc) + timedelta(
+                    seconds=_retry_delay(row.attempts)
+                )
+                retried += 1
 
         db.commit()
         return published, retried, dead_lettered
