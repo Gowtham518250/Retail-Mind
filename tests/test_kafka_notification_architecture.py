@@ -16,7 +16,7 @@ import pytest
 from durable_sync import _safe_kafka_event_data, _KAFKA_NOTIFICATION_EVENT_TYPES
 from notification_service import _notification_spec, _notification_key, process_domain_event
 from notification_worker import _kafka_config, _retry_delay, _topics
-from notification_worker import _pending_outbox_query
+from notification_worker import _pending_outbox_query, _publish_outbox_batch
 
 
 def test_kafka_event_projection_excludes_personal_and_payment_reference_fields():
@@ -344,6 +344,43 @@ def test_kafka_config_rejects_sasl_without_both_credentials(monkeypatch):
 
     with pytest.raises(RuntimeError, match="username and password"):
         _kafka_config()
+
+
+def test_outbox_publisher_flushes_batch_once_and_checks_each_ack():
+    class FakeProducer:
+        def __init__(self):
+            self.messages = []
+            self.flush_calls = 0
+
+        def produce(self, topic, key, value, on_delivery):
+            self.messages.append((topic, key, value, on_delivery))
+
+        def flush(self, timeout):
+            self.flush_calls += 1
+            for _topic, _key, _value, callback in self.messages:
+                callback(None, object())
+            return 0
+
+    class Event:
+        def __init__(self, event_id, shop_id):
+            self.event_id = event_id
+            self.shop_id = shop_id
+            self.payload = {"event_id": event_id}
+
+    producer = FakeProducer()
+    results = _publish_outbox_batch(
+        producer,
+        topic="domain-events",
+        rows=[Event("event-1", 11), Event("event-2", 12)],
+    )
+
+    assert producer.flush_calls == 1
+    assert [message[0] for message in producer.messages] == [
+        "domain-events",
+        "domain-events",
+    ]
+    assert [message[1] for message in producer.messages] == ["11", "12"]
+    assert results == {"event-1": None, "event-2": None}
 
 
 def test_parallel_relay_claims_only_oldest_pending_event_per_shop():
