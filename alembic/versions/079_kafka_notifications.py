@@ -93,12 +93,37 @@ def upgrade():
             sa.Column("subject_id", sa.BigInteger(), nullable=True),
             sa.Column("is_resolved", sa.Boolean(), nullable=False, server_default=sa.false()),
             sa.Column("read_at", sa.DateTime(timezone=True), nullable=True),
+            sa.Column("push_attempts", sa.Integer(), nullable=False, server_default="0"),
+            sa.Column("push_next_attempt_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
+            sa.Column("push_sent_at", sa.DateTime(timezone=True), nullable=True),
+            sa.Column("push_dead_lettered_at", sa.DateTime(timezone=True), nullable=True),
+            sa.Column("push_last_error", sa.String(length=120), nullable=True),
             sa.Column(
                 "created_at",
                 sa.DateTime(timezone=True),
                 nullable=False,
                 server_default=sa.func.now(),
             ),
+        )
+
+    existing_columns = {
+        item["name"] for item in sa.inspect(bind).get_columns("in_app_notifications")
+    }
+    for column in (
+        sa.Column("push_attempts", sa.Integer(), nullable=False, server_default="0"),
+        sa.Column("push_next_attempt_at", sa.DateTime(timezone=True), nullable=True, server_default=sa.func.now()),
+        sa.Column("push_sent_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("push_dead_lettered_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("push_last_error", sa.String(length=120), nullable=True),
+    ):
+        if column.name not in existing_columns:
+            op.add_column("in_app_notifications", column)
+
+    if "ix_in_app_notifications_push_pending" not in _indexes(bind, "in_app_notifications"):
+        op.create_index(
+            "ix_in_app_notifications_push_pending",
+            "in_app_notifications",
+            ["push_sent_at", "push_dead_lettered_at", "push_next_attempt_at", "id"],
         )
 
     if "ix_in_app_notifications_recipient_created" not in _indexes(bind, "in_app_notifications"):
@@ -126,6 +151,7 @@ def downgrade():
     tables = _tables(bind)
     if "in_app_notifications" in tables:
         for index_name in (
+            "ix_in_app_notifications_push_pending",
             "ix_in_app_notifications_subject_active",
             "ix_in_app_notifications_shop_unread",
             "ix_in_app_notifications_recipient_created",
