@@ -345,6 +345,35 @@ def clear_keyed_failures(scope: str, subject: str) -> None:
     _delete_keyed_counter(_keyed_counter_key(scope, subject, "failures"))
 
 
+
+def configured_rate_limit(name: str, default: int, *, maximum: int = 100000) -> int:
+    """Read a bounded positive integer limit from environment configuration."""
+    try:
+        configured = int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        logger.warning("Invalid %s; using the safe default", name)
+        configured = int(default)
+    return max(1, min(int(maximum), configured))
+
+
+def enforce_password_reset_delivery_budget() -> None:
+    """Bound platform-wide password-reset email volume across owner and customer flows."""
+    enforce_keyed_rate_limit(
+        "password-reset-global-delivery-hour",
+        "platform",
+        max_requests=configured_rate_limit("PASSWORD_RESET_GLOBAL_EMAILS_PER_HOUR", 100),
+        window_seconds=3600,
+        detail="Password-reset delivery is temporarily limited. Please try again later.",
+    )
+    enforce_keyed_rate_limit(
+        "password-reset-global-delivery-day",
+        "platform",
+        max_requests=configured_rate_limit("PASSWORD_RESET_GLOBAL_EMAILS_PER_DAY", 500),
+        window_seconds=86400,
+        detail="Password-reset delivery is temporarily limited. Please try again later.",
+    )
+
+
 # Probe once at startup. If DNS/Redis is temporarily unavailable, the first
 # retry will happen after REDIS_RETRY_INTERVAL_SECONDS instead of disabling
 # distributed rate limiting until the next process restart.
