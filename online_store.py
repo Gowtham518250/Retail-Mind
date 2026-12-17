@@ -1084,14 +1084,16 @@ def request_customer_password_reset_otp(
     db.add(challenge)
 
     try:
-        subject, body = EmailNotificationService.send_otp_template(
+        subject, body, html_body = EmailNotificationService.send_otp_template(
             otp,
             "Customer Password Reset",
+            name=getattr(user, "customer_name", None) or "there",
         )
         sent = EmailNotificationService.send_email(
             recipient_email=user.email,
             subject=subject,
             body=body,
+            html_body=html_body,
         )
         if not sent:
             db.rollback()
@@ -3410,9 +3412,10 @@ def request_order_delivery_otp(
             "expires_in": 600,
         }
 
-    subject, body = EmailNotificationService.send_otp_template(
+    subject, body, html_body = EmailNotificationService.send_otp_template(
         otp,
         f"Order #{order.id} Delivery Verification",
+        name="there",
     )
 
     try:
@@ -3420,6 +3423,7 @@ def request_order_delivery_otp(
             recipient_email=customer_email,
             subject=subject,
             body=body,
+            html_body=html_body,
         )
         if not sent:
             db.commit()
