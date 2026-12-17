@@ -357,10 +357,13 @@ def test_outbox_retention_keeps_published_events_until_consumed(monkeypatch):
     from sqlalchemy.orm import sessionmaker
 
     from db import Base
-    from models import DomainEventOutbox
+    from models import DomainEventOutbox, InAppNotification, User
 
     engine = create_engine("sqlite:///:memory:")
-    Base.metadata.create_all(bind=engine, tables=[DomainEventOutbox.__table__])
+    Base.metadata.create_all(
+        bind=engine,
+        tables=[User.__table__, DomainEventOutbox.__table__, InAppNotification.__table__],
+    )
     db = sessionmaker(bind=engine)()
     now = datetime.now(timezone.utc)
     old = now - timedelta(days=60)
