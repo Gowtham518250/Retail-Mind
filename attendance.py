@@ -387,7 +387,7 @@ def update_worker(
     if not worker:
         raise HTTPException(status_code=404, detail="Worker not found")
     
-    update_data = data.dict(exclude_unset=True)
+    update_data = data.dict(exclude_unset=True, exclude_none=True)
     if update_data.get("pin") is not None:
         update_data["pin"] = ensure_unique_worker_pin(
             db, shop_id=user_id, pin=update_data["pin"], exclude_worker_id=worker_id
