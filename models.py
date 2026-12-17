@@ -2058,9 +2058,7 @@ class DomainEventOutbox(Base):
 
     id = Column(BigInteger, primary_key=True, autoincrement=True)
     event_id = Column(String(36), nullable=False, unique=True)
-    shop_id = Column(
-        Integer, ForeignKey("user_details.id", ondelete="CASCADE"), nullable=False
-    )
+    shop_id = Column(Integer, nullable=False)
     event_type = Column(String(80), nullable=False)
     payload = Column(JSON, nullable=False)
     available_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
