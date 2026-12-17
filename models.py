@@ -1261,7 +1261,7 @@ class WorkerOfflineAttributionProof(Base):
     session_id = Column(Integer, nullable=False, index=True)  # Original session id; no FK.
     worker_name = Column(String(100), nullable=False)
     billing_auth_version = Column(Integer, nullable=False)
-    offline_attribution_hash = Column(String(64), nullable=False, unique=True)
+    offline_attribution_hash = Column(String(64), nullable=False)
     expires_at = Column(DateTime, nullable=False, index=True)
     created_at = Column(DateTime, nullable=False, server_default=func.now())
 
