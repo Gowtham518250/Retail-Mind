@@ -402,46 +402,192 @@ Thank you for the payment.
         otp: str,
         purpose: str = "Verification",
         name: str = "there",
+        email: str = "",
+        expiry_minutes: int = 5,
     ) -> tuple:
-        """Generate the branded Retail Mind OTP email (plain text + HTML)."""
+        """Generate a purpose-specific, branded Retail Mind OTP email."""
         from html import escape
 
-        safe_name = escape(str(name or "there").strip())
-        safe_otp = escape(str(otp))
-        normalized_purpose = (purpose or "Verification").strip()
+        raw_name = str(name or "there").strip() or "there"
+        raw_email = str(email or "").strip() or "Not available"
+        try:
+            validity_minutes = max(1, int(expiry_minutes))
+        except (TypeError, ValueError):
+            validity_minutes = 5
 
-        subject = (
-            "Retail Mind - Email Verification"
-            if normalized_purpose.lower() == "verification"
-            else f"Retail Mind - {normalized_purpose}"
+        purpose_key = " ".join(str(purpose or "Verification").strip().lower().replace("_", " ").replace("-", " ").split())
+        is_owner_verification = (
+            "owner" in purpose_key
+            and ("verif" in purpose_key or "identit" in purpose_key)
+        )
+        is_password_reset = "password" in purpose_key and "reset" in purpose_key
+        is_customer_reset = is_password_reset and "customer" in purpose_key
+        is_delivery = "delivery" in purpose_key
+
+        if is_owner_verification:
+            subject = "Retail Mind - Shop Owner Identity Verification"
+            display_purpose = "Shop Owner Identity Verification"
+            heading = "Welcome to Retail Mind!"
+            intro = (
+                "To protect your shop and account, we need to verify your identity "
+                "as the registered shop owner."
+            )
+            code_label = "Your Owner Identity Verification OTP is:"
+            details_heading = "Verification details"
+            instruction = (
+                "Please enter this OTP in Retail Mind to complete your identity verification."
+            )
+            unrequested_notice = (
+                "If you did not initiate this verification, please ignore this email."
+            )
+            email_label = "Account"
+            security_lines = [
+                "Never share your OTP with anyone.",
+                "The Retail Mind team will never ask you to disclose your OTP.",
+                unrequested_notice,
+            ]
+        elif is_password_reset:
+            if is_customer_reset:
+                subject = "Retail Mind - Customer Password Reset"
+                display_purpose = "Customer Password Reset"
+                intro = (
+                    "We received a request to reset the password for your Retail Mind "
+                    "customer account."
+                )
+                code_label = "Your Password Reset Verification Code is:"
+            else:
+                subject = "Retail Mind - Password Reset"
+                display_purpose = "Password Reset"
+                intro = (
+                    "We received a request to reset the password for your Retail Mind account."
+                )
+                code_label = "Your Password Reset Verification Code is:"
+            heading = "Password reset verification"
+            details_heading = "Reset Details"
+            instruction = (
+                "Enter this OTP in Retail Mind to verify your request and create a new password."
+            )
+            unrequested_notice = (
+                "If you did not request a password reset, please ignore this email. "
+                "Your existing password will remain unchanged."
+            )
+            email_label = "Registered Email"
+            security_lines = [
+                "Never share your OTP with anyone.",
+                "Retail Mind will never ask you to disclose your OTP.",
+                unrequested_notice,
+            ]
+        elif is_delivery:
+            subject = f"Retail Mind - {str(purpose or 'Delivery Verification').strip()}"
+            display_purpose = str(purpose or "Delivery Verification").strip()
+            heading = "Order delivery verification"
+            intro = "Use the OTP below to verify delivery of your Retail Mind order."
+            code_label = "Your Delivery Verification OTP is:"
+            details_heading = "Delivery details"
+            instruction = "Enter this OTP in Retail Mind to confirm the order delivery."
+            unrequested_notice = (
+                "If you did not expect this delivery verification, please contact the shop."
+            )
+            email_label = "Registered Email"
+            security_lines = [
+                "Never share your OTP with anyone except the person completing your delivery.",
+                "Retail Mind will never ask you to disclose your OTP for any other purpose.",
+                unrequested_notice,
+            ]
+        else:
+            display_purpose = str(purpose or "Email Verification").strip()
+            subject = (
+                "Retail Mind - Email Verification"
+                if display_purpose.lower() in {"verification", "email verification"}
+                else f"Retail Mind - {display_purpose}"
+            )
+            heading = "Welcome to Retail Mind!"
+            intro = (
+                "Use the OTP below to verify your email address and continue with Retail Mind."
+            )
+            code_label = "Your Email Verification OTP is:"
+            details_heading = "Verification details"
+            instruction = "Enter this OTP in Retail Mind to complete your verification."
+            unrequested_notice = (
+                "If you did not request this verification, please ignore this email."
+            )
+            email_label = "Registered Email"
+            security_lines = [
+                "Never share your OTP with anyone.",
+                "Retail Mind will never ask you to disclose your OTP.",
+                unrequested_notice,
+            ]
+
+        # Keep the plain-text version equivalent to the HTML version for
+        # clients that do not display rich email content.
+        details_text = (
+            f"Purpose: {display_purpose}\n"
+            f"OTP validity: {validity_minutes} minutes\n"
+            f"{email_label}: {raw_email}"
         )
         body = (
-            f"Hello {name or 'there'},\n\n"
-            "Welcome to Retail Mind!\n\n"
-            "Your One-Time Password (OTP) for email verification is:\n\n"
-            f"{otp}\n\n"
-            "This OTP is valid for 5 minutes. Please do not share it with anyone.\n\n"
-            "If you did not request this verification, you can safely ignore this email.\n\n"
-            "Thank you for choosing Retail Mind.\n\n"
-            "Team Retail Mind\n"
+            f"Hello {raw_name},\n\n"
+            f"{heading}\n\n"
+            f"{intro}\n\n"
+            f"{code_label}\n"
+            f"# {otp}\n\n"
+            f"{details_heading}:\n"
+            f"{details_text}\n\n"
+            f"{instruction}\n\n"
+            "Security Notice:\n"
+            + "\n".join(f"- {line}" for line in security_lines)
+            + "\n\nThank you for choosing Retail Mind.\n\n"
+            "Regards,\n"
+            "Retail Mind Security Team\n"
             "Smart Retail Management. Simplified."
         )
+
+        safe_name = escape(raw_name)
+        safe_otp = escape(str(otp))
+        safe_heading = escape(heading)
+        safe_intro = escape(intro)
+        safe_code_label = escape(code_label)
+        safe_details_heading = escape(details_heading)
+        safe_purpose = escape(display_purpose)
+        safe_validity = escape(f"{validity_minutes} minutes")
+        safe_email = escape(raw_email)
+        safe_email_label = escape(email_label)
+        safe_instruction = escape(instruction)
+        safe_security_lines = "".join(
+            f'<li style="margin:0 0 8px;">{escape(line)}</li>'
+            for line in security_lines
+        )
+
         html = f"""<!DOCTYPE html>
 <html lang="en">
-<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{escape(subject)}</title>
+</head>
 <body style="margin:0;padding:32px 16px;background-color:#f3f4f6;font-family:Arial,Helvetica,sans-serif;color:#1f2937;">
   <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="max-width:600px;margin:0 auto;background:#ffffff;border-radius:12px;overflow:hidden;">
     <tr><td style="padding:32px 36px;">
       <p style="margin:0 0 22px;font-size:16px;">Hello {safe_name},</p>
-      <h1 style="margin:0 0 14px;font-size:24px;line-height:1.3;color:#111827;">Welcome to <span style="color:#2563eb;">Retail Mind!</span></h1>
-      <p style="margin:0 0 22px;font-size:15px;line-height:1.7;color:#4b5563;">Your One-Time Password (OTP) for email verification is:</p>
-      <div style="margin:0 0 22px;padding:22px 16px;text-align:center;background:#eff6ff;border:1px solid #dbeafe;border-radius:10px;">
+      <h1 style="margin:0 0 14px;font-size:23px;line-height:1.35;color:#111827;">{safe_heading}</h1>
+      <p style="margin:0 0 22px;font-size:15px;line-height:1.7;color:#4b5563;">{safe_intro}</p>
+      <p style="margin:0 0 12px;font-size:15px;line-height:1.6;color:#374151;font-weight:600;">{safe_code_label}</p>
+      <div style="margin:0 0 24px;padding:22px 16px;text-align:center;background:#eff6ff;border:1px solid #dbeafe;border-radius:10px;">
         <div style="font-size:32px;line-height:1.2;font-weight:700;letter-spacing:8px;color:#1d4ed8;">{safe_otp}</div>
       </div>
-      <p style="margin:0 0 14px;font-size:14px;line-height:1.7;color:#374151;">This OTP is valid for <strong>5 minutes</strong>. Please do not share it with anyone.</p>
-      <p style="margin:0 0 18px;font-size:14px;line-height:1.7;color:#4b5563;">If you did not request this verification, you can safely ignore this email.</p>
-      <p style="margin:0 0 22px;font-size:14px;line-height:1.7;color:#4b5563;">Thank you for choosing Retail Mind.</p>
-      <p style="margin:0;font-size:14px;line-height:1.7;"><strong>Team Retail Mind</strong><br><span style="color:#6b7280;">Smart Retail Management. Simplified.</span></p>
+      <div style="margin:0 0 22px;padding:18px 20px;background:#f9fafb;border:1px solid #e5e7eb;border-radius:8px;">
+        <p style="margin:0 0 12px;font-size:14px;font-weight:700;color:#111827;">{safe_details_heading}:</p>
+        <p style="margin:0 0 8px;font-size:14px;line-height:1.6;color:#374151;"><strong>Purpose:</strong> {safe_purpose}</p>
+        <p style="margin:0 0 8px;font-size:14px;line-height:1.6;color:#374151;"><strong>OTP validity:</strong> {safe_validity}</p>
+        <p style="margin:0;font-size:14px;line-height:1.6;color:#374151;"><strong>{safe_email_label}:</strong> {safe_email}</p>
+      </div>
+      <p style="margin:0 0 20px;font-size:14px;line-height:1.7;color:#4b5563;">{safe_instruction}</p>
+      <div style="margin:0 0 22px;padding:18px 20px;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;">
+        <p style="margin:0 0 10px;font-size:14px;font-weight:700;color:#92400e;">Security Notice:</p>
+        <ul style="margin:0;padding-left:20px;font-size:13px;line-height:1.65;color:#78350f;">{safe_security_lines}</ul>
+      </div>
+      <p style="margin:0 0 20px;font-size:14px;line-height:1.7;color:#4b5563;">Thank you for choosing Retail Mind.</p>
+      <p style="margin:0;font-size:14px;line-height:1.7;color:#374151;">Regards,<br><strong>Retail Mind Security Team</strong><br><span style="color:#6b7280;">Smart Retail Management. Simplified.</span></p>
     </td></tr>
   </table>
 </body>
