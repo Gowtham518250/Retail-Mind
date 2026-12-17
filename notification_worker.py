@@ -22,8 +22,12 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from aws_runtime_config import load_aws_runtime_parameters
+
+load_aws_runtime_parameters()
+
 from db import SessionLocal
-from models import DomainEventOutbox
+from models import DomainEventOutbox, InAppNotification, User
 from notification_service import process_domain_event
 
 
@@ -340,6 +344,155 @@ def _publish_live_notifications(events: list[dict[str, Any]]) -> None:
         publish_realtime_event(event)
 
 
+_FIREBASE_INIT_ATTEMPTED = False
+_FIREBASE_APP = None
+_NEXT_PUSH_DISPATCH_AT = 0.0
+
+
+def _firebase_app():
+    """Initialize Firebase lazily in the worker, never in the HTTP request path."""
+    global _FIREBASE_INIT_ATTEMPTED, _FIREBASE_APP
+    if _FIREBASE_INIT_ATTEMPTED:
+        return _FIREBASE_APP
+
+    _FIREBASE_INIT_ATTEMPTED = True
+    try:
+        import firebase_admin
+        from firebase_admin import credentials
+
+        if firebase_admin._apps:
+            _FIREBASE_APP = firebase_admin.get_app()
+            return _FIREBASE_APP
+
+        credentials_json = (os.getenv("FIREBASE_CREDENTIALS_JSON") or "").strip()
+        credentials_file = (
+            os.getenv("FIREBASE_CREDENTIALS_FILE") or "firebase-adminsdk.json"
+        ).strip()
+
+        if credentials_json:
+            service_account = json.loads(credentials_json)
+            credential = credentials.Certificate(service_account)
+        elif os.path.isfile(credentials_file):
+            credential = credentials.Certificate(credentials_file)
+        else:
+            logger.info("Firebase push is not configured; persistent inbox remains enabled")
+            return None
+
+        _FIREBASE_APP = firebase_admin.initialize_app(credential)
+        logger.info("Firebase notification worker initialized")
+        return _FIREBASE_APP
+    except Exception as error:
+        logger.warning(
+            "Firebase notification initialization failed (error_type=%s)",
+            type(error).__name__,
+        )
+        return None
+
+
+def _dispatch_pending_pushes(*, batch_size: int = 25) -> int:
+    """Deliver pending owner FCM pushes with database-backed retries and leases."""
+    global _NEXT_PUSH_DISPATCH_AT
+    now_monotonic = time.monotonic()
+    if now_monotonic < _NEXT_PUSH_DISPATCH_AT:
+        return 0
+    _NEXT_PUSH_DISPATCH_AT = now_monotonic + _bounded_int(
+        "FCM_DISPATCH_INTERVAL_SECONDS", 5, 1, 60
+    )
+
+    app = _firebase_app()
+    if app is None:
+        return 0
+
+    try:
+        from firebase_admin import messaging
+    except ImportError:
+        return 0
+
+    db: Session = SessionLocal()
+    delivered = 0
+    try:
+        now = datetime.now(timezone.utc)
+        rows = (
+            db.query(InAppNotification, User.fcm_token)
+            .join(User, User.id == InAppNotification.recipient_user_id)
+            .filter(
+                User.is_active.is_(True),
+                User.fcm_token.isnot(None),
+                User.fcm_token != "",
+                InAppNotification.push_sent_at.is_(None),
+                InAppNotification.push_dead_lettered_at.is_(None),
+                InAppNotification.push_next_attempt_at <= now,
+            )
+            .order_by(InAppNotification.id.asc())
+            .with_for_update(of=InAppNotification, skip_locked=True)
+            .limit(max(1, min(100, int(batch_size))))
+            .all()
+        )
+        if not rows:
+            db.commit()
+            return 0
+
+        for notification, token in rows:
+            payload_data = notification.data if isinstance(notification.data, dict) else {}
+            push_data = {
+                "notification_id": str(notification.id),
+                "event_id": str(notification.event_id),
+                "notification_type": str(notification.notification_type),
+                "shop_id": str(notification.shop_id),
+            }
+            for key in ("route", "order_id", "invoice_id", "invoice_number", "product_id"):
+                value = payload_data.get(key)
+                if value is not None and len(key) <= 64:
+                    push_data[key] = str(value)[:500]
+
+            try:
+                messaging.send(
+                    messaging.Message(
+                        notification=messaging.Notification(
+                            title=str(notification.title)[:140],
+                            body=str(notification.body)[:1000],
+                        ),
+                        data=push_data,
+                        token=str(token),
+                        android=messaging.AndroidConfig(
+                            priority="high",
+                            notification=messaging.AndroidNotification(
+                                channel_id="retailmind_events",
+                                tag=f"retailmind-{notification.id}",
+                            ),
+                        ),
+                    ),
+                    app=app,
+                )
+                notification.push_sent_at = datetime.now(timezone.utc)
+                notification.push_last_error = None
+                delivered += 1
+            except Exception as error:
+                notification.push_attempts = int(notification.push_attempts or 0) + 1
+                notification.push_last_error = type(error).__name__[:120]
+                maximum_attempts = _bounded_int("FCM_MAX_ATTEMPTS", 8, 1, 30)
+                if notification.push_attempts >= maximum_attempts:
+                    notification.push_dead_lettered_at = datetime.now(timezone.utc)
+                else:
+                    retry_seconds = min(
+                        3600,
+                        30 * (2 ** min(notification.push_attempts - 1, 7)),
+                    )
+                    notification.push_next_attempt_at = (
+                        datetime.now(timezone.utc) + timedelta(seconds=retry_seconds)
+                    )
+
+        db.commit()
+        if delivered:
+            logger.info("Firebase notification pushes delivered=%s", delivered)
+        return delivered
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
 def _process_message(message) -> None:
     event = json.loads(message.value().decode("utf-8"))
     if not isinstance(event, dict):
@@ -375,6 +528,7 @@ def _process_message(message) -> None:
     # Live WebSocket delivery is best-effort. The durable inbox remains the
     # source of truth if Redis Pub/Sub is unavailable.
     _publish_live_notifications(live_events)
+    _dispatch_pending_pushes()
 
 
 def run_consumer(*, once: bool = False) -> None:
@@ -401,6 +555,7 @@ def run_consumer(*, once: bool = False) -> None:
         while RUNNING:
             message = consumer.poll(1.0)
             if message is None:
+                _dispatch_pending_pushes()
                 if once:
                     return
                 continue
