@@ -32,12 +32,7 @@ def upgrade():
             "domain_event_outbox",
             sa.Column("id", sa.BigInteger(), primary_key=True, autoincrement=True),
             sa.Column("event_id", sa.String(length=36), nullable=False, unique=True),
-            sa.Column(
-                "shop_id",
-                sa.Integer(),
-                sa.ForeignKey("user_details.id", ondelete="CASCADE"),
-                nullable=False,
-            ),
+            sa.Column("shop_id", sa.Integer(), nullable=False),
             sa.Column("event_type", sa.String(length=80), nullable=False),
             sa.Column("payload", sa.JSON(), nullable=False),
             sa.Column(
