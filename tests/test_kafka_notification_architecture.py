@@ -736,7 +736,11 @@ def test_manual_invoice_initial_payment_reaches_notification_projection():
     """The create_invoice payment event must survive the Kafka allowlist."""
     from types import SimpleNamespace
 
-    from invoices_billing import _initial_invoice_payment_sync_event
+    import inspect
+    from invoices_billing import create_invoice, _initial_invoice_payment_sync_event
+
+    # Guard the real manual-invoice route, not only the event helper in isolation.
+    assert "_initial_invoice_payment_sync_event(" in inspect.getsource(create_invoice)
 
     invoice = SimpleNamespace(
         id=92,
