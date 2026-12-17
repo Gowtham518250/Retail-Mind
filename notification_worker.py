@@ -594,7 +594,7 @@ def _dispatch_pending_pushes(*, batch_size: int = 25) -> int:
                         android=messaging.AndroidConfig(
                             priority="high",
                             notification=messaging.AndroidNotification(
-                                channel_id="retailmind_events",
+                                channel_id="high_importance_channel",
                                 tag=f"retailmind-{notification.id}",
                             ),
                         ),
