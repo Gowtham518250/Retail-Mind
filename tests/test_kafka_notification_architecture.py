@@ -199,6 +199,45 @@ def _notification_session():
     return engine, session, owner
 
 
+def test_notification_consumer_rejects_unsupported_event_versions():
+    from datetime import datetime, timezone
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from db import Base
+    from models import InAppNotification, User
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(
+        bind=engine,
+        tables=[User.__table__, InAppNotification.__table__],
+    )
+    db = sessionmaker(bind=engine)()
+    owner = User(
+        user_name="version-test-owner",
+        email="version-test-owner@example.com",
+        password="hashed",
+        user_type="OWNER",
+        is_active=True,
+    )
+    db.add(owner)
+    db.commit()
+    db.refresh(owner)
+    try:
+        with pytest.raises(ValueError, match="Unsupported Kafka notification event version"):
+            process_domain_event(db, {
+                "event_id": "future-event",
+                "event_type": "order.created",
+                "shop_id": owner.id,
+                "version": 2,
+                "data": {"order_id": 5},
+            })
+    finally:
+        db.close()
+        engine.dispose()
+
+
 def test_notification_consumer_is_idempotent_and_shop_scoped():
     from models import InAppNotification
 
