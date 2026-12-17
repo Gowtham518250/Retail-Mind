@@ -5,7 +5,7 @@ Check-in/Check-out, Attendance tracking, Leave management, Attendance analytics
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
-from sqlalchemy import and_, func, desc
+from sqlalchemy import and_, func, desc, or_
 from sqlalchemy.exc import IntegrityError
 from worker_pins import ensure_unique_worker_pin
 from pydantic import BaseModel, Field
@@ -17,7 +17,7 @@ import uuid
 import logging
 from db import sessionLocal, get_db
 from security import get_current_user as check_current_user, owner_only
-from models import Attendance, AttendanceStatus, LeaveRequest, User, Worker
+from models import Attendance, AttendanceStatus, LeaveRequest, User, Worker, WorkerIdentityArchive
 from durable_sync import append_sync_event
 from realtime import publish_realtime_event
 
@@ -1046,15 +1046,23 @@ def get_employee_attendance(
 ):
     """Get attendance records for an employee"""
     worker = db.query(Worker).filter(Worker.id == employee_id).first()
+    archived_worker = None
     if worker:
         if worker.shopkeeper_id != current_user_id:
             raise HTTPException(status_code=403, detail="You can only view your own workers' attendance")
     else:
-        if employee_id != current_user_id:
-            raise HTTPException(status_code=403, detail="You can only view your own attendance")
-    
-    if worker:
-        query = db.query(Attendance).filter(Attendance.worker_id == worker.id)
+        archived_worker = db.query(WorkerIdentityArchive).filter(
+            WorkerIdentityArchive.worker_id == employee_id,
+            WorkerIdentityArchive.shop_id == current_user_id,
+        ).first()
+        if archived_worker is None and employee_id != current_user_id:
+            raise HTTPException(status_code=404, detail="Employee not found")
+
+    if worker or archived_worker:
+        query = db.query(Attendance).filter(
+            Attendance.employee_id == current_user_id,
+            or_(Attendance.worker_id == employee_id, Attendance.worker_id_snapshot == employee_id),
+        )
     else:
         query = db.query(Attendance).filter(Attendance.employee_id == employee_id)
     
@@ -1086,7 +1094,7 @@ def get_employee_attendance(
         records_out.append({
             "id": r.id,
             "employee_id": r.employee_id,
-            "worker_id": r.worker_id,
+            "worker_id": r.worker_id or r.worker_id_snapshot,
             "attendance_date": str(r.attendance_date),
             "check_in_time": _serialize_attendance_time(r.check_in_time),
             "check_out_time": _serialize_attendance_time(r.check_out_time),
@@ -1116,13 +1124,19 @@ def get_attendance_by_date(
 
     if employee_id is not None:
         worker = db.query(Worker).filter(Worker.id == employee_id).first()
+        archived_worker = db.query(WorkerIdentityArchive).filter(
+            WorkerIdentityArchive.worker_id == employee_id,
+            WorkerIdentityArchive.shop_id == current_user_id,
+        ).first() if worker is None else None
         if worker is not None:
             if worker.shopkeeper_id != current_user_id:
                 raise HTTPException(status_code=403, detail="You can only view your own workers' attendance")
-            query = query.filter(Attendance.worker_id == worker.id)
+            query = query.filter(or_(Attendance.worker_id == worker.id, Attendance.worker_id_snapshot == worker.id))
+        elif archived_worker is not None:
+            query = query.filter(Attendance.employee_id == current_user_id, Attendance.worker_id_snapshot == employee_id)
         else:
             if employee_id != current_user_id:
-                raise HTTPException(status_code=403, detail="You can only view your own attendance")
+                raise HTTPException(status_code=404, detail="Employee not found")
             query = query.filter(Attendance.employee_id == current_user_id)
     else:
         query = query.filter(Attendance.employee_id == current_user_id)
@@ -1236,14 +1250,18 @@ def get_leave_requests(
 
     if employee_id is not None:
         worker = db.query(Worker).filter(Worker.id == employee_id).first()
+        archived_worker = db.query(WorkerIdentityArchive).filter(
+            WorkerIdentityArchive.worker_id == employee_id,
+            WorkerIdentityArchive.shop_id == current_user_id,
+        ).first() if worker is None else None
         if worker and worker.shopkeeper_id != current_user_id:
             raise HTTPException(status_code=403, detail="You can only view your own workers' leave requests")
-        if not worker and employee_id != current_user_id:
-            raise HTTPException(status_code=403, detail="Employee not found")
-        # A worker id filters on the stored worker; the owner's own id means
-        # "leave requested for the owner" (no worker attached).
+        if not worker and not archived_worker and employee_id != current_user_id:
+            raise HTTPException(status_code=404, detail="Employee not found")
         if worker:
-            query = query.filter(LeaveRequest.worker_id == worker.id)
+            query = query.filter(or_(LeaveRequest.worker_id == worker.id, LeaveRequest.worker_id_snapshot == worker.id))
+        elif archived_worker:
+            query = query.filter(LeaveRequest.worker_id_snapshot == employee_id)
         else:
             query = query.filter(LeaveRequest.worker_id.is_(None))
 
@@ -1364,16 +1382,16 @@ def _attendance_analytics_records(
     )
     if include_all_workers:
         if worker_id is not None:
-            legacy_query = legacy_query.filter(Attendance.worker_id == worker_id)
+            legacy_query = legacy_query.filter(or_(Attendance.worker_id == worker_id, Attendance.worker_id_snapshot == worker_id))
     elif worker_id is None:
         legacy_query = legacy_query.filter(Attendance.worker_id.is_(None))
     else:
-        legacy_query = legacy_query.filter(Attendance.worker_id == worker_id)
+        legacy_query = legacy_query.filter(or_(Attendance.worker_id == worker_id, Attendance.worker_id_snapshot == worker_id))
 
     for legacy in legacy_query.all():
         key = (
             int(legacy.employee_id),
-            int(legacy.worker_id) if legacy.worker_id is not None else None,
+            int(legacy.worker_id_snapshot or legacy.worker_id) if (legacy.worker_id_snapshot is not None or legacy.worker_id is not None) else None,
             legacy.attendance_date,
         )
         sessions, total_hours = _session_breakdown(legacy)
@@ -1524,13 +1542,19 @@ def get_employee_analytics(
 ):
     """Get analytics for a worker belonging to the authenticated shopkeeper, or the shopkeeper."""
     worker = db.query(Worker).filter(Worker.id == employee_id).first()
+    archived_worker = db.query(WorkerIdentityArchive).filter(
+        WorkerIdentityArchive.worker_id == employee_id,
+        WorkerIdentityArchive.shop_id == current_user_id,
+    ).first() if worker is None else None
     if worker:
         if worker.shopkeeper_id != current_user_id:
             raise HTTPException(status_code=403, detail="You can only view your own workers' analytics")
         selected_worker_id = worker.id
+    elif archived_worker:
+        selected_worker_id = archived_worker.worker_id
     else:
         if employee_id != current_user_id:
-            raise HTTPException(status_code=403, detail="You can only view your own attendance analytics")
+            raise HTTPException(status_code=404, detail="Employee not found")
         selected_worker_id = None
 
     days = max(1, min(days, 366))
