@@ -81,7 +81,7 @@ In AWS runtimes the worker rejects unencrypted Kafka transport. Configure `SSL` 
 
 1. Apply the schema migration: `alembic upgrade head` (revision `079_kafka_notifications`).
 2. Configure the secured Kafka broker connection and create both topics.
-3. Run two independent long-lived worker processes, separate from the Gunicorn/FastAPI web process:
+3. Run three independent long-lived worker processes, separate from the Gunicorn/FastAPI web process:
    - `python notification_worker.py relay`
    - `python notification_worker.py consume`
    - `python notification_worker.py push`
