@@ -599,8 +599,43 @@ def _dispatch_pending_pushes(*, batch_size: int = 25) -> int:
         db.close()
 
 
+def _mark_outbox_dead_lettered(message) -> None:
+    """Mark a matching outbox row failed after its poison event reached the DLQ."""
+    raw = message.value()
+    if not raw:
+        return
+    try:
+        event = json.loads(raw.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError, AttributeError):
+        return
+    if not isinstance(event, dict):
+        return
+
+    event_id = str(event.get("event_id") or "").strip()
+    if not event_id:
+        return
+
+    db: Session = SessionLocal()
+    try:
+        row = db.query(DomainEventOutbox).filter(
+            DomainEventOutbox.event_id == event_id
+        ).with_for_update().first()
+        if row is not None and row.dead_lettered_at is None:
+            row.dead_lettered_at = datetime.now(timezone.utc)
+            row.last_error = "InvalidNotificationEvent"
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
 def _process_message(message) -> None:
-    event = json.loads(message.value().decode("utf-8"))
+    raw_value = message.value()
+    if not raw_value:
+        raise ValueError("Kafka notification event is missing a message body.")
+    event = json.loads(raw_value.decode("utf-8"))
     if not isinstance(event, dict):
         raise ValueError("Kafka notification event payload must be a JSON object.")
 
@@ -703,6 +738,7 @@ def run_consumer(*, once: bool = False) -> None:
                         "error_type": "InvalidNotificationEvent",
                         "failed_at": datetime.now(timezone.utc).isoformat(),
                     })
+                    _mark_outbox_dead_lettered(message)
                     consumer.commit(message=message, asynchronous=False)
                     logger.error(
                         "Invalid Kafka notification event moved to DLQ partition=%s offset=%s",
