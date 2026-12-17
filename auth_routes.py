@@ -277,7 +277,7 @@ def _delete_pending_otps(db: Session, user_id: int, purpose: str) -> int:
     ).delete(synchronize_session=False)
 
 
-def _store_db_otp(db: Session, user_id: int, otp: str, purpose: str, minutes: int = 10) -> None:
+def _store_db_otp(db: Session, user_id: int, otp: str, purpose: str, minutes: int = 5) -> None:
     _expire_pending_otps(db, user_id, purpose)
     db.add(
         PasswordReset(
@@ -366,7 +366,7 @@ def send_otp(
         email=normalized_email,
         purpose=purpose,
         otp_hash=_hash_otp(otp_code, purpose=purpose),
-        expires_at=now + timedelta(minutes=10),
+        expires_at=now + timedelta(minutes=5),
         attempts=0,
     )
     db.add(challenge)
