@@ -81,7 +81,7 @@ The relay also supports bounded operational tuning through `KAFKA_OUTBOX_BATCH_S
 4. Configure the host/container supervisor to restart each worker on failure and collect its logs.
 5. Verify that the outbox relay advances `published_at`, the consumer group has no growing lag, and notifications appear in `GET /api/notifications`.
 
-You may run multiple relay instances because rows are claimed with `SKIP LOCKED`. Run consumer instances with the same consumer-group ID so Kafka distributes partitions across them. Ensure the database and broker network paths are reachable from the worker hosts.
+Multiple relay instances may run concurrently: each claim selects only the oldest pending event per shop, while `SKIP LOCKED` lets different shops progress in parallel without reordering one shop's Kafka stream. Run consumer instances with the same consumer-group ID so Kafka distributes partitions across them. Ensure the database and broker network paths are reachable from the worker hosts.
 
 ## Failure handling and operations
 
