@@ -225,7 +225,7 @@ def _publish_json(producer, topic: str, key: str, payload: dict[str, Any]) -> No
 
 
 def _retry_delay(attempts: int) -> int:
-    return min(3600, max(5, 5 * (2 ** min(max(attempts - 1, 0), 9))))
+    return min(3600, max(5, 5 * (2 ** min(max(attempts - 1, 0), 10))))
 
 
 def relay_once(producer, *, batch_size: int = 25) -> tuple[int, int, int]:
