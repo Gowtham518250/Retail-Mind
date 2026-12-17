@@ -773,7 +773,7 @@ class InAppNotification(Base):
 
     __tablename__ = "in_app_notifications"
 
-    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    id = Column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
     recipient_user_id = Column(
         Integer, ForeignKey("user_details.id", ondelete="CASCADE"), nullable=False
     )
@@ -2056,7 +2056,7 @@ class DomainEventOutbox(Base):
 
     __tablename__ = "domain_event_outbox"
 
-    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    id = Column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
     event_id = Column(String(36), nullable=False, unique=True)
     shop_id = Column(Integer, nullable=False)
     event_type = Column(String(80), nullable=False)
