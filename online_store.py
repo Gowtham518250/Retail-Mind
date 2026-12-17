@@ -40,6 +40,7 @@ from rate_limiter import (
     check_keyed_failure_limit,
     record_keyed_failure,
     clear_keyed_failures,
+    enforce_password_reset_delivery_budget,
 )
 from models import (
     User,
@@ -1055,6 +1056,13 @@ def request_customer_password_reset_otp(
     if recent_otp_count >= 3:
         return generic_response
 
+    try:
+        enforce_password_reset_delivery_budget()
+    except HTTPException as exc:
+        if exc.status_code == 429:
+            return generic_response
+        raise
+
     existing = db.query(CustomerPasswordResetOtp).filter(
         CustomerPasswordResetOtp.customer_id == user.id,
         CustomerPasswordResetOtp.used == False,
@@ -1191,10 +1199,18 @@ def verify_customer_password_reset_otp(
 @router.post("/customer/reset-password")
 def reset_customer_password(
     data: CustomerResetPassword,
+    http_request: Request,
     db: Session = Depends(get_db),
     _rl: None = Depends(check_rate_limit),
 ):
     """Consume the verified OTP reset token and set the customer password."""
+    enforce_keyed_rate_limit(
+        "customer-password-reset-verify-ip",
+        get_client_ip(http_request),
+        max_requests=20,
+        window_seconds=900,
+        detail="Too many password-reset requests from this network. Please try again later.",
+    )
     token_hash = _customer_reset_token_hash(data.reset_token)
 
     challenge = db.query(CustomerPasswordResetOtp).filter(
