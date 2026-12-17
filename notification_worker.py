@@ -742,7 +742,25 @@ def _process_message(message) -> None:
     # Live WebSocket delivery is best-effort. The durable inbox remains the
     # source of truth if Redis Pub/Sub is unavailable.
     _publish_live_notifications(live_events)
-    _dispatch_pending_pushes()
+
+
+def run_push_dispatcher(*, once: bool = False) -> None:
+    """Run Firebase delivery independently from Kafka consumer polling."""
+    interval = _bounded_int("FCM_DISPATCH_INTERVAL_SECONDS", 5, 1, 60)
+    logger.info("Firebase notification push worker started")
+    while RUNNING:
+        try:
+            delivered = _dispatch_pending_pushes()
+            if delivered:
+                logger.info("Firebase notification push batch delivered=%s", delivered)
+        except Exception as error:
+            logger.exception(
+                "Firebase notification push batch failed (error_type=%s)",
+                type(error).__name__,
+            )
+        if once:
+            return
+        time.sleep(interval)
 
 
 def run_consumer(*, once: bool = False) -> None:
@@ -769,7 +787,6 @@ def run_consumer(*, once: bool = False) -> None:
         while RUNNING:
             message = consumer.poll(1.0)
             if message is None:
-                _dispatch_pending_pushes()
                 if once:
                     return
                 continue
@@ -851,15 +868,17 @@ def run_consumer(*, once: bool = False) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Retail Mind Kafka notification worker")
-    parser.add_argument("mode", choices=("relay", "consume"))
+    parser.add_argument("mode", choices=("relay", "consume", "push"))
     parser.add_argument("--once", action="store_true", help="Process one batch/message and exit.")
     args = parser.parse_args()
 
     try:
         if args.mode == "relay":
             run_relay(once=args.once)
-        else:
+        elif args.mode == "consume":
             run_consumer(once=args.once)
+        else:
+            run_push_dispatcher(once=args.once)
     except KeyboardInterrupt:
         return 0
     except Exception as error:
