@@ -291,7 +291,10 @@ def _recognized_invoice_query(db: Session, shop_id: int, start_utc, end_utc):
 
 def _worker_sales_summary(db: Session, shop_id: int, worker_id: int, start_utc, end_utc) -> dict:
     invoices = _recognized_invoice_query(db, shop_id, start_utc, end_utc).filter(
-        Invoice.sold_by_worker_id == worker_id,
+        or_(
+            Invoice.sold_by_worker_id == worker_id,
+            Invoice.sold_by_worker_id_snapshot == worker_id,
+        ),
         Invoice.seller_attribution_source == "AUTHENTICATED_WORKER",
     )
     bill_count, total_sales = invoices.with_entities(
@@ -733,36 +736,56 @@ def get_staff_sales_leaderboard(
     current_user: dict = Depends(owner_only),
     db: Session = Depends(get_db),
 ):
-    """Owner-only ranking; only backend-authenticated worker attribution is ranked."""
+    """Owner-only sales ranking that retains deleted workers through snapshots."""
     shop_id = int(current_user["user_id"])
     _start_date, _end_date, start_utc, end_utc = _performance_range(days, start_date, end_date)
 
+    seller_worker_key = func.coalesce(
+        Invoice.sold_by_worker_id_snapshot,
+        Invoice.sold_by_worker_id,
+    )
     verified_worker_join = and_(
-        Worker.id == Invoice.sold_by_worker_id,
+        Worker.id == seller_worker_key,
         Worker.shopkeeper_id == shop_id,
         Invoice.seller_attribution_source == "AUTHENTICATED_WORKER",
     )
-    invoice_rows = (
+    archived_worker_join = and_(
+        WorkerIdentityArchive.worker_id == seller_worker_key,
+        WorkerIdentityArchive.shop_id == shop_id,
+        Invoice.seller_attribution_source == "AUTHENTICATED_WORKER",
+    )
+    seller_name = func.coalesce(
+        Worker.name,
+        WorkerIdentityArchive.worker_name,
+        Invoice.sold_by_worker_name_snapshot,
+    )
+    seller_position = func.coalesce(Worker.position, WorkerIdentityArchive.position)
+
+    base_query = (
         _recognized_invoice_query(db, shop_id, start_utc, end_utc)
         .outerjoin(Worker, verified_worker_join)
-        .with_entities(
-            Worker.id,
-            Worker.name,
-            Worker.position,
+        .outerjoin(WorkerIdentityArchive, archived_worker_join)
+    )
+    invoice_rows = (
+        base_query.with_entities(
+            seller_worker_key,
+            seller_name,
+            seller_position,
             func.count(Invoice.id),
             func.coalesce(func.sum(Invoice.total_amount), 0),
         )
-        .group_by(Worker.id, Worker.name, Worker.position)
+        .group_by(seller_worker_key, seller_name, seller_position)
         .all()
     )
     units_rows = (
         db.query(
-            Worker.id,
+            seller_worker_key,
             func.coalesce(func.sum(InvoiceLineItem.quantity), 0),
             func.count(distinct(InvoiceLineItem.product_id)),
         )
         .join(Invoice, Invoice.id == InvoiceLineItem.invoice_id)
         .outerjoin(Worker, verified_worker_join)
+        .outerjoin(WorkerIdentityArchive, archived_worker_join)
         .filter(
             Invoice.user_id == shop_id,
             Invoice.created_at >= start_utc,
@@ -770,7 +793,7 @@ def get_staff_sales_leaderboard(
             Invoice.status.notin_([InvoiceStatus.CANCELLED, InvoiceStatus.DRAFT]),
             *recognized_invoice_filters(),
         )
-        .group_by(Worker.id)
+        .group_by(seller_worker_key)
         .all()
     )
     units_by_worker = {
@@ -803,7 +826,7 @@ def get_staff_sales_leaderboard(
 
     return {
         "period": {"start": _start_date.isoformat(), "end": _end_date.isoformat()},
-        "ranking_basis": "authenticated worker invoice value after discounts; cancelled, draft and legacy self-attributed invoices are not ranked",
+        "ranking_basis": "authenticated worker invoice value after discounts; cancelled, draft and unverified legacy invoices are excluded",
         "leaderboard": leaderboard,
         "unattributed": unattributed or {
             "worker_id": None,
