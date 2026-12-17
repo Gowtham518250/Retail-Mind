@@ -55,7 +55,6 @@ _KAFKA_EVENT_ALLOWED_FIELDS = {
     "invoice_number",
     "paid_amount",
     "product_id",
-    "product_name",
     "current_stock",
     "new_stock",
     "min_stock",
@@ -88,7 +87,7 @@ def _safe_kafka_event_data(event: Dict[str, Any]) -> Dict[str, Any]:
                 key: value
                 for key, value in item.items()
                 if key in {
-                    "product_id", "product_name", "current_stock", "new_stock",
+                    "product_id", "current_stock", "new_stock",
                     "min_stock", "quantity",
                 }
                 and isinstance(value, (str, int, float, bool, type(None)))
