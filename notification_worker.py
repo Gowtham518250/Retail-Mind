@@ -691,7 +691,8 @@ def _process_message(message) -> None:
         # Capture scalar data before commit/close expires ORM instances.
         for row in notifications:
             live_events.append({
-                "event_id": row.event_id,
+                "event_id": f"notification:{int(row.id)}",
+                "source_event_id": row.event_id,
                 "type": "notification.created",
                 "shop_id": int(row.shop_id),
                 "notification_id": int(row.id),
