@@ -33,6 +33,8 @@ The owner inbox API is:
 
 All routes are owner-authenticated and query by the authenticated owner ID.
 
+Owners register the device token through the existing authenticated `POST /auth/fcm-token` endpoint (`{"fcm_token":"..."}`). The worker sends only to the registered owner token; a device without a registered token still receives the durable inbox notification when it next loads the app.
+
 The worker sends Firebase Cloud Messaging pushes to the owner's registered `User.fcm_token` when Firebase service credentials are configured. Push data includes `notification_id`, `event_id`, `notification_type`, `shop_id`, and a safe route/subject reference. Flutter should use `notification_id` as a client-side dedupe key and fetch the full item from the authenticated inbox API.
 
 ## Kafka topics
@@ -62,6 +64,8 @@ Set these values in the worker environment. On AWS Elastic Beanstalk, the values
 | `KAFKA_NOTIFICATION_DLQ_TOPIC` | Default: `retailmind.domain-events.dlq.v1` |
 | `KAFKA_NOTIFICATION_CONSUMER_GROUP` | Default: `retail-mind-notifications-v1` |
 | `FIREBASE_CREDENTIALS_JSON` | Optional Firebase service account JSON for the worker; alternatively mount `FIREBASE_CREDENTIALS_FILE` (default `firebase-adminsdk.json`) |
+| `FCM_MAX_ATTEMPTS` | Default: `8`; push retry limit before marking push delivery terminal |
+| `FCM_DISPATCH_INTERVAL_SECONDS` | Default: `5`; maximum polling frequency for pending push deliveries |
 
 Use a secret manager for credentials; never commit them to the repository or put them in application logs. The current adapter supports PLAIN and SCRAM SASL authentication. AWS MSK IAM/OAUTHBEARER authentication is not implemented by this change.
 
