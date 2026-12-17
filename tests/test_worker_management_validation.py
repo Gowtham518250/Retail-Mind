@@ -6,6 +6,8 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 
 from attendance import WorkerCreate, WorkerUpdate, get_workers, delete_worker
+from worker_deletion import hard_delete_worker
+from models import Attendance, Invoice, LeaveRequest, WorkerIdentityArchive, WorkerOfflineAttributionProof
 from models import Worker
 from worker_pins import ensure_unique_worker_pin
 
@@ -78,11 +80,29 @@ def test_active_worker_list_hides_removed_records():
     assert 'func.lower(func.coalesce(Worker.status, "active")) == "active"' in source
 
 
-def test_delete_worker_revokes_access_and_preserves_historical_rows():
-    source = getsource(delete_worker)
-    assert 'worker.status = "inactive"' in source
-    assert "worker.pin = None" in source
-    assert "worker.billing_pin_hash = None" in source
-    assert "billing_auth_version" in source
-    assert "WorkerBillingSession" in source
-    assert "db.delete(worker)" not in source
+def test_delete_worker_uses_physical_delete_service():
+    route_source = getsource(delete_worker)
+    service_source = getsource(hard_delete_worker)
+    assert "hard_delete_worker" in route_source
+    assert "db.delete(worker)" in service_source
+    assert "WorkerIdentityArchive" in service_source
+    assert "sold_by_worker_id_snapshot" in service_source
+    assert "sold_by_worker_name_snapshot" in service_source
+    assert "worker_id_snapshot" in service_source
+    assert "WorkerOfflineAttributionProof" in service_source
+    assert "offline_attribution_expires_at > now" in service_source
+
+
+def test_worker_history_snapshots_are_not_foreign_keys():
+    assert Attendance.__table__.c.worker_id_snapshot.foreign_keys == set()
+    assert LeaveRequest.__table__.c.worker_id_snapshot.foreign_keys == set()
+    assert Invoice.__table__.c.sold_by_worker_id_snapshot.foreign_keys == set()
+    assert WorkerIdentityArchive.__table__.c.worker_id.foreign_keys == set()
+    assert WorkerOfflineAttributionProof.__table__.c.worker_id.foreign_keys == set()
+
+
+def test_worker_attendance_pin_is_unique_for_each_shop():
+    indexes = {index.name: index for index in Worker.__table__.indexes}
+    index = indexes["uq_workers_shopkeeper_pin"]
+    assert index.unique is True
+    assert [column.name for column in index.columns] == ["shopkeeper_id", "pin"]
