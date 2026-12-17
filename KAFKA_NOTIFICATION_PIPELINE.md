@@ -11,7 +11,7 @@ Retail Mind uses a transactional outbox rather than producing to Kafka from an H
 4. A consumer group reads the domain-event topic, projects supported events into `InAppNotification` rows, commits PostgreSQL, and only then commits the Kafka offset.
    The same database transaction marks the matching outbox row `consumed_at`; a broker publish acknowledgement alone never makes the event eligible for outbox cleanup.
 5. After persistence, the consumer best-effort publishes `notification.created` over the existing Redis/WebSocket channel. The authenticated REST inbox is the durable source of truth if Redis is unavailable.
-6. The consumer also dispatches FCM push notifications from the persisted inbox. Push delivery state, retry attempts, next retry time, and terminal failure are stored on each notification; an FCM failure never deletes the in-app notification.
+6. A separate push worker dispatches FCM notifications from the persisted inbox. Push delivery state, retry attempts, next retry time, and terminal failure are stored on each notification; an FCM failure never deletes the in-app notification. The Kafka consumer never waits on Firebase.
 
 This is **at-least-once delivery**, not an exactly-once claim. Kafka messages carry a stable `event_id`; notification writes use a unique `dedupe_key`, so consumer replays do not create duplicate inbox entries.
 
@@ -84,16 +84,18 @@ In AWS runtimes the worker rejects unencrypted Kafka transport. Configure `SSL` 
 3. Run two independent long-lived worker processes, separate from the Gunicorn/FastAPI web process:
    - `python notification_worker.py relay`
    - `python notification_worker.py consume`
+   - `python notification_worker.py push`
 4. Configure the host/container supervisor to restart each worker on failure and collect its logs.
 5. Verify that the outbox relay advances `published_at`, the consumer group has no growing lag, and notifications appear in `GET /api/notifications`.
 
-Multiple relay instances may run concurrently: each claim selects only the oldest pending event per shop, while `SKIP LOCKED` lets different shops progress in parallel without reordering one shop's Kafka stream. Run consumer instances with the same consumer-group ID so Kafka distributes partitions across them. Ensure the database and broker network paths are reachable from the worker hosts.
+Multiple relay instances may run concurrently: each claim selects only the oldest pending event per shop, while `SKIP LOCKED` lets different shops progress in parallel without reordering one shop's Kafka stream. Run consumer instances with the same consumer-group ID so Kafka distributes partitions across them. Run multiple push workers if needed; notification rows are claimed with `SKIP LOCKED`. Ensure the database, broker and Firebase network paths are reachable from the appropriate worker hosts.
 
 ## Failure handling and operations
 
 - Kafka unavailable: business transactions still commit; outbox rows remain pending and are retried with exponential backoff.
 - Outbox delivery exceeds configured attempts: the relay sends the envelope to the DLQ and marks it dead-lettered only after DLQ broker acknowledgement.
 - Consumer/database failure: the Kafka offset is not committed; the message is sought back for retry.
+- Firebase slowness: push delivery runs in its own process and cannot hold the Kafka consumer poll loop or delay business-event offset commits.
 - Duplicate delivery: the notification unique dedupe key prevents duplicate in-app records.
 - Outbox retention: published events remain in PostgreSQL until the consumer acknowledges its DB transaction; consumed rows are pruned after 30 days by default. Dead-lettered rows are retained for 30 days. Read inbox notifications older than 365 days are pruned in small batches; unread notifications are never automatically deleted.
 - Redis unavailable: notification rows remain available through REST; only live WebSocket fanout is missed.
