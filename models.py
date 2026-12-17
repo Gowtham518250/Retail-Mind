@@ -798,6 +798,7 @@ class InAppNotification(Base):
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
     __table_args__ = (
+        Index("ix_in_app_notifications_push_pending", "push_sent_at", "push_dead_lettered_at", "push_next_attempt_at", "id"),
         Index("ix_in_app_notifications_recipient_created", "recipient_user_id", "id"),
         Index("ix_in_app_notifications_shop_unread", "shop_id", "read_at", "id"),
         Index("ix_in_app_notifications_subject_active", "shop_id", "subject_type", "subject_id", "is_resolved"),
