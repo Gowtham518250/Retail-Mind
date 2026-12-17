@@ -291,6 +291,7 @@ def _publish_outbox_batch(
                 topic,
                 key=str(row.shop_id),
                 value=value,
+                headers=[("event_id", row.event_id.encode("utf-8"))],
                 on_delivery=callback,
             )
         except BufferError:
@@ -302,6 +303,7 @@ def _publish_outbox_batch(
                     topic,
                     key=str(row.shop_id),
                     value=value,
+                    headers=[("event_id", row.event_id.encode("utf-8"))],
                     on_delivery=callback,
                 )
             except Exception as second_error:
@@ -642,19 +644,37 @@ def _mark_outbox_consumed(db: Session, event_id: str) -> bool:
     return True
 
 
+def _message_event_id(message) -> str:
+    """Read the stable event ID from JSON or the Kafka header on malformed JSON."""
+    raw = message.value()
+    if raw:
+        try:
+            event = json.loads(raw.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError, AttributeError):
+            event = None
+        if isinstance(event, dict):
+            event_id = str(event.get("event_id") or "").strip()
+            if event_id and len(event_id) <= 36:
+                return event_id
+
+    # The outbox relay attaches this header before serialization is consumed.
+    # It lets poison JSON be DLQ'd without accidentally dead-lettering another
+    # pending event that happens to share the same shop key.
+    try:
+        for key, value in (message.headers() or []):
+            if key == "event_id" and value:
+                event_id = value.decode("utf-8") if isinstance(value, bytes) else str(value)
+                event_id = event_id.strip()
+                if event_id and len(event_id) <= 36:
+                    return event_id
+    except Exception:
+        return ""
+    return ""
+
+
 def _mark_outbox_dead_lettered(message) -> None:
     """Mark a matching outbox row failed after its poison event reached the DLQ."""
-    raw = message.value()
-    if not raw:
-        return
-    try:
-        event = json.loads(raw.decode("utf-8"))
-    except (json.JSONDecodeError, UnicodeDecodeError, AttributeError):
-        return
-    if not isinstance(event, dict):
-        return
-
-    event_id = str(event.get("event_id") or "").strip()
+    event_id = _message_event_id(message)
     if not event_id:
         return
 
