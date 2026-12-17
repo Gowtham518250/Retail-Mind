@@ -1,0 +1,440 @@
+"""Dedicated Kafka relay and notification-consumer process for Retail Mind.
+
+Run as separate long-lived worker processes:
+  python notification_worker.py relay
+  python notification_worker.py consume
+
+The API process only writes the transactional outbox. Kafka is never called in
+the request transaction, so broker downtime cannot break checkout or billing.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import signal
+import socket
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from sqlalchemy.orm import Session
+
+from db import SessionLocal
+from models import DomainEventOutbox, InAppNotification
+from notification_service import process_domain_event
+
+
+logging.basicConfig(
+    level=os.getenv("KAFKA_WORKER_LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+)
+logger = logging.getLogger("retail_mind.kafka_notifications")
+
+RUNNING = True
+
+
+def _stop(_signal_number, _frame):
+    global RUNNING
+    RUNNING = False
+
+
+signal.signal(signal.SIGTERM, _stop)
+signal.signal(signal.SIGINT, _stop)
+
+
+def _bounded_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    try:
+        value = int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        logger.warning("Invalid %s; using the default value", name)
+        value = default
+    return max(minimum, min(maximum, value))
+
+
+def _kafka_config(*, consumer_group: str | None = None) -> dict[str, Any]:
+    bootstrap_servers = (os.getenv("KAFKA_BOOTSTRAP_SERVERS") or "").strip()
+    if not bootstrap_servers:
+        raise RuntimeError("KAFKA_BOOTSTRAP_SERVERS must be configured for the Kafka worker.")
+
+    username = (os.getenv("KAFKA_SASL_USERNAME") or "").strip()
+    password = (os.getenv("KAFKA_SASL_PASSWORD") or "").strip()
+    default_protocol = "SASL_SSL" if username or password else "PLAINTEXT"
+    security_protocol = (
+        os.getenv("KAFKA_SECURITY_PROTOCOL", default_protocol).strip().upper()
+    )
+
+    if security_protocol not in {"PLAINTEXT", "SSL", "SASL_PLAINTEXT", "SASL_SSL"}:
+        raise RuntimeError("KAFKA_SECURITY_PROTOCOL is not supported.")
+
+    config: dict[str, Any] = {
+        "bootstrap.servers": bootstrap_servers,
+        "client.id": f"retail-mind-{socket.gethostname()}",
+        "security.protocol": security_protocol,
+        "socket.timeout.ms": 30000,
+        "request.timeout.ms": 30000,
+    }
+
+    if security_protocol.startswith("SASL_"):
+        mechanism = (os.getenv("KAFKA_SASL_MECHANISM") or "PLAIN").strip().upper()
+        if mechanism not in {"PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512"}:
+            raise RuntimeError(
+                "KAFKA_SASL_MECHANISM must be PLAIN, SCRAM-SHA-256, or SCRAM-SHA-512."
+            )
+        if not username or not password:
+            raise RuntimeError("Kafka SASL username and password are both required.")
+        config.update({
+            "sasl.mechanism": mechanism,
+            "sasl.username": username,
+            "sasl.password": password,
+        })
+
+    ca_location = (os.getenv("KAFKA_CA_LOCATION") or "").strip()
+    if ca_location:
+        config["ssl.ca.location"] = ca_location
+
+    if consumer_group:
+        config.update({
+            "group.id": consumer_group,
+            "enable.auto.commit": False,
+            "enable.auto.offset.store": False,
+            "auto.offset.reset": os.getenv("KAFKA_AUTO_OFFSET_RESET", "earliest"),
+            "max.poll.interval.ms": _bounded_int(
+                "KAFKA_MAX_POLL_INTERVAL_MS", 300000, 60000, 1800000
+            ),
+            "session.timeout.ms": _bounded_int(
+                "KAFKA_SESSION_TIMEOUT_MS", 45000, 10000, 120000
+            ),
+        })
+    else:
+        config.update({
+            "enable.idempotence": True,
+            "acks": "all",
+            "compression.type": os.getenv("KAFKA_COMPRESSION", "zstd"),
+            "linger.ms": _bounded_int("KAFKA_LINGER_MS", 10, 0, 1000),
+            "message.timeout.ms": _bounded_int(
+                "KAFKA_MESSAGE_TIMEOUT_MS", 120000, 10000, 300000
+            ),
+        })
+    return config
+
+
+def _topics() -> tuple[str, str]:
+    main_topic = (
+        os.getenv("KAFKA_NOTIFICATION_TOPIC") or "retailmind.domain-events.v1"
+    ).strip()
+    dead_letter_topic = (
+        os.getenv("KAFKA_NOTIFICATION_DLQ_TOPIC") or "retailmind.domain-events.dlq.v1"
+    ).strip()
+    if not main_topic or not dead_letter_topic or main_topic == dead_letter_topic:
+        raise RuntimeError("Kafka event and dead-letter topic names must be distinct and non-empty.")
+    return main_topic, dead_letter_topic
+
+
+def _producer():
+    try:
+        from confluent_kafka import Producer
+    except ImportError as exc:
+        raise RuntimeError(
+            "Kafka worker dependency is missing. Install requirements.txt (confluent-kafka)."
+        ) from exc
+    return Producer(_kafka_config())
+
+
+def _consumer(group_id: str):
+    try:
+        from confluent_kafka import Consumer
+    except ImportError as exc:
+        raise RuntimeError(
+            "Kafka worker dependency is missing. Install requirements.txt (confluent-kafka)."
+        ) from exc
+    return Consumer(_kafka_config(consumer_group=group_id))
+
+
+def _publish_json(producer, topic: str, key: str, payload: dict[str, Any]) -> None:
+    delivered: list[Any] = []
+    value = json.dumps(payload, separators=(",", ":"), ensure_ascii=False, default=str)
+
+    try:
+        producer.produce(
+            topic,
+            key=key,
+            value=value,
+            on_delivery=lambda error, _message: delivered.append(error),
+        )
+    except BufferError as exc:
+        producer.poll(1.0)
+        raise RuntimeError("Kafka producer queue is full.") from exc
+
+    remaining = producer.flush(30.0)
+    if remaining > 0 or not delivered:
+        raise TimeoutError("Kafka delivery acknowledgement timed out.")
+    if delivered[0] is not None:
+        raise RuntimeError("Kafka broker rejected the event.")
+
+
+def _retry_delay(attempts: int) -> int:
+    return min(3600, max(5, 5 * (2 ** min(max(attempts - 1, 0), 9))))
+
+
+def relay_once(producer, *, batch_size: int = 25) -> tuple[int, int, int]:
+    """Publish one locked outbox batch. Rows are marked only after broker ACK."""
+    main_topic, dlq_topic = _topics()
+    db: Session = SessionLocal()
+    published = 0
+    retried = 0
+    dead_lettered = 0
+    try:
+        now = datetime.now(timezone.utc)
+        rows = (
+            db.query(DomainEventOutbox)
+            .filter(
+                DomainEventOutbox.published_at.is_(None),
+                DomainEventOutbox.dead_lettered_at.is_(None),
+                DomainEventOutbox.available_at <= now,
+            )
+            .order_by(DomainEventOutbox.id.asc())
+            .with_for_update(skip_locked=True)
+            .limit(max(1, min(100, int(batch_size))))
+            .all()
+        )
+        if not rows:
+            db.rollback()
+            return 0, 0, 0
+
+        for row in rows:
+            event_payload = row.payload if isinstance(row.payload, dict) else {}
+            try:
+                _publish_json(
+                    producer,
+                    main_topic,
+                    str(row.shop_id),
+                    event_payload,
+                )
+                row.published_at = datetime.now(timezone.utc)
+                row.last_error = None
+                published += 1
+                continue
+            except Exception as error:
+                row.attempts = int(row.attempts or 0) + 1
+                row.last_error = type(error).__name__[:500]
+
+                if row.attempts >= _bounded_int(
+                    "KAFKA_OUTBOX_MAX_ATTEMPTS", 10, 1, 100
+                ):
+                    dead_letter = {
+                        "event_id": row.event_id,
+                        "event_type": row.event_type,
+                        "shop_id": row.shop_id,
+                        "failed_at": datetime.now(timezone.utc).isoformat(),
+                        "attempts": row.attempts,
+                        "error_type": type(error).__name__,
+                        "original_event": event_payload,
+                    }
+                    try:
+                        _publish_json(producer, dlq_topic, str(row.shop_id), dead_letter)
+                        row.dead_lettered_at = datetime.now(timezone.utc)
+                        dead_lettered += 1
+                    except Exception:
+                        row.available_at = datetime.now(timezone.utc) + timedelta(
+                            seconds=_retry_delay(row.attempts)
+                        )
+                        retried += 1
+                else:
+                    row.available_at = datetime.now(timezone.utc) + timedelta(
+                        seconds=_retry_delay(row.attempts)
+                    )
+                    retried += 1
+
+        db.commit()
+        return published, retried, dead_lettered
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def run_relay(*, once: bool = False) -> None:
+    producer = _producer()
+    batch_size = _bounded_int("KAFKA_OUTBOX_BATCH_SIZE", 25, 1, 100)
+    idle_seconds = _bounded_int("KAFKA_OUTBOX_IDLE_SECONDS", 2, 1, 30)
+    logger.info("Kafka outbox relay started")
+    try:
+        while RUNNING:
+            published, retried, dead_lettered = relay_once(
+                producer,
+                batch_size=batch_size,
+            )
+            if published or retried or dead_lettered:
+                logger.info(
+                    "Kafka outbox batch published=%s retried=%s dead_lettered=%s",
+                    published,
+                    retried,
+                    dead_lettered,
+                )
+            elif once:
+                return
+            else:
+                time.sleep(idle_seconds)
+            if once:
+                return
+    finally:
+        producer.flush(10.0)
+
+
+def _publish_live_notifications(notifications: list[InAppNotification]) -> None:
+    if not notifications:
+        return
+    from realtime import publish_realtime_event
+
+    for row in notifications:
+        publish_realtime_event({
+            "event_id": row.event_id,
+            "type": "notification.created",
+            "shop_id": int(row.shop_id),
+            "notification_id": int(row.id),
+            "notification_type": row.notification_type,
+            "title": row.title,
+            "body": row.body,
+            "occurred_at": (
+                row.created_at.isoformat()
+                if row.created_at is not None
+                else datetime.now(timezone.utc).isoformat()
+            ),
+        })
+
+
+def _process_message(message) -> None:
+    event = json.loads(message.value().decode("utf-8"))
+    if not isinstance(event, dict):
+        raise ValueError("Kafka notification event payload must be a JSON object.")
+
+    db: Session = SessionLocal()
+    try:
+        notifications = process_domain_event(db, event)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+    # Live WebSocket delivery is best-effort. The durable inbox remains the
+    # source of truth if Redis Pub/Sub is unavailable.
+    _publish_live_notifications(notifications)
+
+
+def run_consumer(*, once: bool = False) -> None:
+    try:
+        from confluent_kafka import KafkaException, TopicPartition
+    except ImportError as exc:
+        raise RuntimeError(
+            "Kafka worker dependency is missing. Install requirements.txt (confluent-kafka)."
+        ) from exc
+
+    topic, _dead_letter_topic = _topics()
+    group_id = (
+        os.getenv("KAFKA_NOTIFICATION_CONSUMER_GROUP")
+        or "retail-mind-notifications-v1"
+    ).strip()
+    if not group_id:
+        raise RuntimeError("KAFKA_NOTIFICATION_CONSUMER_GROUP cannot be empty.")
+
+    consumer = _consumer(group_id)
+    consumer.subscribe([topic])
+    logger.info("Kafka notification consumer started group=%s topic=%s", group_id, topic)
+    processed = 0
+    try:
+        while RUNNING:
+            message = consumer.poll(1.0)
+            if message is None:
+                if once:
+                    return
+                continue
+            if message.error():
+                logger.error("Kafka consumer returned an error")
+                if once:
+                    return
+                continue
+
+            try:
+                _process_message(message)
+                # Commit the offset only after the PostgreSQL notification
+                # transaction succeeds. A replay is safe via dedupe_key.
+                consumer.commit(message=message, asynchronous=False)
+                processed += 1
+            except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+                # Poison payloads are not retried forever. Preserve an audit
+                # marker in logs and send the raw message to the configured DLQ.
+                _, dlq_topic = _topics()
+                producer = _producer()
+                try:
+                    _publish_json(producer, dlq_topic, str(message.key() or "unknown"), {
+                        "source_topic": message.topic(),
+                        "partition": message.partition(),
+                        "offset": message.offset(),
+                        "error_type": "InvalidNotificationEvent",
+                        "failed_at": datetime.now(timezone.utc).isoformat(),
+                    })
+                    consumer.commit(message=message, asynchronous=False)
+                    logger.error(
+                        "Invalid Kafka notification event moved to DLQ partition=%s offset=%s",
+                        message.partition(),
+                        message.offset(),
+                    )
+                finally:
+                    producer.flush(5.0)
+                processed += 1
+            except Exception as error:
+                logger.exception(
+                    "Notification event processing failed event_offset=%s error_type=%s; "
+                    "message will be retried",
+                    message.offset(),
+                    type(error).__name__,
+                )
+                try:
+                    consumer.seek(
+                        TopicPartition(
+                            message.topic(),
+                            message.partition(),
+                            message.offset(),
+                        )
+                    )
+                except KafkaException:
+                    logger.warning("Unable to seek failed Kafka message; worker will replay after restart")
+                time.sleep(_bounded_int("KAFKA_CONSUMER_RETRY_SECONDS", 2, 1, 30))
+
+            if once and processed:
+                return
+    finally:
+        consumer.close()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Retail Mind Kafka notification worker")
+    parser.add_argument("mode", choices=("relay", "consume"))
+    parser.add_argument("--once", action="store_true", help="Process one batch/message and exit.")
+    args = parser.parse_args()
+
+    try:
+        if args.mode == "relay":
+            run_relay(once=args.once)
+        else:
+            run_consumer(once=args.once)
+    except KeyboardInterrupt:
+        return 0
+    except Exception as error:
+        logger.error(
+            "Kafka notification worker stopped (error_type=%s)",
+            type(error).__name__,
+            exc_info=True,
+        )
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
