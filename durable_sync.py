@@ -22,6 +22,7 @@ from db import get_db
 from models import (
     CustomerSyncClock,
     CustomerSyncEvent,
+    DomainEventOutbox,
     SyncClock,
     SyncEvent,
 )
@@ -29,6 +30,106 @@ from security import ROLE_CUSTOMER, get_current_user_dict, owner_only
 
 router = APIRouter(prefix="/api/sync", tags=["Durable Sync"])
 logger = logging.getLogger(__name__)
+
+
+# Only business events needed for notifications are copied into Kafka. Their
+# payloads are projected to an explicit allowlist so customer contact details,
+# payment references, free-form notes, and other private fields never enter Kafka.
+_KAFKA_NOTIFICATION_EVENT_TYPES = {
+    "order.created",
+    "order.payment_confirmed",
+    "invoice.created",
+    "payment.updated",
+    "inventory.changed",
+}
+_KAFKA_EVENT_ALLOWED_FIELDS = {
+    "order_id",
+    "status",
+    "old_status",
+    "fulfillment_method",
+    "total_amount",
+    "amount",
+    "payment_method",
+    "payment_status",
+    "invoice_id",
+    "invoice_number",
+    "paid_amount",
+    "product_id",
+    "product_name",
+    "current_stock",
+    "new_stock",
+    "min_stock",
+    "reorder_level",
+    "reference_type",
+    "reference_id",
+    "change",
+    "reason",
+    "purchase_order_id",
+}
+
+
+def _safe_kafka_event_data(event: Dict[str, Any]) -> Dict[str, Any]:
+    """Project a domain event to the fields required for notifications only."""
+    source = dict(event)
+    nested = source.get("payload")
+    if isinstance(nested, dict):
+        source = {**source, **nested}
+
+    safe = {
+        key: value
+        for key, value in source.items()
+        if key in _KAFKA_EVENT_ALLOWED_FIELDS
+        and isinstance(value, (str, int, float, bool, type(None)))
+    }
+
+    changes = source.get("changes")
+    if isinstance(changes, list):
+        safe_changes = []
+        for item in changes[:100]:
+            if not isinstance(item, dict):
+                continue
+            safe_changes.append({
+                key: value
+                for key, value in item.items()
+                if key in {
+                    "product_id", "product_name", "current_stock", "new_stock",
+                    "min_stock", "quantity", "reason",
+                }
+                and isinstance(value, (str, int, float, bool, type(None)))
+            })
+        safe["changes"] = safe_changes
+
+    return safe
+
+
+def _append_notification_outbox_event(
+    db: Session,
+    event: Dict[str, Any],
+    *,
+    shop_id: int,
+    event_type: str,
+) -> None:
+    """Add a sanitized Kafka event in the same transaction as the sync event."""
+    if event_type not in _KAFKA_NOTIFICATION_EVENT_TYPES:
+        return
+
+    event_id = str(event["event_id"])
+    envelope = {
+        "event_id": event_id,
+        "event_type": event_type,
+        "shop_id": int(shop_id),
+        "version": int(event.get("version") or 1),
+        "occurred_at": str(event.get("occurred_at") or datetime.now(timezone.utc).isoformat()),
+        "data": _safe_kafka_event_data(event),
+    }
+    db.add(
+        DomainEventOutbox(
+            event_id=event_id,
+            shop_id=int(shop_id),
+            event_type=event_type,
+            payload=envelope,
+        )
+    )
 
 
 def append_sync_event(db: Session, event: Dict[str, Any]) -> Dict[str, Any]:
@@ -110,6 +211,12 @@ def append_sync_event(db: Session, event: Dict[str, Any]) -> Dict[str, Any]:
             event_type=event_type,
             payload=payload,
         )
+    )
+    _append_notification_outbox_event(
+        db,
+        payload,
+        shop_id=shop_id,
+        event_type=event_type,
     )
     if customer_seq is not None:
         db.add(
