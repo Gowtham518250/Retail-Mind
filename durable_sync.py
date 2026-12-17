@@ -60,11 +60,7 @@ _KAFKA_EVENT_ALLOWED_FIELDS = {
     "new_stock",
     "min_stock",
     "reorder_level",
-    "reference_type",
-    "reference_id",
-    "change",
-    "reason",
-    "purchase_order_id",
+    "quantity",
 }
 
 
@@ -93,7 +89,7 @@ def _safe_kafka_event_data(event: Dict[str, Any]) -> Dict[str, Any]:
                 for key, value in item.items()
                 if key in {
                     "product_id", "product_name", "current_stock", "new_stock",
-                    "min_stock", "quantity", "reason",
+                    "min_stock", "quantity",
                 }
                 and isinstance(value, (str, int, float, bool, type(None)))
             })
