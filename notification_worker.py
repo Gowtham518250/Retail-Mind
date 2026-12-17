@@ -268,7 +268,7 @@ def _publish_outbox_batch(
                 value=value,
                 on_delivery=callback,
             )
-        except BufferError as first_error:
+        except BufferError:
             # Drain a delivery callback and retry enqueue exactly once. If the
             # local queue remains full, this event stays pending in PostgreSQL.
             producer.poll(1.0)
