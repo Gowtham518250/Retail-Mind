@@ -16,6 +16,7 @@ import pytest
 from durable_sync import _safe_kafka_event_data, _KAFKA_NOTIFICATION_EVENT_TYPES
 from notification_service import _notification_spec, _notification_key
 from notification_worker import _kafka_config, _retry_delay, _topics
+from notification_worker import _pending_outbox_query
 
 
 def test_kafka_event_projection_excludes_personal_and_payment_reference_fields():
@@ -202,6 +203,56 @@ def test_kafka_config_rejects_sasl_without_both_credentials(monkeypatch):
 
     with pytest.raises(RuntimeError, match="username and password"):
         _kafka_config()
+
+
+def test_parallel_relay_claims_only_oldest_pending_event_per_shop():
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from db import Base
+    from models import DomainEventOutbox
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(bind=engine, tables=[DomainEventOutbox.__table__])
+    db = sessionmaker(bind=engine)()
+    now = datetime.now(timezone.utc)
+
+    db.add_all([
+        DomainEventOutbox(
+            event_id="shop-1-event-1",
+            shop_id=1,
+            event_type="invoice.created",
+            payload={},
+            available_at=now,
+        ),
+        DomainEventOutbox(
+            event_id="shop-1-event-2",
+            shop_id=1,
+            event_type="payment.updated",
+            payload={},
+            available_at=now,
+        ),
+        DomainEventOutbox(
+            event_id="shop-2-event-1",
+            shop_id=2,
+            event_type="order.created",
+            payload={},
+            available_at=now,
+        ),
+    ])
+    db.commit()
+
+    try:
+        claimed = _pending_outbox_query(db, now).order_by(DomainEventOutbox.id).all()
+        assert [row.event_id for row in claimed] == [
+            "shop-1-event-1",
+            "shop-2-event-1",
+        ]
+    finally:
+        db.close()
+        engine.dispose()
 
 
 def test_kafka_backoff_is_bounded_and_topics_are_distinct(monkeypatch):
