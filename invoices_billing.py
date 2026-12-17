@@ -1877,6 +1877,7 @@ def create_invoice(
         db.add(initial_payment)
 
     sale_loss_total = Decimal("0.00")
+    inventory_product_ids: set[int] = set()
 
     if prepared_line_items:
         for prepared in prepared_line_items:
@@ -1984,6 +1985,7 @@ def create_invoice(
                     )
 
             if product is not None:
+                inventory_product_ids.add(int(product.id))
                 sale_loss_total += _record_below_cost_sale_loss(
                     db=db,
                     shop_id=shop_id,
@@ -2040,13 +2042,17 @@ def create_invoice(
                 "source": initial_payment.source,
                 "verification_status": initial_payment.verification_status,
             }))
-        if prepared_line_items:
+        if inventory_product_ids:
             invoice_events.append(append_sync_event(db, {
                 "event_id": str(uuid.uuid4()),
                 "type": "inventory.changed",
                 "shop_id": shop_id,
                 "reference_type": "MANUAL_INVOICE",
                 "reference_id": invoice.invoice_number,
+                "changes": [
+                    {"product_id": product_id}
+                    for product_id in sorted(inventory_product_ids)
+                ],
             }))
         db.commit()
         db.refresh(invoice)
