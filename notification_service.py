@@ -190,12 +190,6 @@ def _process_inventory_event(
 
     created: list[InAppNotification] = []
     for product in products:
-        try:
-            current_stock = Decimal(str(product.current_stock or 0))
-            minimum_stock = Decimal(str(product.min_stock or 0))
-        except (InvalidOperation, TypeError, ValueError):
-            continue
-
         active_alerts = db.query(InAppNotification).filter(
             InAppNotification.shop_id == shop_id,
             InAppNotification.notification_type == "LOW_STOCK",
@@ -203,6 +197,17 @@ def _process_inventory_event(
             InAppNotification.subject_id == product.id,
             InAppNotification.is_resolved.is_(False),
         ).all()
+
+        if not product.is_active:
+            for alert in active_alerts:
+                alert.is_resolved = True
+            continue
+
+        try:
+            current_stock = Decimal(str(product.current_stock or 0))
+            minimum_stock = Decimal(str(product.min_stock or 0))
+        except (InvalidOperation, TypeError, ValueError):
+            continue
 
         if current_stock <= minimum_stock:
             # Keep one open low-stock alert per product until it is replenished.
