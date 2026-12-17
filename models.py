@@ -1187,7 +1187,19 @@ class Worker(Base):
     Includes salary, position, and access PIN for attendance tracking.
     """
     __tablename__ = "workers"
-    
+    # Attendance PINs must be unique within one shop. Empty legacy values are
+    # excluded so existing records can be migrated without forcing a PIN reset.
+    __table_args__ = (
+        Index(
+            "uq_workers_shopkeeper_pin",
+            "shopkeeper_id",
+            "pin",
+            unique=True,
+            postgresql_where=text("pin IS NOT NULL AND trim(pin) <> ''"),
+            sqlite_where=text("pin IS NOT NULL AND trim(pin) <> ''"),
+        ),
+    )
+
     id = Column(Integer, primary_key=True)
     shopkeeper_id = Column(Integer, ForeignKey("user_details.id", ondelete="CASCADE"), nullable=False)
     name = Column(String(100), nullable=False)
