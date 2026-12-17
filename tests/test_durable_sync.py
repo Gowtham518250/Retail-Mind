@@ -9,12 +9,12 @@ from sqlalchemy.orm import sessionmaker
 
 from db import Base
 from durable_sync import append_sync_event, get_my_sync_changes, get_sync_changes
-from models import CustomerSyncClock, CustomerSyncEvent, SyncClock, SyncEvent
+from models import CustomerSyncClock, CustomerSyncEvent, DomainEventOutbox, SyncClock, SyncEvent
 
 
 def _session():
     engine = create_engine("sqlite:///:memory:")
-    Base.metadata.create_all(bind=engine, tables=[SyncClock.__table__, SyncEvent.__table__, CustomerSyncClock.__table__, CustomerSyncEvent.__table__])
+    Base.metadata.create_all(bind=engine, tables=[SyncClock.__table__, SyncEvent.__table__, CustomerSyncClock.__table__, CustomerSyncEvent.__table__, DomainEventOutbox.__table__])
     return sessionmaker(bind=engine)()
 
 
@@ -32,6 +32,7 @@ def test_sync_events_use_contiguous_per_shop_sequences():
         assert db.get(SyncClock, 7).seq == 2
         assert db.get(SyncClock, 8).seq == 1
         assert db.query(SyncEvent).filter(SyncEvent.shop_id == 7).count() == 2
+        assert db.query(DomainEventOutbox).count() == 2
     finally:
         db.close()
 
@@ -44,6 +45,7 @@ def test_sync_events_roll_back_with_business_transaction():
 
         assert db.get(SyncClock, 7) is None
         assert db.query(SyncEvent).count() == 0
+        assert db.query(DomainEventOutbox).count() == 0
     finally:
         db.close()
 
