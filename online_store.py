@@ -2431,27 +2431,8 @@ def place_guest_order(
         db.rollback()
         raise HTTPException(status_code=500, detail="Unable to place your order right now. Please try again later.")
     
-    # 5. Send FCM Push Notification to Shop Owner
-    try:
-        from firebase_admin import messaging
-        shop_owner = db.query(User).filter(User.id == data.shop_id).first()
-        if shop_owner and shop_owner.fcm_token:
-            message = messaging.Message(
-                notification=messaging.Notification(
-                    title="New Online Order! 🎉",
-                    body=f"You received a new order for ₹{total_amount:.2f} from {customer.user_name}.",
-                ),
-                data={
-                    "order_id": str(order.id),
-                    "type": "NEW_ORDER"
-                },
-                token=shop_owner.fcm_token,
-            )
-            messaging.send(message)
-            logger.info(f"FCM notification sent to shop owner {shop_owner.id}")
-    except Exception as e:
-        logger.error(f"Failed to send FCM notification: {e}")
-
+    # Guest and authenticated order pushes are both dispatched asynchronously
+    # from the committed notification inbox by notification_worker.py.
     for event in durable_events:
         publish_realtime_event(event)
 
