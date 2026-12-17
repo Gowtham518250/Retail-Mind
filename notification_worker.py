@@ -547,6 +547,7 @@ def _dispatch_pending_pushes(*, batch_size: int = 25) -> int:
                 User.is_active.is_(True),
                 User.fcm_token.isnot(None),
                 User.fcm_token != "",
+                InAppNotification.read_at.is_(None),
                 InAppNotification.push_sent_at.is_(None),
                 InAppNotification.push_dead_lettered_at.is_(None),
                 InAppNotification.push_next_attempt_at <= now,
