@@ -2077,6 +2077,7 @@ class DomainEventOutbox(Base):
 
     __table_args__ = (
         Index("ix_domain_event_outbox_pending", "published_at", "dead_lettered_at", "available_at", "id"),
+        Index("ix_domain_event_outbox_consumed", "consumed_at", "id"),
         Index("ix_domain_event_outbox_shop_created", "shop_id", "created_at"),
     )
 
