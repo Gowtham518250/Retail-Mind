@@ -112,6 +112,14 @@ def hard_delete_worker(db: Session, *, shop_id: int, worker_id: int) -> dict:
             created_at=now,
         ))
 
+    # Explicitly remove every normal billing session after preserving only
+    # the sync-only proofs above. This keeps behavior correct on databases
+    # where FK cascade enforcement is not enabled in the test environment.
+    db.query(WorkerBillingSession).filter(
+        WorkerBillingSession.worker_id == worker_id,
+        WorkerBillingSession.shop_id == shop_id,
+    ).delete(synchronize_session=False)
+
     db.delete(worker)
     db.flush()
     return {
