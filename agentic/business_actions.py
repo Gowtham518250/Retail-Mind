@@ -34,6 +34,7 @@ from models import (
     Worker,
 )
 from stock_service import StockService
+from worker_pins import ensure_unique_worker_pin
 
 from .preview_policy import expired_preview_detail, preview_expires_at, preview_ttl_seconds
 
@@ -892,7 +893,7 @@ def prepare_create_worker(
         raise ValueError("Enter a valid 10-digit worker mobile number starting with 6-9")
     if salary is None or str(salary).strip() == "":
         raise ValueError("Enter the worker's monthly salary")
-    monthly_salary = _money(salary, allow_zero=True)
+    monthly_salary = _money(salary, allow_zero=False)
     if monthly_salary > Decimal("99999999.99"):
         raise ValueError("Monthly salary exceeds the supported worker salary range")
     clean_position = _clean_text(position, 100) or "Staff"
@@ -1016,6 +1017,9 @@ def confirm_create_worker(
             status_code=409,
             detail="A matching active worker was added after this preview. Refresh Worker Management before retrying.",
         )
+    normalized_pin = ensure_unique_worker_pin(
+        db, shop_id=int(shop_id), pin=normalized_pin
+    )
     worker = Worker(
         shopkeeper_id=int(shop_id), name=str(payload["name"]),
         phone=payload.get("phone") or "", address=payload.get("address") or "",
