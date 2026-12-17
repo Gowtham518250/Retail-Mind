@@ -35,6 +35,7 @@ httpx2==2.13.1
 httpcore2==2.13.1
 
 redis==5.0.1
+confluent-kafka==2.16.2
 
 qrcode==8.0
 Pillow==13.0.0
