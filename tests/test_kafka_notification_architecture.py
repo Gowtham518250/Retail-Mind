@@ -195,6 +195,27 @@ def test_kafka_config_supports_sasl_ssl_scram(monkeypatch):
     assert config["group.id"] == "test-group"
 
 
+def test_kafka_aws_runtime_does_not_default_to_plaintext(monkeypatch):
+    monkeypatch.setenv("KAFKA_BOOTSTRAP_SERVERS", "broker.example:9092")
+    monkeypatch.setenv("AWS_EXECUTION_ENV", "AWS_ECS_FARGATE")
+    monkeypatch.delenv("KAFKA_SECURITY_PROTOCOL", raising=False)
+    monkeypatch.delenv("KAFKA_SASL_USERNAME", raising=False)
+    monkeypatch.delenv("KAFKA_SASL_PASSWORD", raising=False)
+
+    with pytest.raises(RuntimeError, match="username and password"):
+        _kafka_config()
+
+
+def test_kafka_aws_runtime_rejects_explicit_plaintext(monkeypatch):
+    monkeypatch.setenv("KAFKA_BOOTSTRAP_SERVERS", "broker.example:9092")
+    monkeypatch.setenv("AWS_EXECUTION_ENV", "AWS_ECS_FARGATE")
+    monkeypatch.setenv("KAFKA_SECURITY_PROTOCOL", "PLAINTEXT")
+    monkeypatch.delenv("KAFKA_ALLOW_INSECURE", raising=False)
+
+    with pytest.raises(RuntimeError, match="Unencrypted Kafka"):
+        _kafka_config()
+
+
 def test_kafka_config_rejects_sasl_without_both_credentials(monkeypatch):
     monkeypatch.setenv("KAFKA_BOOTSTRAP_SERVERS", "broker.example:9092")
     monkeypatch.setenv("KAFKA_SECURITY_PROTOCOL", "SASL_SSL")
