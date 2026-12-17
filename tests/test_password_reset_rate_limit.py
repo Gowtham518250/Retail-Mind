@@ -126,6 +126,20 @@ def test_keyed_rate_limit_uses_atomic_redis_counter(monkeypatch):
     assert error.value.headers["Retry-After"] == "120"
 
 
+def test_global_password_reset_delivery_budget_is_shared_and_configurable(monkeypatch):
+    _use_local_counters(monkeypatch)
+    monkeypatch.setenv("PASSWORD_RESET_GLOBAL_EMAILS_PER_HOUR", "2")
+    monkeypatch.setenv("PASSWORD_RESET_GLOBAL_EMAILS_PER_DAY", "5")
+
+    rate_limiter.enforce_password_reset_delivery_budget()
+    rate_limiter.enforce_password_reset_delivery_budget()
+
+    with pytest.raises(HTTPException) as error:
+        rate_limiter.enforce_password_reset_delivery_budget()
+
+    assert error.value.status_code == 429
+
+
 def test_required_shared_limiter_fails_closed_when_redis_is_unavailable(monkeypatch):
     monkeypatch.setenv("SECRET_KEY", "password-reset-rate-limit-test-secret-123456789")
     monkeypatch.setattr(rate_limiter, "_redis_available", lambda: False)
@@ -167,10 +181,12 @@ def test_owner_and_customer_password_reset_routes_use_shared_account_controls():
     )[1].split('@router.post("/customer/reset-password")', 1)[0]
 
     assert "enforce_keyed_rate_limit(" in owner_request
+    assert "enforce_password_reset_delivery_budget()" in owner_request
     assert "check_keyed_failure_limit(" in owner_check
     assert "record_keyed_failure(" in owner_check
     assert "check_keyed_failure_limit(" in owner_verify
     assert "record_keyed_failure(" in owner_verify
     assert "enforce_keyed_rate_limit(" in customer_request
+    assert "enforce_password_reset_delivery_budget()" in customer_request
     assert "check_keyed_failure_limit(" in customer_verify
     assert "record_keyed_failure(" in customer_verify
