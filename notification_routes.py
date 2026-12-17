@@ -53,9 +53,11 @@ def list_notifications(
 
     rows = (
         query.order_by(InAppNotification.id.desc())
-        .limit(limit)
+        .limit(limit + 1)
         .all()
     )
+    has_more = len(rows) > limit
+    rows = rows[:limit]
     unread_count = db.query(func.count(InAppNotification.id)).filter(
         InAppNotification.recipient_user_id == shop_id,
         InAppNotification.shop_id == shop_id,
@@ -65,7 +67,7 @@ def list_notifications(
     return {
         "items": [_notification_public(row) for row in rows],
         "unread_count": int(unread_count),
-        "next_before_id": int(rows[-1].id) if len(rows) == limit else None,
+        "next_before_id": int(rows[-1].id) if has_more and rows else None,
     }
 
 
