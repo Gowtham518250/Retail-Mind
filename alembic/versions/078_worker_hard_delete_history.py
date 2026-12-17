@@ -72,7 +72,7 @@ def upgrade():
             sa.Column("session_id", sa.Integer(), nullable=False),
             sa.Column("worker_name", sa.String(100), nullable=False),
             sa.Column("billing_auth_version", sa.Integer(), nullable=False),
-            sa.Column("offline_attribution_hash", sa.String(64), nullable=False, unique=True),
+            sa.Column("offline_attribution_hash", sa.String(64), nullable=False),
             sa.Column("expires_at", sa.DateTime(), nullable=False),
             sa.Column("created_at", sa.DateTime(), nullable=False, server_default=sa.func.now()),
         )
@@ -110,10 +110,11 @@ def upgrade():
         ("ix_attendance_worker_id_snapshot", "attendance", ["worker_id_snapshot"], False),
         ("ix_leave_requests_worker_id_snapshot", "leave_requests", ["worker_id_snapshot"], False),
         ("ix_worker_identity_archive_shop_id", "worker_identity_archive", ["shop_id"], False),
-        ("ix_worker_offline_proof_worker", "worker_offline_attribution_proofs", ["worker_id"], False),
-        ("ix_worker_offline_proof_shop", "worker_offline_attribution_proofs", ["shop_id"], False),
-        ("ix_worker_offline_proof_session", "worker_offline_attribution_proofs", ["session_id"], False),
-        ("ix_worker_offline_proof_expiry", "worker_offline_attribution_proofs", ["expires_at"], False),
+        ("ix_worker_offline_attribution_proofs_worker_id", "worker_offline_attribution_proofs", ["worker_id"], False),
+        ("ix_worker_offline_attribution_proofs_shop_id", "worker_offline_attribution_proofs", ["shop_id"], False),
+        ("ix_worker_offline_attribution_proofs_session_id", "worker_offline_attribution_proofs", ["session_id"], False),
+        ("ix_worker_offline_attribution_proofs_expires_at", "worker_offline_attribution_proofs", ["expires_at"], False),
+        ("uq_worker_offline_proof_hash", "worker_offline_attribution_proofs", ["offline_attribution_hash"], True),
         ("ix_worker_offline_proof_lookup", "worker_offline_attribution_proofs", ["shop_id", "worker_id", "session_id", "expires_at"], False),
     ]:
         _create_index(bind, name, table, columns, unique)
@@ -123,7 +124,7 @@ def downgrade():
     bind = op.get_bind()
     tables = _tables(bind)
     for table, indexes in {
-        "worker_offline_attribution_proofs": ["ix_worker_offline_proof_lookup", "ix_worker_offline_proof_expiry", "ix_worker_offline_proof_session", "ix_worker_offline_proof_shop", "ix_worker_offline_proof_worker"],
+        "worker_offline_attribution_proofs": ["ix_worker_offline_proof_lookup", "uq_worker_offline_proof_hash", "ix_worker_offline_attribution_proofs_expires_at", "ix_worker_offline_attribution_proofs_session_id", "ix_worker_offline_attribution_proofs_shop_id", "ix_worker_offline_attribution_proofs_worker_id"],
         "worker_identity_archive": ["ix_worker_identity_archive_shop_id"],
         "leave_requests": ["ix_leave_requests_worker_id_snapshot"],
         "attendance": ["ix_attendance_worker_id_snapshot"],
