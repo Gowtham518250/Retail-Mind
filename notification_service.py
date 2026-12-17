@@ -259,6 +259,13 @@ def process_domain_event(db: Session, event: dict[str, Any]) -> list[InAppNotifi
     event_id = str(event.get("event_id") or "").strip()
     event_type = str(event.get("event_type") or "").strip()
     try:
+        version = int(event.get("version") or 1)
+    except (TypeError, ValueError):
+        raise ValueError("Kafka event has an invalid schema version")
+    if version != 1:
+        raise ValueError(f"Unsupported Kafka notification event version: {version}")
+
+    try:
         shop_id = int(event.get("shop_id") or 0)
     except (TypeError, ValueError):
         raise ValueError("Kafka event has an invalid shop_id")
