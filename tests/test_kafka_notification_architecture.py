@@ -354,6 +354,68 @@ def test_kafka_config_rejects_sasl_without_both_credentials(monkeypatch):
         _kafka_config()
 
 
+def test_relay_republishes_only_stale_unconsumed_events(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from db import Base
+    from models import DomainEventOutbox
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(bind=engine, tables=[DomainEventOutbox.__table__])
+    db = sessionmaker(bind=engine)()
+    now = datetime.now(timezone.utc)
+    monkeypatch.setenv("KAFKA_OUTBOX_UNCONSUMED_REPUBLISH_SECONDS", "900")
+
+    db.add_all([
+        DomainEventOutbox(
+            event_id="recently-published",
+            shop_id=1,
+            event_type="order.created",
+            payload={},
+            available_at=now - timedelta(hours=1),
+            published_at=now - timedelta(minutes=5),
+        ),
+        DomainEventOutbox(
+            event_id="later-same-shop",
+            shop_id=1,
+            event_type="payment.updated",
+            payload={},
+            available_at=now,
+        ),
+        DomainEventOutbox(
+            event_id="stale-published",
+            shop_id=2,
+            event_type="invoice.created",
+            payload={},
+            available_at=now - timedelta(hours=1),
+            published_at=now - timedelta(minutes=30),
+        ),
+        DomainEventOutbox(
+            event_id="never-published",
+            shop_id=3,
+            event_type="order.created",
+            payload={},
+            available_at=now,
+        ),
+    ])
+    db.commit()
+
+    try:
+        eligible = _pending_outbox_query(db, now).order_by(
+            DomainEventOutbox.id
+        ).all()
+        assert [row.event_id for row in eligible] == [
+            "stale-published",
+            "never-published",
+        ]
+    finally:
+        db.close()
+        engine.dispose()
+
+
 def test_consumer_ack_is_persisted_and_idempotent():
     from datetime import datetime, timezone
 
