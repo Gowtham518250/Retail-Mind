@@ -790,6 +790,11 @@ class InAppNotification(Base):
     subject_id = Column(BigInteger, nullable=True)
     is_resolved = Column(Boolean, nullable=False, default=False, server_default=text("false"))
     read_at = Column(DateTime(timezone=True), nullable=True)
+    push_attempts = Column(Integer, nullable=False, default=0, server_default="0")
+    push_next_attempt_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    push_sent_at = Column(DateTime(timezone=True), nullable=True)
+    push_dead_lettered_at = Column(DateTime(timezone=True), nullable=True)
+    push_last_error = Column(String(120), nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
     __table_args__ = (
