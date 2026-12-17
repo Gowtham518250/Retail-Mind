@@ -26,6 +26,8 @@ from models import (
     User,
     Worker,
     WorkerBillingSession,
+    WorkerIdentityArchive,
+    WorkerOfflineAttributionProof,
 )
 from rate_limiter import rate_limit_endpoint
 from sales_recognition import recognized_invoice_filters
@@ -170,29 +172,53 @@ def resolve_offline_seller_proof(db: Session, token: str, payload: dict) -> dict
         Worker.id == worker_id,
         Worker.shopkeeper_id == shop_id,
     ).first()
-    if owner is None or not _active_worker(worker) or not worker.billing_pin_hash:
-        raise HTTPException(status_code=401, detail="Offline seller access is no longer active.")
-    if int(worker.billing_auth_version or 1) != token_version:
-        raise HTTPException(status_code=401, detail="Offline seller proof has been revoked.")
+    proof_hash = token_fingerprint(token)
 
-    session = db.query(WorkerBillingSession).filter(
-        WorkerBillingSession.id == session_id,
-        WorkerBillingSession.worker_id == worker_id,
-        WorkerBillingSession.shop_id == shop_id,
-        WorkerBillingSession.offline_attribution_hash == token_fingerprint(token),
-        WorkerBillingSession.offline_attribution_expires_at > now,
-        WorkerBillingSession.revoked_at.is_(None),
-    ).first()
-    if session is None:
-        raise HTTPException(status_code=401, detail="Offline seller proof has expired or been revoked.")
+    # While the worker remains active, validate against the original session.
+    if worker is not None:
+        if not _active_worker(worker) or not worker.billing_pin_hash:
+            raise HTTPException(status_code=401, detail="Offline seller access is no longer active.")
+        if int(worker.billing_auth_version or 1) != token_version:
+            raise HTTPException(status_code=401, detail="Offline seller proof has been revoked.")
+        session = db.query(WorkerBillingSession).filter(
+            WorkerBillingSession.id == session_id,
+            WorkerBillingSession.worker_id == worker_id,
+            WorkerBillingSession.shop_id == shop_id,
+            WorkerBillingSession.offline_attribution_hash == proof_hash,
+            WorkerBillingSession.offline_attribution_expires_at > now,
+            WorkerBillingSession.revoked_at.is_(None),
+        ).first()
+        if session is None:
+            raise HTTPException(status_code=401, detail="Offline seller proof has expired or been revoked.")
+        worker_name = worker.name
+    else:
+        # Hard deletion removes normal sessions and all ordinary worker access.
+        # Only the previously copied, short-lived proof can identify an already
+        # queued sale on this dedicated sync route.
+        archived = db.query(WorkerIdentityArchive).filter(
+            WorkerIdentityArchive.worker_id == worker_id,
+            WorkerIdentityArchive.shop_id == shop_id,
+        ).first()
+        grant = db.query(WorkerOfflineAttributionProof).filter(
+            WorkerOfflineAttributionProof.worker_id == worker_id,
+            WorkerOfflineAttributionProof.shop_id == shop_id,
+            WorkerOfflineAttributionProof.session_id == session_id,
+            WorkerOfflineAttributionProof.billing_auth_version == token_version,
+            WorkerOfflineAttributionProof.offline_attribution_hash == proof_hash,
+            WorkerOfflineAttributionProof.expires_at > now,
+        ).first()
+        if archived is None or grant is None:
+            raise HTTPException(status_code=401, detail="Offline seller proof has expired or been revoked.")
+        worker_name = archived.worker_name
+        session_id = grant.session_id
 
     return {
         "user_id": shop_id,
         "shop_id": shop_id,
         "worker_id": worker_id,
-        "worker_name": worker.name,
+        "worker_name": worker_name,
         "role": WORKER_BILLING_TOKEN_ROLE,
-        "session_id": session.id,
+        "session_id": session_id,
         "offline_attribution": True,
         "payload": payload,
     }
