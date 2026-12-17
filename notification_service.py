@@ -11,7 +11,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from models import InAppNotification, OnlineOrder, Product, User
+from models import InAppNotification, Product, User
 
 logger = logging.getLogger(__name__)
 
