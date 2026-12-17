@@ -23,7 +23,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from db import SessionLocal
-from models import DomainEventOutbox, InAppNotification
+from models import DomainEventOutbox
 from notification_service import process_domain_event
 
 
