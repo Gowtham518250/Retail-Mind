@@ -111,7 +111,7 @@ def upgrade():
     }
     for column in (
         sa.Column("push_attempts", sa.Integer(), nullable=False, server_default="0"),
-        sa.Column("push_next_attempt_at", sa.DateTime(timezone=True), nullable=True, server_default=sa.func.now()),
+        sa.Column("push_next_attempt_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
         sa.Column("push_sent_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("push_dead_lettered_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("push_last_error", sa.String(length=120), nullable=True),
