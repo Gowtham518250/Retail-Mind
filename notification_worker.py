@@ -20,7 +20,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from aws_runtime_config import load_aws_runtime_parameters
 
@@ -228,6 +228,37 @@ def _retry_delay(attempts: int) -> int:
     return min(3600, max(5, 5 * (2 ** min(max(attempts - 1, 0), 10))))
 
 
+def _pending_outbox_query(db: Session, now: datetime):
+    """Select the oldest pending event per shop, allowing safe horizontal relays.
+
+    A later event for a shop remains blocked while any earlier event for that
+    shop is pending or retry-delayed. Different shops can still be relayed in
+    parallel by multiple worker replicas.
+    """
+    earlier = aliased(DomainEventOutbox)
+    earlier_pending = (
+        db.query(earlier.id)
+        .filter(
+            earlier.shop_id == DomainEventOutbox.shop_id,
+            earlier.id < DomainEventOutbox.id,
+            earlier.published_at.is_(None),
+            earlier.dead_lettered_at.is_(None),
+        )
+        .exists()
+    )
+    return (
+        db.query(DomainEventOutbox)
+        .filter(
+            DomainEventOutbox.published_at.is_(None),
+            DomainEventOutbox.dead_lettered_at.is_(None),
+            DomainEventOutbox.available_at <= now,
+            ~earlier_pending,
+        )
+        .order_by(DomainEventOutbox.id.asc())
+        .with_for_update(skip_locked=True)
+    )
+
+
 def relay_once(producer, *, batch_size: int = 25) -> tuple[int, int, int]:
     """Publish one locked outbox batch. Rows are marked only after broker ACK."""
     main_topic, dlq_topic = _topics()
@@ -239,14 +270,7 @@ def relay_once(producer, *, batch_size: int = 25) -> tuple[int, int, int]:
         now = datetime.now(timezone.utc)
         _prune_outbox_history(db, now)
         rows = (
-            db.query(DomainEventOutbox)
-            .filter(
-                DomainEventOutbox.published_at.is_(None),
-                DomainEventOutbox.dead_lettered_at.is_(None),
-                DomainEventOutbox.available_at <= now,
-            )
-            .order_by(DomainEventOutbox.id.asc())
-            .with_for_update(skip_locked=True)
+            _pending_outbox_query(db, now)
             .limit(max(1, min(100, int(batch_size))))
             .all()
         )
