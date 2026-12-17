@@ -9,6 +9,7 @@ Retail Mind uses a transactional outbox rather than producing to Kafka from an H
 3. A separate relay process locks pending outbox rows with `FOR UPDATE SKIP LOCKED`, publishes them to Kafka, and marks them published only after broker acknowledgement.
 4. A consumer group reads the domain-event topic, projects supported events into `InAppNotification` rows, commits PostgreSQL, and only then commits the Kafka offset.
 5. After persistence, the consumer best-effort publishes `notification.created` over the existing Redis/WebSocket channel. The authenticated REST inbox is the durable source of truth if Redis is unavailable.
+6. The consumer also dispatches FCM push notifications from the persisted inbox. Push delivery state, retry attempts, next retry time, and terminal failure are stored on each notification; an FCM failure never deletes the in-app notification.
 
 This is **at-least-once delivery**, not an exactly-once claim. Kafka messages carry a stable `event_id`; notification writes use a unique `dedupe_key`, so consumer replays do not create duplicate inbox entries.
 
@@ -31,6 +32,8 @@ The owner inbox API is:
 - `POST /api/notifications/read-all`
 
 All routes are owner-authenticated and query by the authenticated owner ID.
+
+The worker sends Firebase Cloud Messaging pushes to the owner's registered `User.fcm_token` when Firebase service credentials are configured. Push data includes `notification_id`, `event_id`, `notification_type`, `shop_id`, and a safe route/subject reference. Flutter should use `notification_id` as a client-side dedupe key and fetch the full item from the authenticated inbox API.
 
 ## Kafka topics
 
@@ -58,6 +61,7 @@ Set these values in the worker environment. On AWS Elastic Beanstalk, the values
 | `KAFKA_NOTIFICATION_TOPIC` | Default: `retailmind.domain-events.v1` |
 | `KAFKA_NOTIFICATION_DLQ_TOPIC` | Default: `retailmind.domain-events.dlq.v1` |
 | `KAFKA_NOTIFICATION_CONSUMER_GROUP` | Default: `retail-mind-notifications-v1` |
+| `FIREBASE_CREDENTIALS_JSON` | Optional Firebase service account JSON for the worker; alternatively mount `FIREBASE_CREDENTIALS_FILE` (default `firebase-adminsdk.json`) |
 
 Use a secret manager for credentials; never commit them to the repository or put them in application logs. The current adapter supports PLAIN and SCRAM SASL authentication. AWS MSK IAM/OAUTHBEARER authentication is not implemented by this change.
 
@@ -82,6 +86,7 @@ You may run multiple relay instances because rows are claimed with `SKIP LOCKED`
 - Consumer/database failure: the Kafka offset is not committed; the message is sought back for retry.
 - Duplicate delivery: the notification unique dedupe key prevents duplicate in-app records.
 - Redis unavailable: notification rows remain available through REST; only live WebSocket fanout is missed.
+- FCM unavailable: push attempts are retried with bounded backoff (8 attempts by default), then marked terminal on the notification row. The in-app inbox remains available. A worker crash after FCM acceptance but before recording the acknowledgement can cause a push replay; the stable `notification_id` lets the client deduplicate display.
 - Monitor pending outbox rows, oldest pending age, delivery attempts, dead-letter count, consumer lag, notification creation rate, and worker restarts.
 
 The worker is opt-in: until Kafka is configured and both worker processes are running, committed outbox rows accumulate safely in PostgreSQL and no Kafka-backed notification fanout occurs.
