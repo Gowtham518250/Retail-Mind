@@ -1,0 +1,87 @@
+# Kafka-backed event and notification pipeline
+
+## Architecture
+
+Retail Mind uses a transactional outbox rather than producing to Kafka from an HTTP request:
+
+1. A business transaction writes its existing durable `SyncEvent` and a sanitized `DomainEventOutbox` row in the same PostgreSQL transaction.
+2. The API commits. It does not wait for Kafka and does not fail checkout, billing, or stock updates when Kafka is unavailable.
+3. A separate relay process locks pending outbox rows with `FOR UPDATE SKIP LOCKED`, publishes them to Kafka, and marks them published only after broker acknowledgement.
+4. A consumer group reads the domain-event topic, projects supported events into `InAppNotification` rows, commits PostgreSQL, and only then commits the Kafka offset.
+5. After persistence, the consumer best-effort publishes `notification.created` over the existing Redis/WebSocket channel. The authenticated REST inbox is the durable source of truth if Redis is unavailable.
+
+This is **at-least-once delivery**, not an exactly-once claim. Kafka messages carry a stable `event_id`; notification writes use a unique `dedupe_key`, so consumer replays do not create duplicate inbox entries.
+
+## Events and notifications
+
+The outbox currently allows only these event types and projects them through a field allowlist:
+
+- `order.created` → new online order notification.
+- `order.payment_confirmed` → payment received notification.
+- `invoice.created` → invoice created notification.
+- `payment.updated` → invoice payment update notification.
+- `inventory.changed` → low-stock notification when the product is at/below its configured minimum.
+
+Low-stock alerts are deduplicated per product while unresolved. A later inventory event showing stock above minimum resolves the existing alert rather than creating more low-stock alerts. Customer contact details, payment references, free-form notes, and other unneeded fields are excluded from Kafka payloads.
+
+The owner inbox API is:
+
+- `GET /api/notifications?limit=50&unread_only=false`
+- `PATCH /api/notifications/{notification_id}/read`
+- `POST /api/notifications/read-all`
+
+All routes are owner-authenticated and query by the authenticated owner ID.
+
+## Kafka topics
+
+Create these topics before starting the workers:
+
+- `retailmind.domain-events.v1` — normal business events.
+- `retailmind.domain-events.dlq.v1` — outbox events that exceed delivery retries and malformed consumer messages.
+
+For a production cluster, choose partitions based on expected throughput and retain the shop ID as the Kafka message key. This preserves ordering for events within a shop. Replication factor must not exceed the number of available brokers; three replicas require at least three brokers.
+
+The application does not create or provision a Kafka cluster or topics automatically.
+
+## Configuration
+
+Set these values in the worker environment. On AWS Elastic Beanstalk, the values below are loaded from the allowlisted SSM parameters under the configured Retail Mind prefix.
+
+| Variable | Purpose |
+|---|---|
+| `KAFKA_BOOTSTRAP_SERVERS` | Broker host list, e.g. `broker-1:9092,broker-2:9092` |
+| `KAFKA_SECURITY_PROTOCOL` | `SASL_SSL` for a hosted secured cluster; `PLAINTEXT` only for isolated local development |
+| `KAFKA_SASL_MECHANISM` | `PLAIN`, `SCRAM-SHA-256`, or `SCRAM-SHA-512` |
+| `KAFKA_SASL_USERNAME` | Secret username when SASL is enabled |
+| `KAFKA_SASL_PASSWORD` | Secret password when SASL is enabled |
+| `KAFKA_CA_LOCATION` | Optional CA certificate file path |
+| `KAFKA_NOTIFICATION_TOPIC` | Default: `retailmind.domain-events.v1` |
+| `KAFKA_NOTIFICATION_DLQ_TOPIC` | Default: `retailmind.domain-events.dlq.v1` |
+| `KAFKA_NOTIFICATION_CONSUMER_GROUP` | Default: `retail-mind-notifications-v1` |
+
+Use a secret manager for credentials; never commit them to the repository or put them in application logs. The current adapter supports PLAIN and SCRAM SASL authentication. AWS MSK IAM/OAUTHBEARER authentication is not implemented by this change.
+
+The relay also supports bounded operational tuning through `KAFKA_OUTBOX_BATCH_SIZE`, `KAFKA_OUTBOX_IDLE_SECONDS`, `KAFKA_OUTBOX_MAX_ATTEMPTS`, `KAFKA_MESSAGE_TIMEOUT_MS`, and `KAFKA_COMPRESSION`. Defaults are safe for a small initial deployment.
+
+## Deployment
+
+1. Apply the schema migration: `alembic upgrade head` (revision `079_kafka_notifications`).
+2. Configure the secured Kafka broker connection and create both topics.
+3. Run two independent long-lived worker processes, separate from the Gunicorn/FastAPI web process:
+   - `python notification_worker.py relay`
+   - `python notification_worker.py consume`
+4. Configure the host/container supervisor to restart each worker on failure and collect its logs.
+5. Verify that the outbox relay advances `published_at`, the consumer group has no growing lag, and notifications appear in `GET /api/notifications`.
+
+You may run multiple relay instances because rows are claimed with `SKIP LOCKED`. Run consumer instances with the same consumer-group ID so Kafka distributes partitions across them. Ensure the database and broker network paths are reachable from the worker hosts.
+
+## Failure handling and operations
+
+- Kafka unavailable: business transactions still commit; outbox rows remain pending and are retried with exponential backoff.
+- Outbox delivery exceeds configured attempts: the relay sends the envelope to the DLQ and marks it dead-lettered only after DLQ broker acknowledgement.
+- Consumer/database failure: the Kafka offset is not committed; the message is sought back for retry.
+- Duplicate delivery: the notification unique dedupe key prevents duplicate in-app records.
+- Redis unavailable: notification rows remain available through REST; only live WebSocket fanout is missed.
+- Monitor pending outbox rows, oldest pending age, delivery attempts, dead-letter count, consumer lag, notification creation rate, and worker restarts.
+
+The worker is opt-in: until Kafka is configured and both worker processes are running, committed outbox rows accumulate safely in PostgreSQL and no Kafka-backed notification fanout occurs.
