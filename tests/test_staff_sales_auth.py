@@ -15,8 +15,12 @@ from invoices_billing import (
     get_next_bill_number,
     sync_offline_invoice,
     update_invoice_payment,
+    _resolve_invoice_seller_identity,
 )
-from models import Worker, WorkerBillingSession
+from models import (
+    Worker, WorkerBillingSession, WorkerIdentityArchive,
+    WorkerOfflineAttributionProof, Invoice, Attendance, LeaveRequest,
+)
 from attendance import (
     owner_shop_id,
     create_worker,
@@ -25,6 +29,7 @@ from attendance import (
     delete_worker,
 )
 from security import _validated_access_user_id
+from worker_deletion import hard_delete_worker
 from staff_sales import (
     WORKER_BILLING_SESSION_HOURS,
     WORKER_BILLING_TOKEN_TYPE,
@@ -101,10 +106,13 @@ def test_offline_seller_proof_is_a_distinct_sync_only_token():
 
     resolver = getsource(resolve_offline_seller_proof)
     assert "WORKER_OFFLINE_PROOF_TYPE" in resolver
-    assert "offline_attribution_hash == token_fingerprint(token)" in resolver
-    assert "offline_attribution_expires_at > now" in resolver
+    assert "proof_hash = token_fingerprint(token)" in resolver
+    assert "WorkerBillingSession.offline_attribution_hash == proof_hash" in resolver
+    assert "WorkerBillingSession.offline_attribution_expires_at > now" in resolver
     assert "WorkerBillingSession.revoked_at.is_(None)" in resolver
-    assert "worker.billing_auth_version" in resolver
+    assert "WorkerOfflineAttributionProof.offline_attribution_hash == proof_hash" in resolver
+    assert "WorkerIdentityArchive" in resolver
+    assert "WORKER_OFFLINE_PROOF_ROLE" in resolver
 
 
 def test_worker_login_issues_separate_offline_seller_proof():
@@ -128,12 +136,19 @@ def test_invoice_attribution_marks_only_server_verified_workers():
     assert "sold_by_worker_id" not in fields
     manual = getsource(create_invoice)
     offline = getsource(sync_offline_invoice)
-    assert 'seller_attribution_source=(' in manual
-    assert 'seller_attribution_source=(' in offline
-    assert '"AUTHENTICATED_WORKER" if current_user.get("worker_id") else "OWNER"' in manual
-    assert '"AUTHENTICATED_WORKER" if seller_worker_id else "OWNER"' in offline
-    assert 'sold_by_worker_id=seller_worker_id' in offline
-    assert 'sold_by_worker_id=current_user.get("worker_id")' not in offline
+    resolver = getsource(_resolve_invoice_seller_identity)
+    assert "_resolve_invoice_seller_identity(db, current_user, shop_id)" in manual
+    assert "_resolve_invoice_seller_identity(db, current_user, shop_id)" in offline
+    assert "seller_attribution_source=seller_source" in manual
+    assert "seller_attribution_source=seller_source" in offline
+    assert "sold_by_worker_id=seller_worker_id" in manual
+    assert "sold_by_worker_id=seller_worker_id" in offline
+    assert "sold_by_worker_id_snapshot=seller_worker_id" in manual
+    assert "sold_by_worker_name_snapshot=seller_worker_name" in offline
+    assert 'actor.get("worker_id")' in resolver
+    assert "with_for_update()" in resolver
+    assert "data.sold_by_worker_id" not in manual
+    assert "data.sold_by_worker_id" not in offline
 
 
 def test_legacy_seller_ids_are_not_ranked_as_authenticated_workers():
@@ -227,9 +242,10 @@ def test_clients_cannot_submit_seller_identity():
     assert "sold_by_worker_id" not in fields
     manual = getsource(create_invoice)
     offline = getsource(sync_offline_invoice)
-    assert 'sold_by_worker_id=current_user.get("worker_id")' in manual
-    assert 'seller_worker_id = current_user.get("worker_id")' in offline
-    assert 'sold_by_worker_id=seller_worker_id' in offline
+    assert "_resolve_invoice_seller_identity(db, current_user, shop_id)" in manual
+    assert "_resolve_invoice_seller_identity(db, current_user, shop_id)" in offline
+    assert "seller_source" in manual and "seller_worker_id" in manual
+    assert "seller_source" in offline and "seller_worker_id" in offline
     assert "data.sold_by_worker_id" not in manual
     assert "data.sold_by_worker_id" not in offline
 
@@ -263,13 +279,28 @@ def test_worker_directory_management_is_owner_only():
         assert _route_dependency(route, parameter).__name__ == "owner_shop_id"
 
 
-def test_attendance_worker_delete_preserves_historical_identity():
+def test_attendance_worker_delete_physically_removes_worker_and_preserves_history():
     attendance_source = read_source("attendance.py")
     delete = attendance_source.split('@router.delete("/workers/{worker_id}")', 1)[1].split("# ==================== PYDANTIC MODELS", 1)[0]
-    assert 'worker.status = "inactive"' in delete
-    assert "db.delete(worker)" not in delete
-    assert "WorkerBillingSession" in delete
-    assert "billing_auth_version" in delete
+    service = getsource(hard_delete_worker)
+    assert "hard_delete_worker(db, shop_id=user_id, worker_id=worker_id)" in delete
+    assert "db.delete(worker)" in service
+    assert "WorkerIdentityArchive" in service
+    assert "Invoice.sold_by_worker_id_snapshot" in service
+    assert "sales.sold_by_worker_id_snapshot" in service
+    assert "Attendance.worker_id_snapshot" in service
+    assert "LeaveRequest.worker_id_snapshot" in service
+    assert "WorkerOfflineAttributionProof" in service
+    assert "offline_attribution_expires_at > now" in service
+    assert "WorkerBillingSession.worker_id == worker_id" in service
+
+
+def test_worker_history_snapshot_columns_are_not_foreign_keys():
+    assert not Invoice.__table__.c.sold_by_worker_id_snapshot.foreign_keys
+    assert not Attendance.__table__.c.worker_id_snapshot.foreign_keys
+    assert not LeaveRequest.__table__.c.worker_id_snapshot.foreign_keys
+    assert not WorkerIdentityArchive.__table__.c.worker_id.foreign_keys
+    assert not WorkerOfflineAttributionProof.__table__.c.worker_id.foreign_keys
 
 
 def test_subscription_middleware_validates_cashier_session_before_mutations():

@@ -5,7 +5,9 @@ Check-in/Check-out, Attendance tracking, Leave management, Attendance analytics
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
-from sqlalchemy import and_, func, desc
+from sqlalchemy import and_, func, desc, or_
+from sqlalchemy.exc import IntegrityError
+from worker_pins import ensure_unique_worker_pin
 from pydantic import BaseModel, Field
 from datetime import datetime, date, time, timedelta
 from typing import List, Optional
@@ -15,7 +17,7 @@ import uuid
 import logging
 from db import sessionLocal, get_db
 from security import get_current_user as check_current_user, owner_only
-from models import Attendance, AttendanceStatus, LeaveRequest, User, Worker
+from models import Attendance, AttendanceStatus, LeaveRequest, User, Worker, WorkerIdentityArchive
 from durable_sync import append_sync_event
 from realtime import publish_realtime_event
 
@@ -266,22 +268,22 @@ def _completed_session_message(meta, current_key):
 # ==================== PYDANTIC MODELS FOR WORKERS ====================
 
 class WorkerCreate(BaseModel):
-    name: str
-    phone: Optional[str] = ""
-    address: Optional[str] = ""
-    salary: float = 0
-    assigned_work: Optional[str] = ""
-    position: Optional[str] = "Staff"
-    pin: Optional[str] = Field(default="", pattern=r"^(?:[0-9]{4})?$", max_length=4)
+    name: str = Field(..., min_length=2, max_length=100)
+    phone: Optional[str] = Field(default="", max_length=20)
+    address: Optional[str] = Field(default="", max_length=500)
+    salary: float = Field(..., gt=0)
+    assigned_work: Optional[str] = Field(default="", max_length=200)
+    position: Optional[str] = Field(default="Staff", max_length=100)
+    pin: str = Field(..., min_length=4, max_length=4, pattern=r"^[0-9]{4}$")
 
 class WorkerUpdate(BaseModel):
-    name: Optional[str] = None
-    phone: Optional[str] = None
-    address: Optional[str] = None
-    salary: Optional[float] = None
-    assigned_work: Optional[str] = None
-    position: Optional[str] = None
-    pin: Optional[str] = Field(default=None, pattern=r"^(?:[0-9]{4})?$", max_length=4)
+    name: Optional[str] = Field(default=None, min_length=2, max_length=100)
+    phone: Optional[str] = Field(default=None, max_length=20)
+    address: Optional[str] = Field(default=None, max_length=500)
+    salary: Optional[float] = Field(default=None, gt=0)
+    assigned_work: Optional[str] = Field(default=None, max_length=200)
+    position: Optional[str] = Field(default=None, max_length=100)
+    pin: Optional[str] = Field(default=None, min_length=4, max_length=4, pattern=r"^[0-9]{4}$")
 
 def _worker_public_payload(worker) -> dict:
     """Return worker profile fields without disclosing the attendance PIN."""
@@ -307,18 +309,25 @@ def create_worker(
     db: Session = Depends(get_db)
 ):
     """Create a new worker for a shopkeeper"""
+    pin = ensure_unique_worker_pin(db, shop_id=user_id, pin=worker_data.pin)
     worker = Worker(
         shopkeeper_id=user_id,
-        **worker_data.dict()
+        **{**worker_data.dict(), "pin": pin}
     )
     db.add(worker)
     try:
         db.commit()
         db.refresh(worker)
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="This attendance PIN is already assigned to another worker in your shop.",
+        ) from exc
     except Exception as e:
         db.rollback()
         logging.getLogger(__name__).exception('Failed to create worker')
-        raise HTTPException(status_code=500, detail="Failed to create worker. Please try again.")
+        raise HTTPException(status_code=500, detail="Failed to create worker. Please try again.") from e
     return _worker_public_payload(worker)
 
 @router.get("/workers")
@@ -344,7 +353,10 @@ def get_workers(
                 Worker.join_date,
                 Worker.status,
             )
-            .filter(Worker.shopkeeper_id == user_id)
+            .filter(
+                Worker.shopkeeper_id == user_id,
+                func.lower(func.coalesce(Worker.status, "active")) == "active",
+            )
             .order_by(Worker.id.asc())
             .all()
         )
@@ -375,16 +387,26 @@ def update_worker(
     if not worker:
         raise HTTPException(status_code=404, detail="Worker not found")
     
-    update_data = data.dict(exclude_unset=True)
+    update_data = data.dict(exclude_unset=True, exclude_none=True)
+    if update_data.get("pin") is not None:
+        update_data["pin"] = ensure_unique_worker_pin(
+            db, shop_id=user_id, pin=update_data["pin"], exclude_worker_id=worker_id
+        )
     for key, value in update_data.items():
         setattr(worker, key, value)
     try:
         db.commit()
         db.refresh(worker)
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="This attendance PIN is already assigned to another worker in your shop.",
+        ) from exc
     except Exception as e:
         db.rollback()
         logging.getLogger(__name__).exception('Failed to update worker')
-        raise HTTPException(status_code=500, detail="Failed to update worker. Please try again.")
+        raise HTTPException(status_code=500, detail="Failed to update worker. Please try again.") from e
     return _worker_public_payload(worker)
 
 @router.delete("/workers/{worker_id}")
@@ -393,40 +415,26 @@ def delete_worker(
     user_id: int = Depends(owner_shop_id),
     db: Session = Depends(get_db)
 ):
-    """Deactivate a worker without deleting attendance or attributed sales history."""
-    from models import WorkerBillingSession
+    """Permanently remove the worker profile while retaining attributable history."""
+    from worker_deletion import hard_delete_worker
 
-    worker = db.query(Worker).filter(
-        Worker.id == worker_id,
-        Worker.shopkeeper_id == user_id,
-    ).with_for_update().first()
-    if not worker:
-        raise HTTPException(status_code=404, detail="Worker not found")
-
-    worker.status = "inactive"
-    worker.billing_pin_hash = None
-    worker.billing_auth_version = int(worker.billing_auth_version or 1) + 1
-    worker.billing_pin_failed_attempts = 0
-    worker.billing_pin_locked_until = None
-    now = datetime.utcnow()
-    db.query(WorkerBillingSession).filter(
-        WorkerBillingSession.worker_id == worker_id,
-        WorkerBillingSession.shop_id == user_id,
-        WorkerBillingSession.revoked_at.is_(None),
-    ).update({"revoked_at": now}, synchronize_session=False)
     try:
+        result = hard_delete_worker(db, shop_id=user_id, worker_id=worker_id)
         db.commit()
-    except Exception as e:
+    except HTTPException:
         db.rollback()
-        logging.getLogger(__name__).exception("Failed to deactivate worker")
-        raise HTTPException(status_code=500, detail="Failed to deactivate worker. Please try again.")
-    return {
-        "message": "Worker deactivated. Historical attendance and sales records were retained.",
-        "worker_id": worker_id,
-        "status": "inactive",
-        "billing_sessions_revoked": True,
-    }
+        raise
+    except Exception as exc:
+        db.rollback()
+        logging.getLogger(__name__).exception("Failed to hard-delete worker")
+        raise HTTPException(status_code=500, detail="Failed to remove worker. Please try again.") from exc
 
+    return {
+        "success": True,
+        **result,
+        "deleted": True,
+        "message": "Worker profile and access were permanently removed. Historical sales, attendance and leave records remain available.",
+    }
 
 # ==================== PYDANTIC MODELS ====================
 
@@ -1038,15 +1046,23 @@ def get_employee_attendance(
 ):
     """Get attendance records for an employee"""
     worker = db.query(Worker).filter(Worker.id == employee_id).first()
+    archived_worker = None
     if worker:
         if worker.shopkeeper_id != current_user_id:
             raise HTTPException(status_code=403, detail="You can only view your own workers' attendance")
     else:
-        if employee_id != current_user_id:
-            raise HTTPException(status_code=403, detail="You can only view your own attendance")
-    
-    if worker:
-        query = db.query(Attendance).filter(Attendance.worker_id == worker.id)
+        archived_worker = db.query(WorkerIdentityArchive).filter(
+            WorkerIdentityArchive.worker_id == employee_id,
+            WorkerIdentityArchive.shop_id == current_user_id,
+        ).first()
+        if archived_worker is None and employee_id != current_user_id:
+            raise HTTPException(status_code=404, detail="Employee not found")
+
+    if worker or archived_worker:
+        query = db.query(Attendance).filter(
+            Attendance.employee_id == current_user_id,
+            or_(Attendance.worker_id == employee_id, Attendance.worker_id_snapshot == employee_id),
+        )
     else:
         query = db.query(Attendance).filter(Attendance.employee_id == employee_id)
     
@@ -1078,7 +1094,7 @@ def get_employee_attendance(
         records_out.append({
             "id": r.id,
             "employee_id": r.employee_id,
-            "worker_id": r.worker_id,
+            "worker_id": r.worker_id or r.worker_id_snapshot,
             "attendance_date": str(r.attendance_date),
             "check_in_time": _serialize_attendance_time(r.check_in_time),
             "check_out_time": _serialize_attendance_time(r.check_out_time),
@@ -1108,13 +1124,19 @@ def get_attendance_by_date(
 
     if employee_id is not None:
         worker = db.query(Worker).filter(Worker.id == employee_id).first()
+        archived_worker = db.query(WorkerIdentityArchive).filter(
+            WorkerIdentityArchive.worker_id == employee_id,
+            WorkerIdentityArchive.shop_id == current_user_id,
+        ).first() if worker is None else None
         if worker is not None:
             if worker.shopkeeper_id != current_user_id:
                 raise HTTPException(status_code=403, detail="You can only view your own workers' attendance")
-            query = query.filter(Attendance.worker_id == worker.id)
+            query = query.filter(or_(Attendance.worker_id == worker.id, Attendance.worker_id_snapshot == worker.id))
+        elif archived_worker is not None:
+            query = query.filter(Attendance.employee_id == current_user_id, Attendance.worker_id_snapshot == employee_id)
         else:
             if employee_id != current_user_id:
-                raise HTTPException(status_code=403, detail="You can only view your own attendance")
+                raise HTTPException(status_code=404, detail="Employee not found")
             query = query.filter(Attendance.employee_id == current_user_id)
     else:
         query = query.filter(Attendance.employee_id == current_user_id)
@@ -1228,14 +1250,18 @@ def get_leave_requests(
 
     if employee_id is not None:
         worker = db.query(Worker).filter(Worker.id == employee_id).first()
+        archived_worker = db.query(WorkerIdentityArchive).filter(
+            WorkerIdentityArchive.worker_id == employee_id,
+            WorkerIdentityArchive.shop_id == current_user_id,
+        ).first() if worker is None else None
         if worker and worker.shopkeeper_id != current_user_id:
             raise HTTPException(status_code=403, detail="You can only view your own workers' leave requests")
-        if not worker and employee_id != current_user_id:
-            raise HTTPException(status_code=403, detail="Employee not found")
-        # A worker id filters on the stored worker; the owner's own id means
-        # "leave requested for the owner" (no worker attached).
+        if not worker and not archived_worker and employee_id != current_user_id:
+            raise HTTPException(status_code=404, detail="Employee not found")
         if worker:
-            query = query.filter(LeaveRequest.worker_id == worker.id)
+            query = query.filter(or_(LeaveRequest.worker_id == worker.id, LeaveRequest.worker_id_snapshot == worker.id))
+        elif archived_worker:
+            query = query.filter(LeaveRequest.worker_id_snapshot == employee_id)
         else:
             query = query.filter(LeaveRequest.worker_id.is_(None))
 
@@ -1356,16 +1382,16 @@ def _attendance_analytics_records(
     )
     if include_all_workers:
         if worker_id is not None:
-            legacy_query = legacy_query.filter(Attendance.worker_id == worker_id)
+            legacy_query = legacy_query.filter(or_(Attendance.worker_id == worker_id, Attendance.worker_id_snapshot == worker_id))
     elif worker_id is None:
         legacy_query = legacy_query.filter(Attendance.worker_id.is_(None))
     else:
-        legacy_query = legacy_query.filter(Attendance.worker_id == worker_id)
+        legacy_query = legacy_query.filter(or_(Attendance.worker_id == worker_id, Attendance.worker_id_snapshot == worker_id))
 
     for legacy in legacy_query.all():
         key = (
             int(legacy.employee_id),
-            int(legacy.worker_id) if legacy.worker_id is not None else None,
+            int(legacy.worker_id_snapshot or legacy.worker_id) if (legacy.worker_id_snapshot is not None or legacy.worker_id is not None) else None,
             legacy.attendance_date,
         )
         sessions, total_hours = _session_breakdown(legacy)
@@ -1516,13 +1542,19 @@ def get_employee_analytics(
 ):
     """Get analytics for a worker belonging to the authenticated shopkeeper, or the shopkeeper."""
     worker = db.query(Worker).filter(Worker.id == employee_id).first()
+    archived_worker = db.query(WorkerIdentityArchive).filter(
+        WorkerIdentityArchive.worker_id == employee_id,
+        WorkerIdentityArchive.shop_id == current_user_id,
+    ).first() if worker is None else None
     if worker:
         if worker.shopkeeper_id != current_user_id:
             raise HTTPException(status_code=403, detail="You can only view your own workers' analytics")
         selected_worker_id = worker.id
+    elif archived_worker:
+        selected_worker_id = archived_worker.worker_id
     else:
         if employee_id != current_user_id:
-            raise HTTPException(status_code=403, detail="You can only view your own attendance analytics")
+            raise HTTPException(status_code=404, detail="Employee not found")
         selected_worker_id = None
 
     days = max(1, min(days, 366))

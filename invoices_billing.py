@@ -33,7 +33,8 @@ from db import get_db
 from models import (
     Invoice, InvoiceLineItem, Product, Customer, FlashSale,
     UniversalTransaction, StockMovement, ShopExpense, Payment, PaymentMethod,
-    PaymentStatus, InvoiceStatus, OnlineOrder, ShopProfile, VerifiedPaymentIntent
+    PaymentStatus, InvoiceStatus, OnlineOrder, ShopProfile, VerifiedPaymentIntent,
+    Worker, WorkerIdentityArchive,
 )
 from security import owner_only, worker_or_owner, sanitize_input, resolve_shop_id
 from staff_sales import get_billing_actor
@@ -43,6 +44,45 @@ from audit_logging import AuditAction, AuditService
 
 router = APIRouter(prefix="/api/invoices", tags=["invoices & billing"])
 logger = logging.getLogger(__name__)
+
+
+def _resolve_invoice_seller_identity(db: Session, actor: dict, shop_id: int):
+    """Resolve seller identity from validated auth, never client-supplied data."""
+    worker_id = actor.get("worker_id")
+    if not worker_id:
+        return "OWNER", None, None
+    try:
+        worker_id = int(worker_id)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=401, detail="Invalid worker billing identity.")
+
+    worker = db.query(Worker).filter(
+        Worker.id == worker_id,
+        Worker.shopkeeper_id == int(shop_id),
+    ).with_for_update().first()
+    if worker is not None:
+        if str(worker.status or "active").strip().casefold() != "active":
+            raise HTTPException(status_code=401, detail="Worker billing access is no longer active.")
+        if not actor.get("offline_attribution") and not worker.billing_pin_hash:
+            raise HTTPException(status_code=401, detail="Worker billing access is no longer active.")
+        return "AUTHENTICATED_WORKER", worker_id, str(worker.name or actor.get("worker_name") or "Worker")[:100]
+
+    # Only the sync-only offline proof flow may write after a worker is deleted.
+    if not actor.get("offline_attribution"):
+        raise HTTPException(status_code=401, detail="Worker billing access is no longer active.")
+    archived = db.query(WorkerIdentityArchive).filter(
+        WorkerIdentityArchive.worker_id == worker_id,
+        WorkerIdentityArchive.shop_id == int(shop_id),
+    ).first()
+    if archived is None:
+        raise HTTPException(status_code=401, detail="Archived worker identity is unavailable.")
+    return "AUTHENTICATED_WORKER", worker_id, str(archived.worker_name or actor.get("worker_name") or "Worker")[:100]
+
+
+def _invoice_seller_matches(existing: Invoice, seller_source: str, worker_id: int | None) -> bool:
+    stored_source = str(existing.seller_attribution_source or "OWNER").upper()
+    stored_worker_id = existing.sold_by_worker_id_snapshot or existing.sold_by_worker_id
+    return stored_source == seller_source and stored_worker_id == worker_id
 
 
 def _invoice_replay_matches(existing: Invoice, data: "InvoiceSyncCreate", invoice_number: str) -> bool:
@@ -1030,6 +1070,7 @@ def sync_offline_invoice(
     Uses transaction-based approach for data integrity.
     """
     shop_id = resolve_shop_id(current_user)
+    seller_source, seller_worker_id, seller_worker_name = _resolve_invoice_seller_identity(db, current_user, shop_id)
     invoice_number = sanitize_input(data.invoice_number, "invoice_number")
 
     if data.offline_id:
@@ -1039,6 +1080,8 @@ def sync_offline_invoice(
         ).first()
         if existing:
             if _invoice_replay_matches(existing, data, invoice_number):
+                if not _invoice_seller_matches(existing, seller_source, seller_worker_id):
+                    raise HTTPException(status_code=409, detail="Invoice retry seller identity does not match the original sale.")
                 return _already_synced_invoice(existing)
             raise HTTPException(
                 status_code=409,
@@ -1052,6 +1095,8 @@ def sync_offline_invoice(
 
     if existing:
         if _invoice_replay_matches(existing, data, invoice_number):
+            if not _invoice_seller_matches(existing, seller_source, seller_worker_id):
+                raise HTTPException(status_code=409, detail="Invoice retry seller identity does not match the original sale.")
             return _already_synced_invoice(existing)
         raise HTTPException(
             status_code=409,
@@ -1219,9 +1264,6 @@ def sync_offline_invoice(
                     ),
                 )
 
-        # Seller identity comes exclusively from the validated billing session.
-        seller_worker_id = current_user.get("worker_id")
-
         invoice = Invoice(
             user_id=shop_id,
             customer_id=customer_id,
@@ -1240,9 +1282,7 @@ def sync_offline_invoice(
             payment_status=resolved_payment_status,
             payment_method=_normalize_invoice_payment_method(data.payment_method),
             source="OFFLINE_SYNC",
-            seller_attribution_source=(
-                "AUTHENTICATED_WORKER" if seller_worker_id else "OWNER"
-            ),
+            seller_attribution_source=seller_source,
             notes=sanitize_input(
                 (
                     (data.notes or "").strip()
@@ -1255,6 +1295,8 @@ def sync_offline_invoice(
                 "notes",
             ),
             sold_by_worker_id=seller_worker_id,
+            sold_by_worker_id_snapshot=seller_worker_id,
+            sold_by_worker_name_snapshot=seller_worker_name,
         )
         db.add(invoice)
         db.flush()
@@ -1620,6 +1662,7 @@ def create_invoice(
     current_user: dict = Depends(get_billing_actor),
 ):
     shop_id = resolve_shop_id(current_user)
+    seller_source, seller_worker_id, seller_worker_name = _resolve_invoice_seller_identity(db, current_user, shop_id)
     invoice_number = sanitize_input(data.invoice_number, "invoice_number")
     ai_assistant_invoice = bool(
         re.fullmatch(
@@ -1798,10 +1841,10 @@ def create_invoice(
         # downstream analytics can distinguish assistant-created bills from
         # manually entered bills without excluding either from receivables.
         source="AI_ASSISTANT" if ai_assistant_invoice else "MANUAL_ENTRY",
-        sold_by_worker_id=current_user.get("worker_id"),
-        seller_attribution_source=(
-            "AUTHENTICATED_WORKER" if current_user.get("worker_id") else "OWNER"
-        ),
+        sold_by_worker_id=seller_worker_id,
+        seller_attribution_source=seller_source,
+        sold_by_worker_id_snapshot=seller_worker_id,
+        sold_by_worker_name_snapshot=seller_worker_name,
         notes=sanitize_input(
             (
                 (data.notes or "").strip()

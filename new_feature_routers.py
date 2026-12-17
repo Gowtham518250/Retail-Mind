@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Body, Query
+from fastapi import APIRouter, Depends, HTTPException, Body, Query, Header
 from sqlalchemy.orm import Session
 from datetime import date, datetime, timedelta
 from datetime_utils import utc_now_naive
@@ -23,13 +23,14 @@ from occasion_service import OccasionService
 from report_service import ReportService
 from upi_ledger_service import UpiLedgerService
 # Auth & Models
-from security import get_current_user as check_current_user
+from security import get_current_user as check_current_user, resolve_shop_id
 from models import (
     User, ShopProfile, sales, Invoice, InvoiceLineItem, 
     Payment, KhataBalance, KhataHistory, ShopExpense, Worker, Product
 )
 from durable_sync import append_sync_event
 from realtime import publish_realtime_event
+from staff_sales import get_billing_actor
 
 router = APIRouter(prefix="/api", tags=["New Features"])
 
@@ -837,15 +838,21 @@ def _money_for_sync(value) -> Decimal:
     return Decimal(str(value or 0)).quantize(_MONEY)
 
 
-def _assert_sale_replay_matches(existing, sale_date, product_name, price, quantity, total) -> None:
+def _assert_sale_replay_matches(
+    existing, sale_date, product_name, price, quantity, total,
+    seller_source="OWNER", seller_worker_id=None,
+) -> None:
+    stored_worker_id = existing.sold_by_worker_id_snapshot or existing.sold_by_worker_id
     if not (
         existing.sale_date == sale_date
         and str(existing.product_name or "").strip().casefold() == product_name.strip().casefold()
         and _money_for_sync(existing.price) == _money_for_sync(price)
         and int(existing.quantity or 0) == int(quantity)
         and _money_for_sync(existing.total) == _money_for_sync(total)
+        and str(existing.seller_attribution_source or "OWNER").upper() == seller_source
+        and stored_worker_id == seller_worker_id
     ):
-        raise HTTPException(status_code=409, detail="Idempotency key was already used for a different sale payload.")
+        raise HTTPException(status_code=409, detail="Idempotency key was already used for a different sale or seller.")
 
 
 def _assert_expense_replay_matches(existing, expense_date, category, amount, description) -> None:
@@ -862,11 +869,27 @@ def _assert_expense_replay_matches(existing, expense_date, category, amount, des
 async def sync_sales_batch(
     payload: dict = Body(...),
     idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
-    user_id: int = Depends(check_current_user),
+    actor: dict = Depends(get_billing_actor),
     db: Session = Depends(get_db),
 ):
-    """Bulk sync sales records from mobile app - retry-safe."""
+    """Bulk sync sales records from a validated owner or worker billing session."""
     try:
+        user_id = resolve_shop_id(actor)
+        seller_worker_id = actor.get("worker_id")
+        seller_source = "OWNER"
+        seller_worker_name = None
+        if seller_worker_id:
+            seller_worker_id = int(seller_worker_id)
+            worker = db.query(Worker).filter(
+                Worker.id == seller_worker_id,
+                Worker.shopkeeper_id == user_id,
+            ).with_for_update().first()
+            if worker is None or str(worker.status or "active").strip().casefold() != "active":
+                raise HTTPException(status_code=401, detail="Worker billing access is no longer active.")
+            seller_source = "AUTHENTICATED_WORKER"
+            seller_worker_name = str(worker.name or actor.get("worker_name") or "Worker")[:100]
+        else:
+            seller_worker_id = None
         sales_items = _sync_items(payload, MAX_SYNC_ITEMS)
         keyer = ItemKeyer("sale", _batch_key(payload, idempotency_key))
         synced_count = 0
@@ -901,6 +924,10 @@ async def sync_sales_batch(
                         total=total,
                         sale_date=sale_date,
                         idempotency_key=key,
+                        seller_attribution_source=seller_source,
+                        sold_by_worker_id=seller_worker_id,
+                        sold_by_worker_id_snapshot=seller_worker_id,
+                        sold_by_worker_name_snapshot=seller_worker_name,
                     ))
                     db.flush()
                 synced_count += 1
@@ -910,7 +937,7 @@ async def sync_sales_batch(
                 ).first()
                 if existing is None:
                     raise
-                _assert_sale_replay_matches(existing, sale_date, product_name, price, quantity, total)
+                _assert_sale_replay_matches(existing, sale_date, product_name, price, quantity, total, seller_source, seller_worker_id)
                 duplicate_count += 1
 
         db.commit()

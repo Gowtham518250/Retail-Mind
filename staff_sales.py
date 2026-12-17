@@ -26,6 +26,8 @@ from models import (
     User,
     Worker,
     WorkerBillingSession,
+    WorkerIdentityArchive,
+    WorkerOfflineAttributionProof,
 )
 from rate_limiter import rate_limit_endpoint
 from sales_recognition import recognized_invoice_filters
@@ -166,33 +168,59 @@ def resolve_offline_seller_proof(db: Session, token: str, payload: dict) -> dict
         User.user_type == "OWNER",
         User.is_active.is_(True),
     ).first()
+    if owner is None:
+        raise HTTPException(status_code=401, detail="Offline seller access is no longer active.")
     worker = db.query(Worker).filter(
         Worker.id == worker_id,
         Worker.shopkeeper_id == shop_id,
     ).first()
-    if owner is None or not _active_worker(worker) or not worker.billing_pin_hash:
-        raise HTTPException(status_code=401, detail="Offline seller access is no longer active.")
-    if int(worker.billing_auth_version or 1) != token_version:
-        raise HTTPException(status_code=401, detail="Offline seller proof has been revoked.")
+    proof_hash = token_fingerprint(token)
 
-    session = db.query(WorkerBillingSession).filter(
-        WorkerBillingSession.id == session_id,
-        WorkerBillingSession.worker_id == worker_id,
-        WorkerBillingSession.shop_id == shop_id,
-        WorkerBillingSession.offline_attribution_hash == token_fingerprint(token),
-        WorkerBillingSession.offline_attribution_expires_at > now,
-        WorkerBillingSession.revoked_at.is_(None),
-    ).first()
-    if session is None:
-        raise HTTPException(status_code=401, detail="Offline seller proof has expired or been revoked.")
+    # While the worker remains active, validate against the original session.
+    if worker is not None:
+        if not _active_worker(worker) or not worker.billing_pin_hash:
+            raise HTTPException(status_code=401, detail="Offline seller access is no longer active.")
+        if int(worker.billing_auth_version or 1) != token_version:
+            raise HTTPException(status_code=401, detail="Offline seller proof has been revoked.")
+        session = db.query(WorkerBillingSession).filter(
+            WorkerBillingSession.id == session_id,
+            WorkerBillingSession.worker_id == worker_id,
+            WorkerBillingSession.shop_id == shop_id,
+            WorkerBillingSession.offline_attribution_hash == proof_hash,
+            WorkerBillingSession.offline_attribution_expires_at > now,
+            WorkerBillingSession.revoked_at.is_(None),
+        ).first()
+        if session is None:
+            raise HTTPException(status_code=401, detail="Offline seller proof has expired or been revoked.")
+        worker_name = worker.name
+    else:
+        # Hard deletion removes normal sessions and all ordinary worker access.
+        # Only the previously copied, short-lived proof can identify an already
+        # queued sale on this dedicated sync route.
+        archived = db.query(WorkerIdentityArchive).filter(
+            WorkerIdentityArchive.worker_id == worker_id,
+            WorkerIdentityArchive.shop_id == shop_id,
+        ).first()
+        grant = db.query(WorkerOfflineAttributionProof).filter(
+            WorkerOfflineAttributionProof.worker_id == worker_id,
+            WorkerOfflineAttributionProof.shop_id == shop_id,
+            WorkerOfflineAttributionProof.session_id == session_id,
+            WorkerOfflineAttributionProof.billing_auth_version == token_version,
+            WorkerOfflineAttributionProof.offline_attribution_hash == proof_hash,
+            WorkerOfflineAttributionProof.expires_at > now,
+        ).first()
+        if archived is None or grant is None:
+            raise HTTPException(status_code=401, detail="Offline seller proof has expired or been revoked.")
+        worker_name = archived.worker_name
+        session_id = grant.session_id
 
     return {
         "user_id": shop_id,
         "shop_id": shop_id,
         "worker_id": worker_id,
-        "worker_name": worker.name,
+        "worker_name": worker_name,
         "role": WORKER_BILLING_TOKEN_ROLE,
-        "session_id": session.id,
+        "session_id": session_id,
         "offline_attribution": True,
         "payload": payload,
     }
@@ -265,7 +293,10 @@ def _recognized_invoice_query(db: Session, shop_id: int, start_utc, end_utc):
 
 def _worker_sales_summary(db: Session, shop_id: int, worker_id: int, start_utc, end_utc) -> dict:
     invoices = _recognized_invoice_query(db, shop_id, start_utc, end_utc).filter(
-        Invoice.sold_by_worker_id == worker_id,
+        or_(
+            Invoice.sold_by_worker_id == worker_id,
+            Invoice.sold_by_worker_id_snapshot == worker_id,
+        ),
         Invoice.seller_attribution_source == "AUTHENTICATED_WORKER",
     )
     bill_count, total_sales = invoices.with_entities(
@@ -707,49 +738,108 @@ def get_staff_sales_leaderboard(
     current_user: dict = Depends(owner_only),
     db: Session = Depends(get_db),
 ):
-    """Owner-only ranking; only backend-authenticated worker attribution is ranked."""
+    """Owner-only sales ranking that retains deleted workers through snapshots."""
     shop_id = int(current_user["user_id"])
     _start_date, _end_date, start_utc, end_utc = _performance_range(days, start_date, end_date)
 
+    seller_worker_key = func.coalesce(
+        Invoice.sold_by_worker_id_snapshot,
+        Invoice.sold_by_worker_id,
+    )
     verified_worker_join = and_(
-        Worker.id == Invoice.sold_by_worker_id,
+        Worker.id == seller_worker_key,
         Worker.shopkeeper_id == shop_id,
         Invoice.seller_attribution_source == "AUTHENTICATED_WORKER",
     )
-    invoice_rows = (
+    archived_worker_join = and_(
+        WorkerIdentityArchive.worker_id == seller_worker_key,
+        WorkerIdentityArchive.shop_id == shop_id,
+        Invoice.seller_attribution_source == "AUTHENTICATED_WORKER",
+    )
+    seller_name = func.coalesce(
+        Worker.name,
+        WorkerIdentityArchive.worker_name,
+        Invoice.sold_by_worker_name_snapshot,
+    )
+    seller_position = func.coalesce(Worker.position, WorkerIdentityArchive.position)
+
+    base_query = (
         _recognized_invoice_query(db, shop_id, start_utc, end_utc)
+        .filter(Invoice.seller_attribution_source == "AUTHENTICATED_WORKER")
         .outerjoin(Worker, verified_worker_join)
-        .with_entities(
-            Worker.id,
-            Worker.name,
-            Worker.position,
+        .outerjoin(WorkerIdentityArchive, archived_worker_join)
+    )
+    invoice_rows = (
+        base_query.with_entities(
+            seller_worker_key,
+            seller_name,
+            seller_position,
             func.count(Invoice.id),
             func.coalesce(func.sum(Invoice.total_amount), 0),
         )
-        .group_by(Worker.id, Worker.name, Worker.position)
+        .group_by(seller_worker_key, seller_name, seller_position)
         .all()
     )
     units_rows = (
         db.query(
-            Worker.id,
+            seller_worker_key,
             func.coalesce(func.sum(InvoiceLineItem.quantity), 0),
             func.count(distinct(InvoiceLineItem.product_id)),
         )
         .join(Invoice, Invoice.id == InvoiceLineItem.invoice_id)
         .outerjoin(Worker, verified_worker_join)
+        .outerjoin(WorkerIdentityArchive, archived_worker_join)
         .filter(
             Invoice.user_id == shop_id,
             Invoice.created_at >= start_utc,
             Invoice.created_at < end_utc,
             Invoice.status.notin_([InvoiceStatus.CANCELLED, InvoiceStatus.DRAFT]),
+            Invoice.seller_attribution_source == "AUTHENTICATED_WORKER",
             *recognized_invoice_filters(),
         )
-        .group_by(Worker.id)
+        .group_by(seller_worker_key)
         .all()
     )
     units_by_worker = {
         worker_id: {"items_sold": float(quantity or 0), "unique_products": int(unique_count or 0)}
         for worker_id, quantity, unique_count in units_rows
+    }
+
+    # Owner sales are reported separately using the shop owner's tenant ID.
+    owner_bill_count, owner_total_sales = (
+        _recognized_invoice_query(db, shop_id, start_utc, end_utc)
+        .filter(Invoice.seller_attribution_source == "OWNER")
+        .with_entities(
+            func.count(Invoice.id),
+            func.coalesce(func.sum(Invoice.total_amount), 0),
+        )
+        .one()
+    )
+    owner_item_stats = (
+        db.query(
+            func.coalesce(func.sum(InvoiceLineItem.quantity), 0),
+            func.count(distinct(InvoiceLineItem.product_id)),
+        )
+        .join(Invoice, Invoice.id == InvoiceLineItem.invoice_id)
+        .filter(
+            Invoice.user_id == shop_id,
+            Invoice.created_at >= start_utc,
+            Invoice.created_at < end_utc,
+            Invoice.status.notin_([InvoiceStatus.CANCELLED, InvoiceStatus.DRAFT]),
+            Invoice.seller_attribution_source == "OWNER",
+            *recognized_invoice_filters(),
+        )
+        .one()
+    )
+    owner_sales = {
+        "seller_type": "OWNER",
+        "seller_id": shop_id,
+        "seller_name": "Owner",
+        "bill_count": int(owner_bill_count or 0),
+        "total_sales": float(owner_total_sales or 0),
+        "items_sold": float(owner_item_stats[0] or 0),
+        "unique_products": int(owner_item_stats[1] or 0),
+        "average_bill_value": float(owner_total_sales or 0) / int(owner_bill_count or 1),
     }
 
     leaderboard = []
@@ -758,7 +848,9 @@ def get_staff_sales_leaderboard(
         item_stats = units_by_worker.get(worker_id, {"items_sold": 0.0, "unique_products": 0})
         entry = {
             "worker_id": worker_id,
-            "worker_name": worker_name or "Owner / unattributed",
+            "seller_type": "WORKER" if worker_id is not None else "UNATTRIBUTED",
+            "seller_id": worker_id,
+            "worker_name": worker_name or "Unattributed",
             "position": position,
             "bill_count": int(bill_count or 0),
             "total_sales": float(total_sales or 0),
@@ -777,7 +869,8 @@ def get_staff_sales_leaderboard(
 
     return {
         "period": {"start": _start_date.isoformat(), "end": _end_date.isoformat()},
-        "ranking_basis": "authenticated worker invoice value after discounts; cancelled, draft and legacy self-attributed invoices are not ranked",
+        "ranking_basis": "authenticated worker invoice value after discounts; cancelled, draft and unverified legacy invoices are excluded",
+        "owner_sales": owner_sales,
         "leaderboard": leaderboard,
         "unattributed": unattributed or {
             "worker_id": None,

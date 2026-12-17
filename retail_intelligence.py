@@ -30,6 +30,7 @@ from models import (
     Worker, Product, sales, Invoice, Customer, InvoiceLineItem
 )
 from security import owner_only, worker_or_owner, sanitize_input
+from worker_pins import ensure_unique_worker_pin
 
 router = APIRouter(tags=["Enterprise Intelligence"])
 
@@ -214,17 +215,17 @@ class WorkerCreate(BaseModel):
     name: str = Field(..., min_length=2, max_length=100)
     phone: Optional[str] = Field(None, min_length=10, max_length=10, pattern=r"^\d{10}$")
     address: Optional[str] = None
-    salary: float = Field(0, ge=0)
+    salary: float = Field(..., gt=0)
     assigned_work: Optional[str] = None
     position: Optional[str] = "Staff"
-    pin: Optional[str] = None
+    pin: str = Field(..., min_length=4, max_length=4, pattern=r"^[0-9]{4}$")
 
 class WorkerUpdate(BaseModel):
-    salary: Optional[float] = None
+    salary: Optional[float] = Field(default=None, gt=0)
     assigned_work: Optional[str] = None
     position: Optional[str] = None
     status: Optional[str] = None
-    pin: Optional[str] = None
+    pin: Optional[str] = Field(default=None, min_length=4, max_length=4, pattern=r"^[0-9]{4}$")
 
 @router.post("/workers", tags=["Worker Management"])
 def add_worker(
@@ -234,6 +235,7 @@ def add_worker(
 ):
     """Add a new worker/staff member"""
     shop_id = current_user["user_id"]  # FIX: owner_only returns dict, not int
+    pin = ensure_unique_worker_pin(db, shop_id=shop_id, pin=data.pin)
     worker = Worker(
         shopkeeper_id=shop_id,
         name=sanitize_input(data.name, "name"),
@@ -242,16 +244,22 @@ def add_worker(
         salary=data.salary,
         assigned_work=data.assigned_work,
         position=data.position or "Staff",
-        pin=data.pin,
+        pin=pin,
     )
     db.add(worker)
     try:
         db.commit()
         db.refresh(worker)
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="This attendance PIN is already assigned to another worker in your shop.",
+        ) from exc
     except Exception as e:
         db.rollback()
         logging.getLogger(__name__).exception('Failed to add worker')
-        raise HTTPException(status_code=500, detail="Failed to add worker. Please try again.")
+        raise HTTPException(status_code=500, detail="Failed to add worker. Please try again.") from e
     return {"message": "Worker added successfully.", "worker_id": worker.id, "name": worker.name}
 
 
@@ -303,17 +311,56 @@ def update_worker(
         raise HTTPException(status_code=404, detail="Worker not found.")
 
     update_data = data.model_dump(exclude_none=True)
+    if update_data.get("pin") is not None:
+        update_data["pin"] = ensure_unique_worker_pin(
+            db, shop_id=shop_id, pin=update_data["pin"], exclude_worker_id=worker_id
+        )
     for key, value in update_data.items():
         setattr(worker, key, value)
 
     try:
         db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="This attendance PIN is already assigned to another worker in your shop.",
+        ) from exc
     except Exception as e:
         db.rollback()
         logging.getLogger(__name__).exception('Failed to update worker')
-        raise HTTPException(status_code=500, detail="Failed to update worker. Please try again.")
+        raise HTTPException(status_code=500, detail="Failed to update worker. Please try again.") from e
     return {"message": "Worker updated.", "worker_id": worker_id}
 
+
+
+@router.delete("/workers/{worker_id}", tags=["Worker Management"])
+def delete_worker(
+    worker_id: int,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(owner_only),
+):
+    """Permanently remove the operational worker while retaining historical attribution."""
+    from worker_deletion import hard_delete_worker
+
+    shop_id = int(current_user["user_id"])
+    try:
+        result = hard_delete_worker(db, shop_id=shop_id, worker_id=worker_id)
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as exc:
+        db.rollback()
+        logging.getLogger(__name__).exception("Failed to hard-delete worker")
+        raise HTTPException(status_code=500, detail="Failed to remove worker. Please try again.") from exc
+
+    return {
+        "success": True,
+        **result,
+        "deleted": True,
+        "message": "Worker profile and access were permanently removed. Historical sales, attendance and leave records remain available.",
+    }
 
 def _normalize_payroll_month(month: Optional[str]) -> str:
     """Require an exact YYYY-MM payroll period."""
