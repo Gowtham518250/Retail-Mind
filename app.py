@@ -131,6 +131,7 @@ from observability_service import router as observability_router
 from operations_routes import router as operations_router
 from realtime import router as realtime_router
 from durable_sync import router as durable_sync_router
+from notification_routes import router as notification_router
 from health_routes import router as health_router
 from agentic.routes import router as agent_router
 
@@ -754,6 +755,7 @@ api.include_router(observability_router, tags=["Observability"])
 api.include_router(operations_router, prefix="/api", tags=["Operations"])
 api.include_router(realtime_router)
 api.include_router(durable_sync_router)
+api.include_router(notification_router)
 api.include_router(health_router)
 api.include_router(agent_router)
 # Optional Streamable HTTP MCP endpoint; default-off in Render.

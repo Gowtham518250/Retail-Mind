@@ -194,6 +194,38 @@ def _invoice_event_timestamp(invoice: Invoice) -> datetime:
     return timestamp
 
 
+def _initial_invoice_payment_sync_event(
+    *,
+    shop_id: int,
+    invoice: Invoice,
+    payment: Payment,
+) -> dict:
+    """Build a complete payment.updated event for the invoice's initial receipt."""
+    payment_status = (
+        invoice.payment_status.value
+        if hasattr(invoice.payment_status, "value")
+        else str(invoice.payment_status)
+    )
+    payment_method = (
+        payment.payment_method.value
+        if hasattr(payment.payment_method, "value")
+        else str(payment.payment_method)
+    )
+    return {
+        "event_id": str(uuid.uuid4()),
+        "type": "payment.updated",
+        "shop_id": int(shop_id),
+        "invoice_id": int(invoice.id),
+        "invoice_number": str(invoice.invoice_number),
+        "amount": float(payment.amount or 0),
+        "paid_amount": float(invoice.paid_amount or 0),
+        "payment_status": payment_status,
+        "payment_method": payment_method,
+        "source": payment.source,
+        "verification_status": payment.verification_status,
+    }
+
+
 def _resolve_invoice_sync_payment_state(
     total_amount,
     paid_amount,
@@ -1877,6 +1909,7 @@ def create_invoice(
         db.add(initial_payment)
 
     sale_loss_total = Decimal("0.00")
+    inventory_product_ids: set[int] = set()
 
     if prepared_line_items:
         for prepared in prepared_line_items:
@@ -1984,6 +2017,7 @@ def create_invoice(
                     )
 
             if product is not None:
+                inventory_product_ids.add(int(product.id))
                 sale_loss_total += _record_below_cost_sale_loss(
                     db=db,
                     shop_id=shop_id,
@@ -2029,24 +2063,25 @@ def create_invoice(
             })
         ]
         if initial_payment is not None:
-            invoice_events.append(append_sync_event(db, {
-                "event_id": str(uuid.uuid4()),
-                "type": "payment.updated",
-                "shop_id": shop_id,
-                "invoice_id": invoice.id,
-                "invoice_number": invoice.invoice_number,
-                "amount": float(initial_payment.amount),
-                "payment_method": getattr(initial_payment.payment_method, "value", initial_payment.payment_method),
-                "source": initial_payment.source,
-                "verification_status": initial_payment.verification_status,
-            }))
-        if prepared_line_items:
+            invoice_events.append(append_sync_event(
+                db,
+                _initial_invoice_payment_sync_event(
+                    shop_id=shop_id,
+                    invoice=invoice,
+                    payment=initial_payment,
+                ),
+            ))
+        if inventory_product_ids:
             invoice_events.append(append_sync_event(db, {
                 "event_id": str(uuid.uuid4()),
                 "type": "inventory.changed",
                 "shop_id": shop_id,
                 "reference_type": "MANUAL_INVOICE",
                 "reference_id": invoice.invoice_number,
+                "changes": [
+                    {"product_id": product_id}
+                    for product_id in sorted(inventory_product_ids)
+                ],
             }))
         db.commit()
         db.refresh(invoice)

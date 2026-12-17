@@ -768,6 +768,44 @@ class VerifiedPaymentIntent(Base):
 
 # ========== NOTIFICATION & ESCALATION ==========
 
+class InAppNotification(Base):
+    """Durable, owner-scoped notification inbox populated by Kafka consumers."""
+
+    __tablename__ = "in_app_notifications"
+
+    id = Column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
+    recipient_user_id = Column(
+        Integer, ForeignKey("user_details.id", ondelete="CASCADE"), nullable=False
+    )
+    shop_id = Column(
+        Integer, ForeignKey("user_details.id", ondelete="CASCADE"), nullable=False
+    )
+    event_id = Column(String(36), nullable=False)
+    dedupe_key = Column(String(190), nullable=False, unique=True)
+    notification_type = Column(String(40), nullable=False)
+    title = Column(String(140), nullable=False)
+    body = Column(Text, nullable=False)
+    data = Column(JSON, nullable=False, default=dict)
+    subject_type = Column(String(40), nullable=True)
+    subject_id = Column(BigInteger, nullable=True)
+    is_resolved = Column(Boolean, nullable=False, default=False, server_default=text("false"))
+    read_at = Column(DateTime(timezone=True), nullable=True)
+    push_attempts = Column(Integer, nullable=False, default=0, server_default="0")
+    push_next_attempt_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    push_sent_at = Column(DateTime(timezone=True), nullable=True)
+    push_dead_lettered_at = Column(DateTime(timezone=True), nullable=True)
+    push_last_error = Column(String(120), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    __table_args__ = (
+        Index("ix_in_app_notifications_push_pending", "push_sent_at", "push_dead_lettered_at", "push_next_attempt_at", "id"),
+        Index("ix_in_app_notifications_recipient_created", "recipient_user_id", "id"),
+        Index("ix_in_app_notifications_read_retention", "read_at", "created_at", "id"),
+        Index("ix_in_app_notifications_shop_unread", "shop_id", "read_at", "id"),
+        Index("ix_in_app_notifications_subject_active", "shop_id", "subject_type", "subject_id", "is_resolved"),
+    )
+
+
 class Notification(Base):
     __tablename__ = "notifications"
     
@@ -2017,6 +2055,32 @@ class SyncEvent(Base):
 
     __table_args__ = (
         Index("ix_sync_events_shop_type_seq", "shop_id", "event_type", "seq"),
+    )
+
+
+class DomainEventOutbox(Base):
+    """Transactional outbox: committed domain changes are relayed to Kafka at least once."""
+
+    __tablename__ = "domain_event_outbox"
+
+    id = Column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
+    event_id = Column(String(36), nullable=False, unique=True)
+    shop_id = Column(Integer, nullable=False)
+    event_type = Column(String(80), nullable=False)
+    payload = Column(JSON, nullable=False)
+    available_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    published_at = Column(DateTime(timezone=True), nullable=True)
+    consumed_at = Column(DateTime(timezone=True), nullable=True)
+    dead_lettered_at = Column(DateTime(timezone=True), nullable=True)
+    attempts = Column(Integer, nullable=False, default=0, server_default="0")
+    last_error = Column(String(500), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    __table_args__ = (
+        Index("ix_domain_event_outbox_pending", "published_at", "dead_lettered_at", "available_at", "id"),
+        Index("ix_domain_event_outbox_consumed", "consumed_at", "id"),
+        Index("ix_domain_event_outbox_shop_sequence", "shop_id", "id"),
+        Index("ix_domain_event_outbox_shop_created", "shop_id", "created_at"),
     )
 
 

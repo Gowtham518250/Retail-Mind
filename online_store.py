@@ -2041,38 +2041,7 @@ def place_order(
     for event in durable_events:
         publish_realtime_event(event)
 
-    # The PostgreSQL order is the source of truth. Also send a best-effort FCM
-    # push to the owner so web-originated customer orders can alert the mobile
-    # app even when the owner isn't actively connected to the realtime socket.
-    try:
-        owner_user = db.query(User).filter(
-            User.id == data.shop_id,
-            User.is_active.is_(True),
-        ).first()
-        if owner_user and owner_user.fcm_token:
-            import firebase_admin
-            from firebase_admin import messaging
-            if firebase_admin._apps:
-                messaging.send(
-                    messaging.Message(
-                        notification=messaging.Notification(
-                            title="New online order",
-                            body=f"Order #{order.id} received · ₹{total_amount:.2f}",
-                        ),
-                        data={
-                            "type": "NEW_ONLINE_ORDER",
-                            "order_id": str(order.id),
-                            "shop_id": str(data.shop_id),
-                        },
-                        token=owner_user.fcm_token,
-                    )
-                )
-    except Exception as notification_error:
-        # Notifications must never turn a successfully saved order into a failed order.
-        logger.warning(
-            "Online order push failed for shop_id=%s order_id=%s: %s",
-            data.shop_id, order.id, notification_error,
-        )
+    # Order push delivery is handled asynchronously by the Kafka notification worker.
 
     return {
         "message": "Order placed successfully! The shop will confirm shortly.",
@@ -2466,27 +2435,8 @@ def place_guest_order(
         db.rollback()
         raise HTTPException(status_code=500, detail="Unable to place your order right now. Please try again later.")
     
-    # 5. Send FCM Push Notification to Shop Owner
-    try:
-        from firebase_admin import messaging
-        shop_owner = db.query(User).filter(User.id == data.shop_id).first()
-        if shop_owner and shop_owner.fcm_token:
-            message = messaging.Message(
-                notification=messaging.Notification(
-                    title="New Online Order! 🎉",
-                    body=f"You received a new order for ₹{total_amount:.2f} from {customer.user_name}.",
-                ),
-                data={
-                    "order_id": str(order.id),
-                    "type": "NEW_ORDER"
-                },
-                token=shop_owner.fcm_token,
-            )
-            messaging.send(message)
-            logger.info(f"FCM notification sent to shop owner {shop_owner.id}")
-    except Exception as e:
-        logger.error(f"Failed to send FCM notification: {e}")
-
+    # Guest and authenticated order pushes are both dispatched asynchronously
+    # from the committed notification inbox by notification_worker.py.
     for event in durable_events:
         publish_realtime_event(event)
 
