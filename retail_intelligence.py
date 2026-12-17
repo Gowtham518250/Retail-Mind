@@ -244,7 +244,7 @@ def add_worker(
         salary=data.salary,
         assigned_work=data.assigned_work,
         position=data.position or "Staff",
-        pin=data.pin,
+        pin=pin,
     )
     db.add(worker)
     try:
@@ -340,43 +340,27 @@ def delete_worker(
     db: Session = Depends(get_db),
     current_user: dict = Depends(owner_only),
 ):
-    """Remove a worker from the active roster while preserving historical records."""
-    from models import WorkerBillingSession
+    """Permanently remove the operational worker while retaining historical attribution."""
+    from worker_deletion import hard_delete_worker
 
     shop_id = int(current_user["user_id"])
-    worker = db.query(Worker).filter(
-        Worker.id == worker_id,
-        Worker.shopkeeper_id == shop_id,
-    ).with_for_update().first()
-    if worker is None:
-        raise HTTPException(status_code=404, detail="Worker not found.")
-
-    worker.status = "inactive"
-    worker.pin = None
-    worker.billing_pin_hash = None
-    worker.billing_auth_version = int(worker.billing_auth_version or 1) + 1
-    worker.billing_pin_failed_attempts = 0
-    worker.billing_pin_locked_until = None
-    db.query(WorkerBillingSession).filter(
-        WorkerBillingSession.worker_id == worker_id,
-        WorkerBillingSession.shop_id == shop_id,
-        WorkerBillingSession.revoked_at.is_(None),
-    ).update({"revoked_at": datetime.utcnow()}, synchronize_session=False)
-
     try:
+        result = hard_delete_worker(db, shop_id=shop_id, worker_id=worker_id)
         db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
     except Exception as exc:
         db.rollback()
-        logging.getLogger(__name__).exception("Failed to deactivate worker")
+        logging.getLogger(__name__).exception("Failed to hard-delete worker")
         raise HTTPException(status_code=500, detail="Failed to remove worker. Please try again.") from exc
 
     return {
         "success": True,
-        "worker_id": worker_id,
-        "status": "inactive",
-        "message": "Worker removed from the active roster. Historical attendance and sales records were retained.",
+        **result,
+        "deleted": True,
+        "message": "Worker profile and access were permanently removed. Historical sales, attendance and leave records remain available.",
     }
-
 
 def _normalize_payroll_month(month: Optional[str]) -> str:
     """Require an exact YYYY-MM payroll period."""
