@@ -32,6 +32,8 @@ def test_kafka_event_projection_excludes_personal_and_payment_reference_fields()
         "customer_phone": "9999999999",
         "source": "untrusted-free-form-source",
         "notes": "private notes",
+        "reason": "free-form customer detail",
+        "reference_id": "private-reference-42",
     }
 
     safe = _safe_kafka_event_data(event)
@@ -46,6 +48,8 @@ def test_kafka_event_projection_excludes_personal_and_payment_reference_fields()
     assert "customer_phone" not in safe
     assert "payment_reference" not in safe
     assert "notes" not in safe
+    assert "reason" not in safe
+    assert "reference_id" not in safe
 
 
 def test_inventory_projection_sanitizes_nested_product_changes():
