@@ -34,6 +34,51 @@ logging.basicConfig(
 logger = logging.getLogger("retail_mind.kafka_notifications")
 
 RUNNING = True
+_NEXT_OUTBOX_PRUNE_AT = 0.0
+
+
+def _prune_outbox_history(db: Session, now: datetime) -> None:
+    """Bound outbox table growth while retaining a useful retry/DLQ audit window."""
+    global _NEXT_OUTBOX_PRUNE_AT
+    monotonic_now = time.monotonic()
+    if monotonic_now < _NEXT_OUTBOX_PRUNE_AT:
+        return
+    _NEXT_OUTBOX_PRUNE_AT = monotonic_now + 3600
+
+    published_cutoff = now - timedelta(days=_bounded_int(
+        "KAFKA_OUTBOX_PUBLISHED_RETENTION_DAYS", 14, 1, 90
+    ))
+    dead_letter_cutoff = now - timedelta(days=_bounded_int(
+        "KAFKA_OUTBOX_DLQ_RETENTION_DAYS", 30, 7, 365
+    ))
+
+    published_ids = [
+        int(row[0]) for row in (
+            db.query(DomainEventOutbox.id)
+            .filter(DomainEventOutbox.published_at < published_cutoff)
+            .order_by(DomainEventOutbox.id.asc())
+            .limit(500)
+            .all()
+        )
+    ]
+    if published_ids:
+        db.query(DomainEventOutbox).filter(
+            DomainEventOutbox.id.in_(published_ids)
+        ).delete(synchronize_session=False)
+
+    dead_letter_ids = [
+        int(row[0]) for row in (
+            db.query(DomainEventOutbox.id)
+            .filter(DomainEventOutbox.dead_lettered_at < dead_letter_cutoff)
+            .order_by(DomainEventOutbox.id.asc())
+            .limit(500)
+            .all()
+        )
+    ]
+    if dead_letter_ids:
+        db.query(DomainEventOutbox).filter(
+            DomainEventOutbox.id.in_(dead_letter_ids)
+        ).delete(synchronize_session=False)
 
 
 def _stop(_signal_number, _frame):
@@ -188,6 +233,7 @@ def relay_once(producer, *, batch_size: int = 25) -> tuple[int, int, int]:
     dead_lettered = 0
     try:
         now = datetime.now(timezone.utc)
+        _prune_outbox_history(db, now)
         rows = (
             db.query(DomainEventOutbox)
             .filter(
@@ -201,7 +247,7 @@ def relay_once(producer, *, batch_size: int = 25) -> tuple[int, int, int]:
             .all()
         )
         if not rows:
-            db.rollback()
+            db.commit()
             return 0, 0, 0
 
         for row in rows:
@@ -371,8 +417,8 @@ def run_consumer(*, once: bool = False) -> None:
                 consumer.commit(message=message, asynchronous=False)
                 processed += 1
             except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
-                # Poison payloads are not retried forever. Preserve an audit
-                # marker in logs and send the raw message to the configured DLQ.
+                # Poison payloads are not retried forever. The DLQ envelope
+                # deliberately omits the malformed body to avoid leaking PII.
                 _, dlq_topic = _topics()
                 producer = _producer()
                 try:
@@ -389,9 +435,25 @@ def run_consumer(*, once: bool = False) -> None:
                         message.partition(),
                         message.offset(),
                     )
+                    processed += 1
+                except Exception as dlq_error:
+                    logger.warning(
+                        "Could not move invalid Kafka event to DLQ (error_type=%s); retrying",
+                        type(dlq_error).__name__,
+                    )
+                    try:
+                        consumer.seek(
+                            TopicPartition(
+                                message.topic(),
+                                message.partition(),
+                                message.offset(),
+                            )
+                        )
+                    except KafkaException:
+                        logger.warning("Unable to seek invalid Kafka message after DLQ failure")
+                    time.sleep(_bounded_int("KAFKA_CONSUMER_RETRY_SECONDS", 2, 1, 30))
                 finally:
                     producer.flush(5.0)
-                processed += 1
             except Exception as error:
                 logger.exception(
                     "Notification event processing failed event_offset=%s error_type=%s; "
