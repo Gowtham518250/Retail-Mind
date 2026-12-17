@@ -731,3 +731,79 @@ def test_kafka_backoff_is_bounded_and_topics_are_distinct(monkeypatch):
     monkeypatch.setenv("KAFKA_NOTIFICATION_DLQ_TOPIC", "events-v1")
     with pytest.raises(RuntimeError, match="distinct"):
         _topics()
+
+def test_manual_invoice_initial_payment_reaches_notification_projection():
+    """The create_invoice payment event must survive the Kafka allowlist."""
+    from types import SimpleNamespace
+
+    from invoices_billing import _initial_invoice_payment_sync_event
+
+    invoice = SimpleNamespace(
+        id=92,
+        invoice_number="INV-92",
+        paid_amount=125.0,
+        payment_status="PARTIAL",
+    )
+    payment = SimpleNamespace(
+        amount=125.0,
+        payment_method="CASH",
+        source="MANUAL_ENTRY",
+        verification_status="OWNER_RECORDED",
+    )
+
+    event = _initial_invoice_payment_sync_event(
+        shop_id=12,
+        invoice=invoice,
+        payment=payment,
+    )
+    projected = _safe_kafka_event_data(event)
+    specs = _notification_spec({
+        "event_type": event["type"],
+        "data": projected,
+    })
+
+    assert projected["payment_status"] == "PARTIAL"
+    assert len(specs) == 1
+    assert specs[0]["notification_type"] == "INVOICE_PAYMENT"
+    assert specs[0]["data"]["payment_status"] == "PARTIAL"
+    assert "₹125.00" in specs[0]["body"]
+
+
+def test_guest_checkout_does_not_send_firebase_push_inline():
+    """Guest pushes must come only from the durable notification push worker."""
+    import ast
+    from pathlib import Path
+
+    source_path = Path(__file__).resolve().parents[1] / "online_store.py"
+    module = ast.parse(source_path.read_text(encoding="utf-8"))
+    handler = next(
+        node for node in module.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == "place_guest_order"
+    )
+
+    def dotted_name(node):
+        if isinstance(node, ast.Name):
+            return node.id
+        if isinstance(node, ast.Attribute):
+            parent = dotted_name(node.value)
+            return f"{parent}.{node.attr}" if parent else node.attr
+        return ""
+
+    direct_push_calls = [
+        dotted_name(node.func)
+        for node in ast.walk(handler)
+        if isinstance(node, ast.Call)
+        and dotted_name(node.func).rsplit(".", 1)[-1]
+        in {"send", "send_multicast", "send_each_for_multicast"}
+    ]
+
+    assert direct_push_calls == []
+    assert any(
+        isinstance(node, ast.Call) and dotted_name(node.func) == "append_sync_event"
+        for node in ast.walk(handler)
+    )
+    assert any(
+        isinstance(node, ast.Call) and dotted_name(node.func) == "publish_realtime_event"
+        for node in ast.walk(handler)
+    )
