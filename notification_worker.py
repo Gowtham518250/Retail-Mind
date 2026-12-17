@@ -21,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy import or_
 from sqlalchemy.orm import Session, aliased
 
 from aws_runtime_config import load_aws_runtime_parameters
@@ -342,17 +343,24 @@ def _pending_outbox_query(db: Session, now: datetime):
         .filter(
             earlier.shop_id == DomainEventOutbox.shop_id,
             earlier.id < DomainEventOutbox.id,
-            earlier.published_at.is_(None),
+            earlier.consumed_at.is_(None),
             earlier.dead_lettered_at.is_(None),
         )
         .exists()
     )
+    republish_cutoff = now - timedelta(seconds=_bounded_int(
+        "KAFKA_OUTBOX_UNCONSUMED_REPUBLISH_SECONDS", 900, 60, 86400
+    ))
     return (
         db.query(DomainEventOutbox)
         .filter(
-            DomainEventOutbox.published_at.is_(None),
+            DomainEventOutbox.consumed_at.is_(None),
             DomainEventOutbox.dead_lettered_at.is_(None),
             DomainEventOutbox.available_at <= now,
+            or_(
+                DomainEventOutbox.published_at.is_(None),
+                DomainEventOutbox.published_at <= republish_cutoff,
+            ),
             ~earlier_pending,
         )
         .order_by(DomainEventOutbox.id.asc())
