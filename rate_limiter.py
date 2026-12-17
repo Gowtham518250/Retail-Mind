@@ -6,6 +6,8 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 import ipaddress
 import json
+import hashlib
+import hmac
 from functools import wraps
 from typing import Any, Awaitable, Callable
 
@@ -149,6 +151,227 @@ def _redis_available() -> bool:
             return False
     finally:
         _redis_retry_lock.release()
+
+
+# Account-scoped counters are keyed with HMAC so raw emails, phone numbers,
+# and IP addresses are never written into Redis key names.
+_keyed_local_counters: dict[str, list[float]] = defaultdict(list)
+_keyed_local_lock = threading.Lock()
+
+
+def _keyed_counter_key(scope: str, subject: str, kind: str) -> str:
+    """Build a stable opaque counter key from a server-secret HMAC."""
+    normalized_scope = "".join(
+        char for char in str(scope or "").strip().lower()
+        if char.isalnum() or char in {"-", "_", ":"}
+    )[:80]
+    normalized_subject = str(subject or "").strip().lower()
+    if not normalized_scope or not normalized_subject:
+        raise HTTPException(status_code=400, detail="A rate-limit scope and subject are required.")
+
+    secret = (
+        os.getenv("RATE_LIMIT_HASH_SECRET")
+        or os.getenv("OTP_HASH_SECRET")
+        or os.getenv("SECRET_KEY")
+        or ""
+    ).strip()
+    if len(secret.encode("utf-8")) < 32:
+        raise HTTPException(
+            status_code=503,
+            detail="Rate-limit security configuration is unavailable. Please retry.",
+        )
+
+    message = f"retail-mind:rate-limit:v1:{kind}:{normalized_scope}:{normalized_subject}".encode("utf-8")
+    digest = hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
+    return f"retail_mind:security:keyed:{kind}:{normalized_scope}:{digest}"
+
+
+def _local_keyed_increment(key: str, window_seconds: int) -> tuple[int, int]:
+    """Non-production fallback. Redis remains mandatory when configured by EB."""
+    now = time.monotonic()
+    with _keyed_local_lock:
+        events = _keyed_local_counters[key]
+        events[:] = [timestamp for timestamp in events if now - timestamp < window_seconds]
+        events.append(now)
+
+        # Bound memory usage in development and tests.
+        if len(_keyed_local_counters) > 10000:
+            for stale_key in list(_keyed_local_counters.keys()):
+                values = _keyed_local_counters[stale_key]
+                values[:] = [
+                    timestamp for timestamp in values
+                    if now - timestamp < window_seconds
+                ]
+                if not values:
+                    _keyed_local_counters.pop(stale_key, None)
+
+        retry_after = max(1, int(window_seconds - (now - events[0])))
+        return len(events), retry_after
+
+
+def _local_keyed_read(key: str, window_seconds: int) -> tuple[int, int]:
+    now = time.monotonic()
+    with _keyed_local_lock:
+        events = _keyed_local_counters.get(key, [])
+        events[:] = [timestamp for timestamp in events if now - timestamp < window_seconds]
+        if not events:
+            _keyed_local_counters.pop(key, None)
+            return 0, window_seconds
+        retry_after = max(1, int(window_seconds - (now - events[0])))
+        return len(events), retry_after
+
+
+def _increment_keyed_counter(key: str, window_seconds: int) -> tuple[int, int]:
+    if _redis_available():
+        try:
+            count = int(
+                redis_client.eval(
+                    _REDIS_FIXED_WINDOW_SCRIPT, 1, key, max(1, int(window_seconds))
+                )
+            )
+            ttl = int(redis_client.ttl(key) or 0)
+            return count, ttl if ttl > 0 else max(1, int(window_seconds))
+        except Exception as error:
+            _mark_redis_unavailable(error, "keyed OTP counter")
+            if _distributed_rate_limits_required():
+                raise HTTPException(
+                    status_code=503,
+                    detail="Shared rate limiting is temporarily unavailable. Please retry.",
+                ) from error
+    elif _distributed_rate_limits_required():
+        raise HTTPException(
+            status_code=503,
+            detail="Shared rate limiting is temporarily unavailable. Please retry.",
+        )
+    return _local_keyed_increment(key, max(1, int(window_seconds)))
+
+
+def _read_keyed_counter(key: str, window_seconds: int) -> tuple[int, int]:
+    if _redis_available():
+        try:
+            count = int(redis_client.get(key) or 0)
+            ttl = int(redis_client.ttl(key) or 0)
+            return count, ttl if ttl > 0 else max(1, int(window_seconds))
+        except Exception as error:
+            _mark_redis_unavailable(error, "keyed OTP counter lookup")
+            if _distributed_rate_limits_required():
+                raise HTTPException(
+                    status_code=503,
+                    detail="Shared rate limiting is temporarily unavailable. Please retry.",
+                ) from error
+    elif _distributed_rate_limits_required():
+        raise HTTPException(
+            status_code=503,
+            detail="Shared rate limiting is temporarily unavailable. Please retry.",
+        )
+    return _local_keyed_read(key, max(1, int(window_seconds)))
+
+
+def _delete_keyed_counter(key: str) -> None:
+    if _redis_available():
+        try:
+            redis_client.delete(key)
+            return
+        except Exception as error:
+            _mark_redis_unavailable(error, "keyed OTP counter reset")
+            if _distributed_rate_limits_required():
+                raise HTTPException(
+                    status_code=503,
+                    detail="Shared rate limiting is temporarily unavailable. Please retry.",
+                ) from error
+    elif _distributed_rate_limits_required():
+        raise HTTPException(
+            status_code=503,
+            detail="Shared rate limiting is temporarily unavailable. Please retry.",
+        )
+    with _keyed_local_lock:
+        _keyed_local_counters.pop(key, None)
+
+
+def enforce_keyed_rate_limit(
+    scope: str,
+    subject: str,
+    *,
+    max_requests: int,
+    window_seconds: int,
+    detail: str = "Too many requests. Please try again later.",
+) -> None:
+    """Atomically enforce a distributed limit for a hashed account or IP key."""
+    limit = max(1, int(max_requests))
+    window = max(1, int(window_seconds))
+    key = _keyed_counter_key(scope, subject, "requests")
+    count, retry_after = _increment_keyed_counter(key, window)
+    if count > limit:
+        raise HTTPException(
+            status_code=429,
+            detail=detail,
+            headers={"Retry-After": str(retry_after)},
+        )
+
+
+def check_keyed_failure_limit(
+    scope: str,
+    subject: str,
+    *,
+    max_failures: int = 5,
+    window_seconds: int = 900,
+    detail: str = "Too many incorrect verification attempts. Please try again later.",
+) -> None:
+    """Block further OTP checks after repeated failures across replacement challenges."""
+    key = _keyed_counter_key(scope, subject, "failures")
+    count, retry_after = _read_keyed_counter(key, max(1, int(window_seconds)))
+    if count >= max(1, int(max_failures)):
+        raise HTTPException(
+            status_code=429,
+            detail=detail,
+            headers={"Retry-After": str(retry_after)},
+        )
+
+
+def record_keyed_failure(
+    scope: str,
+    subject: str,
+    *,
+    window_seconds: int = 900,
+) -> int:
+    """Record one failed OTP attempt across all challenges for the same subject."""
+    key = _keyed_counter_key(scope, subject, "failures")
+    count, _ = _increment_keyed_counter(key, max(1, int(window_seconds)))
+    return count
+
+
+def clear_keyed_failures(scope: str, subject: str) -> None:
+    """Clear accumulated OTP failures after successful verification."""
+    _delete_keyed_counter(_keyed_counter_key(scope, subject, "failures"))
+
+
+
+def configured_rate_limit(name: str, default: int, *, maximum: int = 100000) -> int:
+    """Read a bounded positive integer limit from environment configuration."""
+    try:
+        configured = int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        logger.warning("Invalid %s; using the safe default", name)
+        configured = int(default)
+    return max(1, min(int(maximum), configured))
+
+
+def enforce_password_reset_delivery_budget() -> None:
+    """Bound platform-wide password-reset email volume across owner and customer flows."""
+    enforce_keyed_rate_limit(
+        "password-reset-global-delivery-hour",
+        "platform",
+        max_requests=configured_rate_limit("PASSWORD_RESET_GLOBAL_EMAILS_PER_HOUR", 100),
+        window_seconds=3600,
+        detail="Password-reset delivery is temporarily limited. Please try again later.",
+    )
+    enforce_keyed_rate_limit(
+        "password-reset-global-delivery-day",
+        "platform",
+        max_requests=configured_rate_limit("PASSWORD_RESET_GLOBAL_EMAILS_PER_DAY", 500),
+        window_seconds=86400,
+        detail="Password-reset delivery is temporarily limited. Please try again later.",
+    )
 
 
 # Probe once at startup. If DNS/Redis is temporarily unavailable, the first

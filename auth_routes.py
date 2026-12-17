@@ -14,7 +14,12 @@ from security import hash_password, verify_password, create_access_token, create
 from subscription_entitlements import start_shop_trial
 from jwt_session_service import persist_jwt_session, rotate_jwt_refresh_token
 from email_notifications import EmailNotificationService
-from rate_limiter import rate_limit_endpoint, get_client_ip, ip_rate_limiter
+from rate_limiter import (
+    rate_limit_endpoint, get_client_ip, ip_rate_limiter,
+    enforce_keyed_rate_limit, check_keyed_failure_limit,
+    record_keyed_failure, clear_keyed_failures,
+    enforce_password_reset_delivery_budget,
+)
 import random
 import time
 from typing import Optional
@@ -719,6 +724,35 @@ def request_password_reset_otp(
     if not email or len(email) > 255:
         return generic_response
 
+    # The existing route decorator supplies a short per-IP burst limit.
+    # These shared counters add a longer IP budget and account budgets so IP
+    # rotation cannot repeatedly trigger email delivery for one account.
+    enforce_keyed_rate_limit(
+        "owner-password-reset-ip",
+        get_client_ip(http_request),
+        max_requests=10,
+        window_seconds=900,
+        detail="Too many password-reset requests from this network. Please try again later.",
+    )
+    for suffix, limit, window in (
+        ("minute", 1, 60),
+        ("hour", 5, 3600),
+        ("day", 10, 86400),
+    ):
+        try:
+            enforce_keyed_rate_limit(
+                f"owner-password-reset-{suffix}",
+                email,
+                max_requests=limit,
+                window_seconds=window,
+                detail="Password-reset request limit reached. Please try again later.",
+            )
+        except HTTPException as exc:
+            # Preserve the same public response for known and unknown emails.
+            if exc.status_code == 429:
+                return generic_response
+            raise
+
     user = db.query(User).filter(func.lower(func.trim(User.email)) == email).first()
 
     # Return exactly the same public response for unknown accounts, send-limit
@@ -735,6 +769,13 @@ def request_password_reset_otp(
     ).count()
     if recent_count >= 3:
         return generic_response
+
+    try:
+        enforce_password_reset_delivery_budget()
+    except HTTPException as exc:
+        if exc.status_code == 429:
+            return generic_response
+        raise
 
     otp_code = _new_otp()
     _store_db_otp(
@@ -780,8 +821,19 @@ def check_reset_otp(
     db: Session = Depends(get_db),
 ):
     email = request.email.strip().lower()
+    enforce_keyed_rate_limit(
+        "owner-password-reset-verify-ip",
+        get_client_ip(http_request),
+        max_requests=20,
+        window_seconds=900,
+        detail="Too many OTP verification requests from this network. Please try again later.",
+    )
+    failure_scope = "owner-password-reset-otp"
+    check_keyed_failure_limit(failure_scope, email, max_failures=5, window_seconds=900)
+
     user = db.query(User).filter(func.lower(func.trim(User.email)) == email).first()
     if not user:
+        record_keyed_failure(failure_scope, email, window_seconds=900)
         raise HTTPException(status_code=400, detail="Invalid or expired reset OTP")
 
     record = _find_db_otp(
@@ -791,8 +843,10 @@ def check_reset_otp(
         purpose=PASSWORD_RESET_OTP_PURPOSE,
     )
     if not record:
+        record_keyed_failure(failure_scope, email, window_seconds=900)
         raise HTTPException(status_code=400, detail="Invalid or expired reset OTP")
 
+    clear_keyed_failures(failure_scope, email)
     return {"msg": "Reset OTP verified successfully"}
 
 
@@ -816,8 +870,12 @@ def verify_reset_otp(
 ):
     """Verify a backend-generated password-reset OTP and reset the user's password."""
     email = request.email.strip().lower()
+    failure_scope = "owner-password-reset-otp"
+    check_keyed_failure_limit(failure_scope, email, max_failures=5, window_seconds=900)
+
     user = db.query(User).filter(func.lower(func.trim(User.email)) == email).first()
     if not user:
+        record_keyed_failure(failure_scope, email, window_seconds=900)
         raise HTTPException(status_code=400, detail="Invalid or expired reset OTP")
 
     record = _find_db_otp(
@@ -827,8 +885,12 @@ def verify_reset_otp(
         purpose=PASSWORD_RESET_OTP_PURPOSE,
     )
     if not record:
+        record_keyed_failure(failure_scope, email, window_seconds=900)
         raise HTTPException(status_code=400, detail="Invalid or expired reset OTP")
 
+    # Clear the cross-challenge failure budget only after a valid OTP, before
+    # committing the password change. The challenge itself remains single-use.
+    clear_keyed_failures(failure_scope, email)
     user.password = hash_password(request.password)
     try:
         db.delete(record)
