@@ -416,6 +416,8 @@ def _dispatch_pending_pushes(*, batch_size: int = 25) -> int:
             db.query(InAppNotification, User.fcm_token)
             .join(User, User.id == InAppNotification.recipient_user_id)
             .filter(
+                User.id == InAppNotification.shop_id,
+                User.user_type == "OWNER",
                 User.is_active.is_(True),
                 User.fcm_token.isnot(None),
                 User.fcm_token != "",
