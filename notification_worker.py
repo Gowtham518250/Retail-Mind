@@ -285,26 +285,13 @@ def run_relay(*, once: bool = False) -> None:
         producer.flush(10.0)
 
 
-def _publish_live_notifications(notifications: list[InAppNotification]) -> None:
-    if not notifications:
+def _publish_live_notifications(events: list[dict[str, Any]]) -> None:
+    if not events:
         return
     from realtime import publish_realtime_event
 
-    for row in notifications:
-        publish_realtime_event({
-            "event_id": row.event_id,
-            "type": "notification.created",
-            "shop_id": int(row.shop_id),
-            "notification_id": int(row.id),
-            "notification_type": row.notification_type,
-            "title": row.title,
-            "body": row.body,
-            "occurred_at": (
-                row.created_at.isoformat()
-                if row.created_at is not None
-                else datetime.now(timezone.utc).isoformat()
-            ),
-        })
+    for event in events:
+        publish_realtime_event(event)
 
 
 def _process_message(message) -> None:
@@ -313,8 +300,25 @@ def _process_message(message) -> None:
         raise ValueError("Kafka notification event payload must be a JSON object.")
 
     db: Session = SessionLocal()
+    live_events: list[dict[str, Any]] = []
     try:
         notifications = process_domain_event(db, event)
+        # Capture scalar data before commit/close expires ORM instances.
+        for row in notifications:
+            live_events.append({
+                "event_id": row.event_id,
+                "type": "notification.created",
+                "shop_id": int(row.shop_id),
+                "notification_id": int(row.id),
+                "notification_type": row.notification_type,
+                "title": row.title,
+                "body": row.body,
+                "occurred_at": (
+                    row.created_at.isoformat()
+                    if row.created_at is not None
+                    else datetime.now(timezone.utc).isoformat()
+                ),
+            })
         db.commit()
     except Exception:
         db.rollback()
@@ -324,7 +328,7 @@ def _process_message(message) -> None:
 
     # Live WebSocket delivery is best-effort. The durable inbox remains the
     # source of truth if Redis Pub/Sub is unavailable.
-    _publish_live_notifications(notifications)
+    _publish_live_notifications(live_events)
 
 
 def run_consumer(*, once: bool = False) -> None:
