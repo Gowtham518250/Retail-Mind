@@ -87,6 +87,28 @@ def _prune_outbox_history(db: Session, now: datetime) -> None:
             DomainEventOutbox.id.in_(dead_letter_ids)
         ).delete(synchronize_session=False)
 
+    # Keep unread notifications indefinitely. Read records older than the
+    # retention window are removed in small batches to bound table growth.
+    notification_cutoff = now - timedelta(days=_bounded_int(
+        "NOTIFICATION_RETENTION_DAYS", 365, 30, 3650
+    ))
+    old_notification_ids = [
+        int(row[0]) for row in (
+            db.query(InAppNotification.id)
+            .filter(
+                InAppNotification.read_at.isnot(None),
+                InAppNotification.created_at < notification_cutoff,
+            )
+            .order_by(InAppNotification.id.asc())
+            .limit(500)
+            .all()
+        )
+    ]
+    if old_notification_ids:
+        db.query(InAppNotification).filter(
+            InAppNotification.id.in_(old_notification_ids)
+        ).delete(synchronize_session=False)
+
 
 def _stop(_signal_number, _frame):
     global RUNNING
