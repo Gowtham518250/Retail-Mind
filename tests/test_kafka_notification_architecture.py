@@ -133,6 +133,38 @@ def test_order_payment_event_maps_to_payment_notification():
     assert specs[0]["data"]["payment_method"] == "UPI"
 
 
+def test_initial_invoice_payment_event_contains_notification_fields():
+    from types import SimpleNamespace
+
+    from invoices_billing import _initial_invoice_payment_sync_event
+
+    invoice = SimpleNamespace(
+        id=91,
+        invoice_number="INV-91",
+        paid_amount=125.0,
+        payment_status="PARTIAL",
+    )
+    payment = SimpleNamespace(
+        amount=125.0,
+        payment_method="CASH",
+        source="OWNER_RECORDED",
+        verification_status="OWNER_RECORDED",
+    )
+
+    event = _initial_invoice_payment_sync_event(
+        shop_id=12,
+        invoice=invoice,
+        payment=payment,
+    )
+
+    assert event["type"] == "payment.updated"
+    assert event["shop_id"] == 12
+    assert event["invoice_id"] == 91
+    assert event["amount"] == 125.0
+    assert event["paid_amount"] == 125.0
+    assert event["payment_status"] == "PARTIAL"
+
+
 def test_invoice_payment_event_requires_paid_or_partial_status():
     ignored = _notification_spec({
         "event_type": "payment.updated",
