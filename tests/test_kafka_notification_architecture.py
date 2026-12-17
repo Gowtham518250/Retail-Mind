@@ -156,6 +156,20 @@ def test_invoice_payment_event_requires_paid_or_partial_status():
     assert "₹40.00" not in notified[0]["body"]
 
 
+def test_kafka_consumer_does_not_block_on_firebase_delivery():
+    import inspect
+
+    from notification_worker import (
+        _process_message,
+        run_consumer,
+        run_push_dispatcher,
+    )
+
+    assert "_dispatch_pending_pushes" not in inspect.getsource(_process_message)
+    assert "_dispatch_pending_pushes" not in inspect.getsource(run_consumer)
+    assert "_dispatch_pending_pushes" in inspect.getsource(run_push_dispatcher)
+
+
 def test_in_app_notification_model_has_durable_push_retry_state():
     from models import InAppNotification
 
