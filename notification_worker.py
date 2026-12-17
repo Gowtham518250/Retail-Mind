@@ -50,25 +50,27 @@ def _prune_outbox_history(db: Session, now: datetime) -> None:
         return
     _NEXT_OUTBOX_PRUNE_AT = monotonic_now + 3600
 
-    published_cutoff = now - timedelta(days=_bounded_int(
-        "KAFKA_OUTBOX_PUBLISHED_RETENTION_DAYS", 14, 1, 90
+    consumed_cutoff = now - timedelta(days=_bounded_int(
+        "KAFKA_OUTBOX_CONSUMED_RETENTION_DAYS", 30, 1, 365
     ))
     dead_letter_cutoff = now - timedelta(days=_bounded_int(
         "KAFKA_OUTBOX_DLQ_RETENTION_DAYS", 30, 7, 365
     ))
 
-    published_ids = [
+    # Keep every published-but-unconsumed event in PostgreSQL. Broker ACK does
+    # not prove that the notification consumer committed its DB transaction.
+    consumed_ids = [
         int(row[0]) for row in (
             db.query(DomainEventOutbox.id)
-            .filter(DomainEventOutbox.published_at < published_cutoff)
+            .filter(DomainEventOutbox.consumed_at < consumed_cutoff)
             .order_by(DomainEventOutbox.id.asc())
             .limit(500)
             .all()
         )
     ]
-    if published_ids:
+    if consumed_ids:
         db.query(DomainEventOutbox).filter(
-            DomainEventOutbox.id.in_(published_ids)
+            DomainEventOutbox.id.in_(consumed_ids)
         ).delete(synchronize_session=False)
 
     dead_letter_ids = [
@@ -606,6 +608,12 @@ def _process_message(message) -> None:
     live_events: list[dict[str, Any]] = []
     try:
         notifications = process_domain_event(db, event)
+        outbox_event = db.query(DomainEventOutbox).filter(
+            DomainEventOutbox.event_id == str(event.get("event_id") or "")
+        ).with_for_update().first()
+        if outbox_event is not None and outbox_event.consumed_at is None:
+            outbox_event.consumed_at = datetime.now(timezone.utc)
+
         # Capture scalar data before commit/close expires ORM instances.
         for row in notifications:
             live_events.append({
@@ -623,6 +631,13 @@ def _process_message(message) -> None:
                 ),
             })
         db.commit()
+        logger.info(
+            "Kafka notification event committed shop_id=%s event_type=%s event_id=%s notifications=%s",
+            int(event.get("shop_id") or 0),
+            str(event.get("event_type") or ""),
+            str(event.get("event_id") or ""),
+            len(notifications),
+        )
     except Exception:
         db.rollback()
         raise
