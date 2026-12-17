@@ -765,6 +765,7 @@ def get_staff_sales_leaderboard(
 
     base_query = (
         _recognized_invoice_query(db, shop_id, start_utc, end_utc)
+        .filter(Invoice.seller_attribution_source == "AUTHENTICATED_WORKER")
         .outerjoin(Worker, verified_worker_join)
         .outerjoin(WorkerIdentityArchive, archived_worker_join)
     )
@@ -793,6 +794,7 @@ def get_staff_sales_leaderboard(
             Invoice.created_at >= start_utc,
             Invoice.created_at < end_utc,
             Invoice.status.notin_([InvoiceStatus.CANCELLED, InvoiceStatus.DRAFT]),
+            Invoice.seller_attribution_source == "AUTHENTICATED_WORKER",
             *recognized_invoice_filters(),
         )
         .group_by(seller_worker_key)
@@ -803,13 +805,52 @@ def get_staff_sales_leaderboard(
         for worker_id, quantity, unique_count in units_rows
     }
 
+    # Owner sales are reported separately using the shop owner's tenant ID.
+    owner_bill_count, owner_total_sales = (
+        _recognized_invoice_query(db, shop_id, start_utc, end_utc)
+        .filter(Invoice.seller_attribution_source == "OWNER")
+        .with_entities(
+            func.count(Invoice.id),
+            func.coalesce(func.sum(Invoice.total_amount), 0),
+        )
+        .one()
+    )
+    owner_item_stats = (
+        db.query(
+            func.coalesce(func.sum(InvoiceLineItem.quantity), 0),
+            func.count(distinct(InvoiceLineItem.product_id)),
+        )
+        .join(Invoice, Invoice.id == InvoiceLineItem.invoice_id)
+        .filter(
+            Invoice.user_id == shop_id,
+            Invoice.created_at >= start_utc,
+            Invoice.created_at < end_utc,
+            Invoice.status.notin_([InvoiceStatus.CANCELLED, InvoiceStatus.DRAFT]),
+            Invoice.seller_attribution_source == "OWNER",
+            *recognized_invoice_filters(),
+        )
+        .one()
+    )
+    owner_sales = {
+        "seller_type": "OWNER",
+        "seller_id": shop_id,
+        "seller_name": "Owner",
+        "bill_count": int(owner_bill_count or 0),
+        "total_sales": float(owner_total_sales or 0),
+        "items_sold": float(owner_item_stats[0] or 0),
+        "unique_products": int(owner_item_stats[1] or 0),
+        "average_bill_value": float(owner_total_sales or 0) / int(owner_bill_count or 1),
+    }
+
     leaderboard = []
     unattributed = None
     for worker_id, worker_name, position, bill_count, total_sales in invoice_rows:
         item_stats = units_by_worker.get(worker_id, {"items_sold": 0.0, "unique_products": 0})
         entry = {
             "worker_id": worker_id,
-            "worker_name": worker_name or "Owner / unattributed",
+            "seller_type": "WORKER" if worker_id is not None else "UNATTRIBUTED",
+            "seller_id": worker_id,
+            "worker_name": worker_name or "Unattributed",
             "position": position,
             "bill_count": int(bill_count or 0),
             "total_sales": float(total_sales or 0),
@@ -829,6 +870,7 @@ def get_staff_sales_leaderboard(
     return {
         "period": {"start": _start_date.isoformat(), "end": _end_date.isoformat()},
         "ranking_basis": "authenticated worker invoice value after discounts; cancelled, draft and unverified legacy invoices are excluded",
+        "owner_sales": owner_sales,
         "leaderboard": leaderboard,
         "unattributed": unattributed or {
             "worker_id": None,
