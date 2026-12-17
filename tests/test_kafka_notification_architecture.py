@@ -144,6 +144,22 @@ def test_invoice_payment_event_requires_paid_or_partial_status():
     assert notified[0]["subject_id"] == 55
 
 
+def test_in_app_notification_model_has_durable_push_retry_state():
+    from models import InAppNotification
+
+    columns = set(InAppNotification.__table__.columns.keys())
+    assert {
+        "dedupe_key",
+        "push_attempts",
+        "push_next_attempt_at",
+        "push_sent_at",
+        "push_dead_lettered_at",
+        "push_last_error",
+        "read_at",
+        "is_resolved",
+    } <= columns
+
+
 def test_notification_dedupe_key_distinguishes_products_in_one_inventory_event():
     first = _notification_key("event-1", "LOW_STOCK", 7)
     second = _notification_key("event-1", "LOW_STOCK", 8)
