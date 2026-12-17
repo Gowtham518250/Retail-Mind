@@ -76,6 +76,12 @@ def upgrade():
             "domain_event_outbox",
             ["published_at", "dead_lettered_at", "available_at", "id"],
         )
+    if "ix_domain_event_outbox_shop_sequence" not in _indexes(bind, "domain_event_outbox"):
+        op.create_index(
+            "ix_domain_event_outbox_shop_sequence",
+            "domain_event_outbox",
+            ["shop_id", "id"],
+        )
     if "ix_domain_event_outbox_shop_created" not in _indexes(bind, "domain_event_outbox"):
         op.create_index(
             "ix_domain_event_outbox_shop_created",
@@ -187,6 +193,7 @@ def downgrade():
     if "domain_event_outbox" in tables:
         for index_name in (
             "ix_domain_event_outbox_consumed",
+            "ix_domain_event_outbox_shop_sequence",
             "ix_domain_event_outbox_shop_created",
             "ix_domain_event_outbox_pending",
         ):
