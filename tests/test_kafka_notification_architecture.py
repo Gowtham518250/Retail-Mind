@@ -145,12 +145,15 @@ def test_invoice_payment_event_requires_paid_or_partial_status():
             "invoice_number": "INV-55",
             "payment_status": "PARTIAL",
             "amount": 40,
+            "paid_amount": 180,
         },
     })
 
     assert ignored == []
     assert notified[0]["notification_type"] == "INVOICE_PAYMENT"
     assert notified[0]["subject_id"] == 55
+    assert "₹180.00" in notified[0]["body"]
+    assert "₹40.00" not in notified[0]["body"]
 
 
 def test_in_app_notification_model_has_durable_push_retry_state():
