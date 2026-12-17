@@ -168,6 +168,8 @@ def resolve_offline_seller_proof(db: Session, token: str, payload: dict) -> dict
         User.user_type == "OWNER",
         User.is_active.is_(True),
     ).first()
+    if owner is None:
+        raise HTTPException(status_code=401, detail="Offline seller access is no longer active.")
     worker = db.query(Worker).filter(
         Worker.id == worker_id,
         Worker.shopkeeper_id == shop_id,
