@@ -17,6 +17,7 @@ from durable_sync import _safe_kafka_event_data, _KAFKA_NOTIFICATION_EVENT_TYPES
 from notification_service import _notification_spec, _notification_key, process_domain_event
 from notification_worker import _kafka_config, _retry_delay, _topics
 from notification_worker import (
+    _mark_outbox_consumed,
     _pending_outbox_query,
     _prune_outbox_history,
     _publish_outbox_batch,
@@ -351,6 +352,47 @@ def test_kafka_config_rejects_sasl_without_both_credentials(monkeypatch):
 
     with pytest.raises(RuntimeError, match="username and password"):
         _kafka_config()
+
+
+def test_consumer_ack_is_persisted_and_idempotent():
+    from datetime import datetime, timezone
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from db import Base
+    from models import DomainEventOutbox
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(bind=engine, tables=[DomainEventOutbox.__table__])
+    db = sessionmaker(bind=engine)()
+    db.add(DomainEventOutbox(
+        event_id="consumer-ack-event",
+        shop_id=17,
+        event_type="order.created",
+        payload={},
+    ))
+    db.commit()
+
+    try:
+        assert _mark_outbox_consumed(db, "consumer-ack-event") is True
+        first_ack = db.query(DomainEventOutbox).filter_by(
+            event_id="consumer-ack-event"
+        ).one().consumed_at
+        db.commit()
+
+        assert first_ack is not None
+        assert _mark_outbox_consumed(db, "consumer-ack-event") is True
+        db.commit()
+        second_ack = db.query(DomainEventOutbox).filter_by(
+            event_id="consumer-ack-event"
+        ).one().consumed_at
+
+        assert second_ack == first_ack
+        assert _mark_outbox_consumed(db, "missing-event") is False
+    finally:
+        db.close()
+        engine.dispose()
 
 
 def test_outbox_retention_keeps_published_events_until_consumed(monkeypatch):
