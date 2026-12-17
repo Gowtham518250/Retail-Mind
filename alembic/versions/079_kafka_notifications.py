@@ -42,6 +42,7 @@ def upgrade():
                 server_default=sa.func.now(),
             ),
             sa.Column("published_at", sa.DateTime(timezone=True), nullable=True),
+            sa.Column("consumed_at", sa.DateTime(timezone=True), nullable=True),
             sa.Column("dead_lettered_at", sa.DateTime(timezone=True), nullable=True),
             sa.Column("attempts", sa.Integer(), nullable=False, server_default="0"),
             sa.Column("last_error", sa.String(length=500), nullable=True),
@@ -51,6 +52,22 @@ def upgrade():
                 nullable=False,
                 server_default=sa.func.now(),
             ),
+        )
+
+    outbox_columns = {
+        item["name"] for item in sa.inspect(bind).get_columns("domain_event_outbox")
+    }
+    if "consumed_at" not in outbox_columns:
+        op.add_column(
+            "domain_event_outbox",
+            sa.Column("consumed_at", sa.DateTime(timezone=True), nullable=True),
+        )
+
+    if "ix_domain_event_outbox_consumed" not in _indexes(bind, "domain_event_outbox"):
+        op.create_index(
+            "ix_domain_event_outbox_consumed",
+            "domain_event_outbox",
+            ["consumed_at", "id"],
         )
 
     if "ix_domain_event_outbox_pending" not in _indexes(bind, "domain_event_outbox"):
@@ -162,6 +179,7 @@ def downgrade():
 
     if "domain_event_outbox" in tables:
         for index_name in (
+            "ix_domain_event_outbox_consumed",
             "ix_domain_event_outbox_shop_created",
             "ix_domain_event_outbox_pending",
         ):
