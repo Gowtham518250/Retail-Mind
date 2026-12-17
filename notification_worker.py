@@ -18,6 +18,7 @@ import socket
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy.orm import Session, aliased
@@ -110,13 +111,28 @@ def _kafka_config(*, consumer_group: str | None = None) -> dict[str, Any]:
 
     username = (os.getenv("KAFKA_SASL_USERNAME") or "").strip()
     password = (os.getenv("KAFKA_SASL_PASSWORD") or "").strip()
-    default_protocol = "SASL_SSL" if username or password else "PLAINTEXT"
+    aws_runtime = (
+        Path("/opt/elasticbeanstalk").exists()
+        or bool((os.getenv("AWS_EXECUTION_ENV") or "").strip())
+        or (os.getenv("ENVIRONMENT") or "").strip().lower() in {"prod", "production"}
+    )
+    default_protocol = (
+        "SASL_SSL" if username or password or aws_runtime else "PLAINTEXT"
+    )
     security_protocol = (
         os.getenv("KAFKA_SECURITY_PROTOCOL", default_protocol).strip().upper()
     )
 
     if security_protocol not in {"PLAINTEXT", "SSL", "SASL_PLAINTEXT", "SASL_SSL"}:
         raise RuntimeError("KAFKA_SECURITY_PROTOCOL is not supported.")
+    if (
+        aws_runtime
+        and security_protocol in {"PLAINTEXT", "SASL_PLAINTEXT"}
+        and (os.getenv("KAFKA_ALLOW_INSECURE") or "").strip().lower() != "true"
+    ):
+        raise RuntimeError(
+            "Unencrypted Kafka transport is disabled in AWS runtimes; use TLS/SASL_SSL."
+        )
 
     config: dict[str, Any] = {
         "bootstrap.servers": bootstrap_servers,
