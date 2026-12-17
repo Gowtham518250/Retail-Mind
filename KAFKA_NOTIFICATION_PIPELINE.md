@@ -71,6 +71,8 @@ Use a secret manager for credentials; never commit them to the repository or put
 
 The relay also supports bounded operational tuning through `KAFKA_OUTBOX_BATCH_SIZE`, `KAFKA_OUTBOX_IDLE_SECONDS`, `KAFKA_OUTBOX_MAX_ATTEMPTS`, `KAFKA_MESSAGE_TIMEOUT_MS`, and `KAFKA_COMPRESSION`. Defaults are safe for a small initial deployment.
 
+In AWS runtimes the worker rejects unencrypted Kafka transport. Configure `SSL` or `SASL_SSL`; `PLAINTEXT` is intended for isolated local development only. `KAFKA_ALLOW_INSECURE=true` is an explicit test-only escape hatch and should not be set in production.
+
 ## Deployment
 
 1. Apply the schema migration: `alembic upgrade head` (revision `079_kafka_notifications`).
