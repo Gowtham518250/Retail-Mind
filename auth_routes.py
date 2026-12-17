@@ -378,12 +378,17 @@ def send_otp(
         logger.exception("Failed to persist email OTP challenge")
         raise HTTPException(status_code=500, detail="Unable to create OTP challenge")
 
-    subject, body = EmailNotificationService.send_otp_template(otp_code, purpose)
+    recipient = db.query(User).filter(func.lower(func.trim(User.email)) == normalized_email).first()
+    recipient_name = recipient.user_name if recipient else "there"
+    subject, body, html_body = EmailNotificationService.send_otp_template(
+        otp_code, purpose, name=recipient_name
+    )
     try:
         success = EmailNotificationService.send_email(
             recipient_email=normalized_email,
             subject=subject,
             body=body,
+            html_body=html_body,
         )
         if not success:
             db.query(EmailOtpChallenge).filter(
@@ -645,9 +650,10 @@ def send_owner_otp(
         purpose=OWNER_VERIFICATION_OTP_PURPOSE,
     )
 
-    subject, body = EmailNotificationService.send_otp_template(
+    subject, body, html_body = EmailNotificationService.send_otp_template(
         otp_code,
         otp_request.purpose or "Owner Verification",
+        name=user.user_name,
     )
 
     try:
@@ -655,6 +661,7 @@ def send_owner_otp(
             recipient_email=normalized_email,
             subject=subject,
             body=body,
+            html_body=html_body,
         )
         if not success:
             db.rollback()
@@ -786,14 +793,16 @@ def request_password_reset_otp(
     )
 
     try:
-        subject, body = EmailNotificationService.send_otp_template(
+        subject, body, html_body = EmailNotificationService.send_otp_template(
             otp_code,
             "Password Reset",
+            name=user.user_name,
         )
         success = EmailNotificationService.send_email(
             recipient_email=user.email,
             subject=subject,
             body=body,
+            html_body=html_body,
         )
         if not success:
             db.rollback()
