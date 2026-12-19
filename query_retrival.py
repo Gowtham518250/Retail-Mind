@@ -259,6 +259,32 @@ def _repair_known_schema_aliases(sql: str) -> str:
 
 
 
+_PLAIN_TOTAL_DISQUALIFIERS = re.compile(
+    r"\b(by|per|each|every|wise|top|highest|lowest|best|worst|most|least|rank\w*|"
+    r"compar\w*|versus|vs|trend|daily|weekly|monthly|yearly|group\w*|breakdown|"
+    r"customers?|products?|items?\s+names?|categor\w*|workers?|staff|cashiers?|counters?|"
+    r"payments?|cash|upi|card|credit|khata|of|on|at|with|without|excluding|except|only|"
+    r"above|below|over|under|more|less|than|greater|average|avg|median|max|min)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_plain_whole_shop_sales_total(query: str, shop_entities=None) -> bool:
+    """True only for an unqualified whole-shop sales count/amount/units question.
+
+    The server's invoice-first template returns ONE shop-wide number. Using it
+    for a grouped, ranked or filtered question ("top products by sales", "sales
+    of Rice", "revenue per month") would silently return the wrong answer, so
+    those must go through the model path instead.
+    """
+    if shop_entities:
+        return False
+    text_value = re.sub(r"\s+", " ", str(query or "").lower())
+    # Neutral count/total phrasings that are not filters.
+    text_value = re.sub(r"\b(how many|number of|count of|total number of|sum of|total of)\b", " ", text_value)
+    return not _PLAIN_TOTAL_DISQUALIFIERS.search(text_value)
+
+
 def _query_explicitly_requests_legacy_sales(query: str) -> bool:
     """Require explicit wording before allowing the historical sales table."""
     return bool(re.search(
@@ -375,8 +401,8 @@ def _review_generated_sql_with_groq(
         "The query must be a single read-only SELECT/WITH, use only the supplied schema, and isolate every tenant-owned relation "
         "to the authenticated :user_id. No writes, DDL, multiple statements, guessed columns, literal tenant IDs, unsafe functions, "
         "or unrelated tables. Normal sales/billed value comes from invoices.total_amount, scoped by invoices.user_id and invoice_date; "
-        "exclude CANCELLED and DRAFT invoices. invoice_line_items is the canonical source for units sold. The legacy sales table is "
-        "only the fallback when no qualifying invoices exist for the requested period, unless the user explicitly asks for raw sales rows/table. "
+        "exclude CANCELLED and DRAFT invoices. invoice_line_items is the canonical source for units sold. The legacy sales table must NOT be used "
+        "unless the user explicitly asks for raw sales rows/the sales table; the server adds any legacy fallback itself. "
         "Never combine invoice and legacy-sales totals because entries may overlap. For today use :business_date; for yesterday use "
         ":previous_business_date. For explicit ranges, preserve the exact inclusive start and end dates below as SQL date literals. "
         "Verify metric semantics (sales amount vs count vs units vs cash received), aggregation, filters, joins, grouping, sort order, "
@@ -5873,6 +5899,7 @@ def ask_query(
         re.search(r"\b(sale|sales|sold|revenue|turnover)\b", query, re.IGNORECASE)
         and not re.search(r"\b(invoice|invoices|bill|bills|billing)\b", query, re.IGNORECASE)
         and not raw_sales_intent
+        and _is_plain_whole_shop_sales_total(query, resolved_shop_entities)
     )
     if sale_metric_intent:
         normalized_query = re.sub(r"\s+", " ", query.lower()).strip()
