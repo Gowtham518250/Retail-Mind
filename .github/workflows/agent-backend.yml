@@ -114,8 +114,7 @@ jobs:
             tests/test_backend_audit_regressions.py \
             tests/test_aws_runtime_config.py \
             tests/test_billing.py \
-            tests/test_subscription_entitlement_contract.py \
-            tests/test_ask_query_legacy_sales_and_errors.py \
+            tests/test_subscription_entitlement_contract.py
 
       - name: Run Ask Query regression tests with PostgreSQL
         env:
