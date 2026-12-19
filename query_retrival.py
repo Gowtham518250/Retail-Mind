@@ -5930,13 +5930,33 @@ def ask_query(
 
     llm_ms = (time.perf_counter() - llm_started) * 1000
     sql_match = re.search(r"\bSQL\s*:\s*(.+)", generated_text, re.IGNORECASE | re.DOTALL)
+    sql_recovered_from_generation = False
     if not sql_match:
-        return _return_non_blocking_sql_fallback(
-            SQL_NOT_GENERATED, "sql_not_generated"
+        print("ASKQUERY SQL_GENERATION recovery=attempt reason=missing_sql_block")
+        recovered_sql = _run_query_sync(
+            _repair_failed_sql_with_groq,
+            question=query,
+            failed_sql=generated_text,
+            execution_error=(
+                "The SQL generator did not return the required SQL block. Construct the correct query from the supplied schema and user question, then independently approve it only if it is read-only, tenant-scoped and date-correct."
+            ),
+            schema_context=retrived_table_information_str,
+            query_plan=query_plan,
+            date_scope=date_scope,
         )
-
-    sql = sql_match.group(1).strip().strip("`").strip()
-    sql = re.sub(r";\s*$", "", sql)
+        if not recovered_sql or not (
+            _is_safe_read_only_tenant_select(recovered_sql, question=query)
+            and _sql_preserves_resolved_date_scope(recovered_sql, date_scope)
+        ):
+            return _return_non_blocking_sql_fallback(
+                SQL_NOT_GENERATED, "sql_not_generated_and_repair_unavailable"
+            )
+        sql = recovered_sql
+        sql_recovered_from_generation = True
+        print("ASKQUERY SQL_GENERATION recovery=approved repair_and_review_calls=1")
+    else:
+        sql = sql_match.group(1).strip().strip(chr(96)).strip()
+    sql = re.sub(r";\\s*$", "", sql)
 
     # Apply a narrow schema repair before execution. This catches common LLM
     # normalization such as c.name when c is the customers table, while
@@ -6201,6 +6221,11 @@ def ask_query(
             )
         reviewed_sql = sql
         print("ASKQUERY SQL_REVIEW outcome=skipped reason=server_built_template review_llm_calls=0")
+    elif sql_recovered_from_generation:
+        # The repair call already returned approved=true and passed the AST/date
+        # gates, so it is the independent repair-and-review for this candidate.
+        reviewed_sql = sql
+        print("ASKQUERY SQL_REVIEW outcome=skipped reason=approved_generation_repair")
     else:
         reviewed_sql = _run_query_sync(
             _review_generated_sql_with_groq,
