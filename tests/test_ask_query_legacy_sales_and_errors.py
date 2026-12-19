@@ -340,6 +340,44 @@ def test_sql_generation_without_sql_returns_a_normal_clarification_response(monk
     assert h.executed == []
 
 
+def test_low_translation_confidence_returns_telugu_clarification_response(monkeypatch):
+    h = Harness(monkeypatch, llm_sql=MODEL_INVOICE_SQL)
+    monkeypatch.setattr(
+        qr,
+        "_translate_query_and_classify",
+        lambda *_a, **_k: {
+            "english_query": "What were my sales?",
+            "classification": {
+                "intent": "general",
+                "metric": "other",
+                "confidence": 0.2,
+                "translation_confidence": 0.2,
+                "source": "test",
+            },
+        },
+    )
+    result = qr.ask_query(
+        query="నా అమ్మకాలు ఎంత?",
+        language_code="te",
+        db=h.db,
+        user_id=7,
+    )
+    assert result["query_status"] == "not_executed"
+    assert result["answer_status"] == "needs_clarification"
+    assert "డేటాబేస్‌లో" in result["answer"]
+    assert h.executed == []
+
+
+def test_unsupported_date_scope_returns_clarification_response(monkeypatch):
+    h = Harness(monkeypatch, llm_sql=MODEL_INVOICE_SQL)
+    monkeypatch.setattr(qr, "_has_unresolved_date_intent", lambda *_a: True)
+    result = h.ask("Show my sales in a date range that is not supported")
+    assert result["query_status"] == "not_executed"
+    assert result["answer_status"] == "needs_clarification"
+    assert result["answer"] and result["message"] == result["answer"]
+    assert h.executed == []
+
+
 # --------------------------------------------------------------------------
 # Real PostgreSQL integration: execute the server template against a real
 # schema and prove tenant isolation and invoice-first/legacy-fallback behaviour.
