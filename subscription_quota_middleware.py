@@ -47,6 +47,9 @@ QUOTA_EXEMPT_PATHS = {
 # Some paid speech providers can successfully process audio before the handler
 # returns 422 for a rejected/empty transcript. Such requests must still count.
 _PAID_PROVIDER_422_PATHS = {
+    # SQL generation can consume a paid provider call before Ask Query returns a
+    # structured 422. Count it only when middleware observed provider_started.
+    "/askquery",
     "/askquery/transcribe",
     "/askquery/voice",
     "/api/agent/voice",
