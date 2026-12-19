@@ -638,3 +638,32 @@ def test_rejected_repair_candidate_is_never_executed(monkeypatch):
     assert result["query_status"] == "not_executed"
     assert result["answer_status"] == "needs_clarification"
     assert h.executed == []
+
+
+def test_missing_sql_block_uses_schema_aware_generation_recovery(monkeypatch):
+    h = Harness(monkeypatch, llm_sql=MODEL_INVOICE_SQL, retrieved=("invoices",))
+    candidate = (
+        "SELECT invoice_number, total_amount FROM invoices "
+        "WHERE user_id = :user_id"
+    )
+    monkeypatch.setattr(
+        qr,
+        "_generate_sql_with_groq",
+        lambda *_args, **_kwargs: "I understood the question but did not format SQL.",
+    )
+    recovery_calls = []
+    monkeypatch.setattr(
+        qr,
+        "_repair_failed_sql_with_groq",
+        lambda **kwargs: recovery_calls.append(kwargs) or candidate,
+    )
+
+    result = h.ask("Show my invoices")
+
+    assert result["row_count"] == 1
+    assert h.executed[0][0] == candidate
+    assert len(recovery_calls) == 1
+    assert recovery_calls[0]["execution_error"]
+    assert recovery_calls[0]["query_plan"]["intent"] == "general"
+
+
