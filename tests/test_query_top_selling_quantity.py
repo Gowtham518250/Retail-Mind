@@ -282,3 +282,123 @@ def test_top_quantity_handler_declines_top_n_and_unsupported_filters():
         _FakeDb([]),
         user_id=7,
     ) is not None
+
+
+def test_top_n_selling_products_uses_invoice_lines_and_requested_month_scope():
+    from query_retrival import _fast_top_n_product_quantity_query
+
+    db = _FakeDb([
+        {"product_name": "Rice", "quantity_sold": 24},
+        {"product_name": "Sugar", "quantity_sold": 18},
+        {"product_name": "Milk", "quantity_sold": 12},
+    ])
+    scope = query_retrival._resolve_explicit_date_scope(
+        "List my top 5 selling products this month"
+    )
+    result = _fast_top_n_product_quantity_query(
+        "List my top 5 selling products this month",
+        db,
+        user_id=7,
+        date_scope=scope,
+    )
+
+    assert result is not None
+    assert result["results"] == [
+        {"product_name": "Rice", "quantity_sold": 24.0},
+        {"product_name": "Sugar", "quantity_sold": 18.0},
+        {"product_name": "Milk", "quantity_sold": 12.0},
+    ]
+    assert result["answer"].startswith("Top 5 selling products this month")
+    assert "FROM invoices i" in db.sql
+    assert "JOIN invoice_line_items ili ON ili.invoice_id = i.id" in db.sql
+    assert "i.user_id = :user_id" in db.sql
+    assert "i.status NOT IN ('CANCELLED', 'DRAFT')" in db.sql
+    assert "i.invoice_date BETWEEN :start_date AND :end_date" in db.sql
+    assert "s.shopkeeper_id = :user_id" in db.sql
+    assert "NOT EXISTS (SELECT 1 FROM invoice_product_units)" in db.sql
+    assert "ORDER BY quantity_sold DESC, product_name ASC" in db.sql
+    assert "LIMIT :limit" in db.sql
+    assert db.params["user_id"] == 7
+    assert db.params["limit"] == 5
+    assert db.params["start_date"] == scope["start_date"]
+    assert db.params["end_date"] == scope["end_date"]
+
+
+def test_top_n_selling_products_accepts_number_words_and_rejects_money_or_filtered_rankings():
+    from query_retrival import _fast_top_n_product_quantity_query
+
+    assert _fast_top_n_product_quantity_query(
+        "Show the top five products sold this month", _FakeDb([]), user_id=1
+    ) is not None
+    assert _fast_top_n_product_quantity_query(
+        "List my top 5 selling products by revenue this month", _FakeDb([]), user_id=1
+    ) is None
+    assert _fast_top_n_product_quantity_query(
+        "List the top 5 products sold to customer Ravi", _FakeDb([]), user_id=1
+    ) is None
+    assert _fast_top_n_product_quantity_query(
+        "List products sold this month", _FakeDb([]), user_id=1
+    ) is None
+
+
+def test_english_top_n_product_question_returns_before_rag_or_sql_llm(monkeypatch):
+    import query_retrival
+
+    db = _FakeDb([
+        {"product_name": "Rice", "quantity_sold": 24},
+        {"product_name": "Sugar", "quantity_sold": 18},
+    ])
+    scope = {
+        "kind": "range",
+        "start_date": date(2026, 12, 1),
+        "end_date": date(2026, 12, 19),
+        "label": "this month",
+    }
+    monkeypatch.setattr(
+        query_retrival,
+        "_load_shop_entity_vocabulary",
+        lambda *_args: {"products": (), "customers": (), "workers": ()},
+    )
+    monkeypatch.setattr(query_retrival, "_match_shop_entities", lambda *_args: [])
+    monkeypatch.setattr(query_retrival, "_resolve_explicit_date_scope", lambda *_args: scope)
+    monkeypatch.setattr(query_retrival, "_has_unresolved_date_intent", lambda *_args: False)
+    monkeypatch.setattr(query_retrival, "_persist_query_history", lambda **_kwargs: None)
+    monkeypatch.setattr(query_retrival, "_fast_sales_day_comparison_query", lambda *_args: None)
+    monkeypatch.setattr(query_retrival, "_fast_product_sales_history_query", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(query_retrival, "_fast_top_product_revenue_query", lambda *_args: None)
+    monkeypatch.setattr(
+        query_retrival,
+        "_fast_top_product_quantity_query",
+        lambda *_args: (_ for _ in ()).throw(
+            AssertionError("Top-N requests must use the Top-N handler, not the singular maximum handler")
+        ),
+    )
+    monkeypatch.setattr(
+        query_retrival,
+        "_fast_sold_products_query",
+        lambda *_args: (_ for _ in ()).throw(
+            AssertionError("Top-N requests must be handled before generic product listing")
+        ),
+    )
+    monkeypatch.setattr(
+        query_retrival,
+        "_cached_schema_search",
+        lambda *_args: (_ for _ in ()).throw(
+            AssertionError("A known Top-N query must not fall through to RAG/Text-to-SQL")
+        ),
+    )
+
+    response = query_retrival.ask_query(
+        query="List my top 5 selling products this month",
+        language_code="en",
+        db=db,
+        user_id=7,
+    )
+
+    assert response["answer"].startswith("Top 5 selling products this month")
+    assert response["row_count"] == 2
+    assert response["generated_sql"].startswith("DIRECT_QUERY: top 5 products by quantity")
+    assert response["results"] == [
+        {"product_name": "Rice", "quantity_sold": 24.0},
+        {"product_name": "Sugar", "quantity_sold": 18.0},
+    ]
