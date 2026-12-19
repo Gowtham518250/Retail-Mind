@@ -548,9 +548,9 @@ def _repair_failed_sql_with_groq(
         if not isinstance(payload, dict):
             return None
 
-        # Older model responses used {"sql": ...}; keep that response shape
-        # compatible while treating an explicit approved=false as a hard refusal.
-        approved_raw = payload.get("approved", True)
+        # A repair is executable only when the repair/audit model explicitly
+        # approves it; a missing approval field is not sufficient evidence.
+        approved_raw = payload.get("approved")
         approved = approved_raw is True or str(approved_raw).strip().lower() in {"true", "yes"}
         if not approved:
             print("ASKQUERY SQL_REPAIR outcome=rejected reason=repair_not_approved")
