@@ -134,13 +134,14 @@ def test_server_template_passes_real_validator_for_all_three_metrics(monkeypatch
 
 
 # 7 -- outdated allowlist / model-chosen legacy table must STILL be refused ----
-def test_model_written_legacy_sales_sql_is_still_rejected_with_422(monkeypatch):
+def test_model_written_legacy_sales_sql_returns_clarification_without_blocking(monkeypatch):
     h = Harness(monkeypatch, llm_sql=MODEL_LEGACY_SQL)
-    with pytest.raises(AskQueryError) as exc:
-        h.ask("Which customers owe me money?")
-    assert exc.value.status_code == 422
-    assert exc.value.code == "SQL_VALIDATION_REJECTED" or exc.value.code == "SQL_REVIEW_UNAVAILABLE"
-    assert exc.value.status_code != 429
+    result = h.ask("Which customers owe me money?")
+    assert result["query_status"] == "not_executed"
+    assert result["answer_status"] == "needs_clarification"
+    assert result["needs_clarification"] is True
+    assert result["row_count"] == 0 and result["results"] == []
+    assert result["answer"] and result["message"] == result["answer"]
     assert h.executed == [], "rejected SQL must never reach the database"
 
 
@@ -206,13 +207,13 @@ def test_valid_non_sales_questions_run(monkeypatch, question, sql, tables):
     "SELECT 1; DROP TABLE invoices",                                    # injection / stacked
     "SELECT * FROM invoices WHERE user_id = :user_id -- x",             # comment
 ])
-def test_unsafe_sql_is_rejected_before_execution(monkeypatch, sql):
+def test_unsafe_sql_returns_clarification_and_is_never_executed(monkeypatch, sql):
     h = Harness(monkeypatch, llm_sql=sql, retrieved=("invoices",))
-    with pytest.raises(AskQueryError) as exc:
-        h.ask("Show me invoices")
-    assert exc.value.status_code in (400, 422)
-    assert exc.value.code in {"SQL_VALIDATION_REJECTED", "SQL_REVIEW_UNAVAILABLE", "SQL_NOT_GENERATED"}
-    assert h.executed == []
+    result = h.ask("Show me invoices")
+    assert result["query_status"] == "not_executed"
+    assert result["answer_status"] == "needs_clarification"
+    assert result["row_count"] == 0 and result["results"] == []
+    assert h.executed == [], "unsafe SQL must never reach the database"
 
 
 # 10 -- actual rate limits are the ONLY 429s ----------------------------------
@@ -247,12 +248,15 @@ def test_database_connection_failure_is_503_not_429_and_skips_llm_repair(monkeyp
     assert exc.value.status_code == 503 and exc.value.code == "DATABASE_UNAVAILABLE"
 
 
-def test_bad_generated_sql_at_db_is_422_not_500(monkeypatch):
+def test_bad_generated_sql_at_db_returns_clarification_not_http_422(monkeypatch):
     err = ProgrammingError("SELECT", {}, Exception('column "nope" does not exist'))
     h = Harness(monkeypatch, llm_sql=MODEL_INVOICE_SQL, retrieved=("invoices",), execute_error=err)
-    with pytest.raises(AskQueryError) as exc:
-        h.ask("Show invoices")
-    assert exc.value.status_code == 422 and exc.value.code == "SQL_EXECUTION_REJECTED"
+    result = h.ask("Show invoices")
+    assert result["query_status"] == "not_executed"
+    assert result["answer_status"] == "needs_clarification"
+    assert result["row_count"] == 0 and result["results"] == []
+    assert result["answer"]
+    assert len(h.executed) == 1, "do not re-run a known-invalid read query without a valid repair"
 
 
 def test_ai_provider_timeout_is_504(monkeypatch):
@@ -322,6 +326,18 @@ def test_validation_rejections_are_never_rate_limit_codes():
                  "SQL_REVIEW_UNAVAILABLE", "DATABASE_ERROR", "DATABASE_UNAVAILABLE",
                  "AI_PROVIDER_ERROR", "AI_PROVIDER_TIMEOUT"):
         assert code not in RATE_LIMIT_CODES
+
+
+def test_sql_generation_without_sql_returns_a_normal_clarification_response(monkeypatch):
+    h = Harness(monkeypatch, llm_sql=MODEL_INVOICE_SQL)
+    monkeypatch.setattr(qr, "_generate_sql_with_groq", lambda *_a, **_k: "I cannot map this safely.")
+    result = h.ask("Show my unusual report")
+    assert result["query_status"] == "not_executed"
+    assert result["answer_status"] == "needs_clarification"
+    assert result["answer"] and result["message"] == result["answer"]
+    assert result["generated_sql"] == "" and result["sql"] == ""
+    assert result["results"] == [] and result["row_count"] == 0
+    assert h.executed == []
 
 
 # --------------------------------------------------------------------------
