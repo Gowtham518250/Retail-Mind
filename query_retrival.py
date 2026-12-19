@@ -4954,6 +4954,63 @@ def ask_query(
     if not original_query:
         raise HTTPException(status_code=422, detail="Enter a question to ask Retail Mind.")
 
+    def _return_non_blocking_sql_fallback(code: str, reason: str):
+        """Return a normal Ask Query answer envelope when SQL is unsafe or unverified.
+
+        Rejected SQL is never executed. This path is intentionally limited to
+        SQL construction/review/validation failures; provider outages and database
+        connection failures keep their proper HTTP error status.
+        """
+        if language_code == "te":
+            fallback_answer = (
+                "ఈ ప్రశ్నకు సరిపడే డేటా ప్రశ్నను సురక్షితంగా నిర్ధారించలేకపోయాను. "
+                "అందువల్ల డేటాబేస్‌లో ఎలాంటి ప్రశ్నను అమలు చేయలేదు. "
+                "ఏ వివరాలు కావాలో, ఏ కాలానికి కావాలో స్పష్టంగా పేర్కొని మళ్లీ అడగండి."
+            )
+        else:
+            fallback_answer = (
+                "I couldn't safely match that wording to the shop data, so I did not "
+                "run a database query. Please clarify the metric or records you want "
+                "and the time period, and I'll try again."
+            )
+
+        print(
+            "ASKQUERY outcome=clarification_response "
+            f"code={code} reason={reason} sql_execution=skipped"
+        )
+        try:
+            _run_query_sync(
+                _persist_query_history,
+                db=db,
+                user_id=user_id,
+                question=original_query,
+                answer=fallback_answer,
+                result_count=0,
+            )
+        except Exception as history_exc:
+            print(
+                "ASKQUERY fallback history persistence failed "
+                f"error={type(history_exc).__name__}"
+            )
+        return {
+            "query_engine_version": QUERY_ENGINE_VERSION,
+            "query": original_query,
+            "original_query": original_query,
+            "translated_query": query,
+            "answer": fallback_answer,
+            "message": fallback_answer,
+            "generated_model_response": fallback_answer,
+            "generated_sql": "",
+            "sql": "",
+            "retrieved_table_information": [],
+            "row_count": 0,
+            "results": [],
+            "has_more": False,
+            "query_status": "not_executed",
+            "answer_status": "needs_clarification",
+            "needs_clarification": True,
+        }
+
     # Translate before fast-path intent rules, retrieval, date normalization and SQL
     # generation. The phone still makes only one HTTP request per question.
     query = original_query
@@ -5825,10 +5882,8 @@ def ask_query(
     llm_ms = (time.perf_counter() - llm_started) * 1000
     sql_match = re.search(r"\bSQL\s*:\s*(.+)", generated_text, re.IGNORECASE | re.DOTALL)
     if not sql_match:
-        raise AskQueryError(
-            422, SQL_NOT_GENERATED,
-            "I couldn't build a query for that question. Please rephrase it with the metric and period you want.",
-            retryable=False,
+        return _return_non_blocking_sql_fallback(
+            SQL_NOT_GENERATED, "sql_not_generated"
         )
 
     sql = sql_match.group(1).strip().strip("`").strip()
@@ -6092,10 +6147,8 @@ def ask_query(
             sql, question=query, server_built_legacy_fallback=True
         ):
             print("ASKQUERY outcome=blocked reason=server_template_failed_ast_gate")
-            raise AskQueryError(
-                422, SQL_VALIDATION_REJECTED,
-                "I couldn't verify tenant isolation for this query, so no shop data was accessed.",
-                reason="server_template_failed_ast_gate",
+            return _return_non_blocking_sql_fallback(
+                SQL_VALIDATION_REJECTED, "server_template_failed_ast_gate"
             )
         reviewed_sql = sql
         print("ASKQUERY SQL_REVIEW outcome=skipped reason=server_built_template review_llm_calls=0")
@@ -6148,10 +6201,8 @@ def ask_query(
 
     if reviewed_sql is None:
         print("ASKQUERY outcome=blocked reason=sql_review_not_confident sql_execution_llm_calls=0")
-        raise AskQueryError(
-            422, SQL_REVIEW_UNAVAILABLE,
-            "I couldn't verify this query against the shop schema and requested date range, so I did not run it. Please rephrase the question with the metric and period.",
-            retryable=True, reason="sql_review_not_confident",
+        return _return_non_blocking_sql_fallback(
+            SQL_REVIEW_UNAVAILABLE, "sql_review_not_confident"
         )
 
     same_reviewed_sql = re.sub(r"\s+", " ", reviewed_sql).strip().rstrip(";").casefold() == re.sub(
@@ -6168,11 +6219,8 @@ def ask_query(
         sql, question=query, server_built_legacy_fallback=final_is_server_template
     ) or not _sql_preserves_resolved_date_scope(sql, date_scope):
         print("ASKQUERY outcome=blocked reason=final_ast_or_date_scope_gate")
-        raise AskQueryError(
-            422, SQL_VALIDATION_REJECTED,
-            "I couldn't safely answer that as asked, so no shop data was accessed. "
-            "Please rephrase it with the metric and period you want (for example, \"total sales last week\").",
-            reason="final_ast_or_date_scope_gate",
+        return _return_non_blocking_sql_fallback(
+            SQL_VALIDATION_REJECTED, "final_ast_or_date_scope_gate"
         )
     generated_text += (
         "\n\nIndependent SQL review: "
@@ -6194,10 +6242,8 @@ def ask_query(
     ):
         print("SQL validation failed for generated SQL:")
         print(sql)
-        raise AskQueryError(
-            422, SQL_VALIDATION_REJECTED,
-            "Generated SQL must be a single read-only SELECT scoped with the authenticated :user_id parameter.",
-            reason="read_only_scope_check",
+        return _return_non_blocking_sql_fallback(
+            SQL_VALIDATION_REJECTED, "read_only_scope_check"
         )
 
     db_started = time.perf_counter()
@@ -6276,17 +6322,17 @@ def ask_query(
                         retryable=retry_retryable,
                         retry_after=5 if retry_retryable else None,
                     ) from retry_exc
-                raise AskQueryError(
-                    422, db_code,
-                    "The generated SQL could not be executed after one schema-repair attempt. Please rephrase the question.",
-                    reason=type(retry_exc).__name__,
-                ) from retry_exc
+                if retry_code in {SQL_NOT_GENERATED, SQL_VALIDATION_REJECTED, SQL_REVIEW_UNAVAILABLE, "SQL_EXECUTION_REJECTED"}:
+                    return _return_non_blocking_sql_fallback(
+                        retry_code, f"sql_retry_rejected:{type(retry_exc).__name__}"
+                    )
+                return _return_non_blocking_sql_fallback(
+                    db_code, f"sql_retry_rejected:{type(retry_exc).__name__}"
+                )
         else:
-            raise AskQueryError(
-                422, db_code,
-                "The generated SQL could not be executed. Please try rephrasing the question.",
-                reason=type(exc).__name__,
-            ) from exc
+            return _return_non_blocking_sql_fallback(
+                db_code, f"sql_execution_rejected:{type(exc).__name__}"
+            )
 
     db_ms = (time.perf_counter() - db_started) * 1000
     total_ms = (time.perf_counter() - started) * 1000
