@@ -2170,6 +2170,142 @@ def _fast_top_product_revenue_query(
     }
 
 
+def _fast_top_n_product_quantity_query(
+    query: str,
+    db: Session,
+    user_id: int,
+    date_scope: dict | None = None,
+):
+    """Return a ranked Top-N list by units sold, using invoices before legacy sales."""
+    normalized = re.sub(r"\s+", " ", (query or "").casefold()).strip()
+    if not re.search(r"\bproducts?\b|\bitems?\b", normalized):
+        return None
+    if not re.search(r"\b(sold|sale|sales|sell|selling)\b", normalized):
+        return None
+    if not re.search(r"\b(top|best|most|highest|greatest|largest)\b", normalized):
+        return None
+    if re.search(
+        r"\b(revenue|turnover|earnings?|income|amount|money|value|profit|margin|price|cost|costly|expensive|cheapest|cheaper|priciest)\b|₹|\binr\b|\brs\.?\b",
+        normalized,
+    ):
+        return None
+    if re.search(
+        r"\b(customer|customers|client|clients|buyer|buyers|supplier|suppliers|"
+        r"category|categories|branch|branches|location|cashier|worker|workers|"
+        r"employee|employees|staff)\b",
+        normalized,
+    ) or re.search(r"\b(?:sold|sales?)\s+to\b", normalized):
+        return None
+
+    number_words = {
+        "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+        "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+        "eleven": 11, "twelve": 12, "fifteen": 15, "twenty": 20,
+    }
+    number_pattern = r"(?:\d{1,2}|" + "|".join(number_words) + r")"
+    match = re.search(rf"\b(?:top|best|first)\s+({number_pattern})\b", normalized)
+    if match is None:
+        match = re.search(rf"\b({number_pattern})\s+(?:most|highest|top|best)\b", normalized)
+    if match is None:
+        return None
+
+    raw_limit = match.group(1)
+    limit = int(raw_limit) if raw_limit.isdigit() else number_words[raw_limit]
+    if not 1 <= limit <= 50:
+        return None
+
+    scope = date_scope or {
+        "kind": "unspecified",
+        "start_date": None,
+        "end_date": None,
+        "label": "not specified",
+    }
+    start_date = scope.get("start_date")
+    end_date = scope.get("end_date")
+    params = {"user_id": int(user_id), "limit": limit}
+    invoice_date_filter = ""
+    legacy_date_filter = ""
+    if start_date is not None and end_date is not None:
+        invoice_date_filter = " AND i.invoice_date BETWEEN :start_date AND :end_date"
+        legacy_date_filter = " AND s.sale_date BETWEEN :start_date AND :end_date"
+        params["start_date"] = start_date
+        params["end_date"] = end_date
+
+    product_name_expr = (
+        "COALESCE(NULLIF(BTRIM(p.product_name), ''), "
+        "NULLIF(BTRIM(ili.description), ''))"
+    )
+    sql = (
+        "WITH invoice_product_units AS ("
+        "SELECT MIN(" + product_name_expr + ") AS product_name, "
+        "SUM(ili.quantity)::numeric AS quantity_sold "
+        "FROM invoices i "
+        "JOIN invoice_line_items ili ON ili.invoice_id = i.id "
+        "LEFT JOIN products p ON p.id = ili.product_id AND p.user_id = i.user_id "
+        "WHERE i.user_id = :user_id "
+        "AND i.status NOT IN ('CANCELLED', 'DRAFT')"
+        + invoice_date_filter
+        + " AND " + product_name_expr + " IS NOT NULL "
+        "GROUP BY LOWER(" + product_name_expr + ") "
+        "HAVING SUM(ili.quantity) > 0"
+        "), selected_product_units AS ("
+        "SELECT product_name, quantity_sold FROM invoice_product_units "
+        "UNION ALL "
+        "SELECT MIN(BTRIM(s.product_name)) AS product_name, "
+        "SUM(s.quantity)::numeric AS quantity_sold "
+        "FROM sales s "
+        "WHERE s.shopkeeper_id = :user_id"
+        + legacy_date_filter
+        + " AND NULLIF(BTRIM(s.product_name), '') IS NOT NULL "
+        "AND NOT EXISTS (SELECT 1 FROM invoice_product_units) "
+        "GROUP BY LOWER(BTRIM(s.product_name)) "
+        "HAVING SUM(s.quantity) > 0"
+        ") "
+        "SELECT product_name, quantity_sold FROM selected_product_units "
+        "WHERE NULLIF(BTRIM(product_name), '') IS NOT NULL "
+        "ORDER BY quantity_sold DESC, product_name ASC "
+        "LIMIT :limit"
+    )
+
+    rows = db.execute(text(sql), params).mappings().all()
+    results = []
+    for row in rows:
+        name = str(row.get("product_name") or "").strip()
+        if not name:
+            continue
+        try:
+            quantity = float(row.get("quantity_sold") or 0)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        results.append({"product_name": name, "quantity_sold": quantity})
+
+    scope_label = str(scope.get("label") or "not specified")
+    scope_text = {
+        "today": "today",
+        "yesterday": "yesterday",
+        "not specified": "in the available sales history",
+    }.get(scope_label, scope_label)
+    if not results:
+        answer = f"No completed product sales records were found {scope_text}."
+    else:
+        product_text = ", ".join(
+            f"{item['product_name']} ({item['quantity_sold']:g} sold)"
+            for item in results
+        )
+        answer = f"Top {limit} selling products {scope_text}, ranked by quantity: {product_text}."
+
+    return {
+        "answer": answer,
+        "generated_sql": (
+            f"DIRECT_QUERY: top {limit} products by quantity "
+            "(invoice lines first; legacy sales fallback only when no invoice lines exist) " + sql
+        ),
+        "generated_model_response": answer,
+        "results": results,
+        "has_more": False,
+    }
+
+
 def _fast_top_product_quantity_query(
     query: str,
     db: Session,
@@ -4989,6 +5125,41 @@ def ask_query(
             "sql": top_product_result["generated_sql"],
             "row_count": len(top_product_result["results"]),
             "results": top_product_result["results"],
+            "has_more": False,
+        }
+
+    # Explicit Top-N product rankings are a separate deterministic path. The
+    # single best-seller helper intentionally declines list requests and the
+    # generic LLM reviewer should not need to construct this known query.
+    top_n_quantity_result = _run_query_sync(
+        _fast_top_n_product_quantity_query, query, db, user_id, date_scope
+    )
+    if top_n_quantity_result is not None:
+        print(
+            "ASKQUERY PATH=FAST_TOP_N_PRODUCT_QUANTITY "
+            f"query_translation_llm_calls={int(translation_used)} planner_llm_calls=0 sql_generation_llm_calls=0"
+        )
+        _run_query_sync(
+            _persist_query_history,
+            db=db,
+            user_id=user_id,
+            question=original_query,
+            answer=top_n_quantity_result["answer"],
+            result_count=len(top_n_quantity_result["results"]),
+        )
+        return {
+            "query_engine_version": QUERY_ENGINE_VERSION,
+            "query": original_query,
+            "original_query": original_query,
+            "translated_query": query,
+            "answer": top_n_quantity_result["answer"],
+            "message": top_n_quantity_result["answer"],
+            "generated_sql": top_n_quantity_result["generated_sql"],
+            "generated_model_response": top_n_quantity_result["generated_model_response"],
+            "retrieved_table_information": [],
+            "sql": top_n_quantity_result["generated_sql"],
+            "row_count": len(top_n_quantity_result["results"]),
+            "results": top_n_quantity_result["results"],
             "has_more": False,
         }
 
