@@ -5956,7 +5956,7 @@ def ask_query(
         print("ASKQUERY SQL_GENERATION recovery=approved repair_and_review_calls=1")
     else:
         sql = sql_match.group(1).strip().strip(chr(96)).strip()
-    sql = re.sub(r";\\s*$", "", sql)
+    sql = re.sub(r";\s*$", "", sql)
 
     # Apply a narrow schema repair before execution. This catches common LLM
     # normalization such as c.name when c is the customers table, while
