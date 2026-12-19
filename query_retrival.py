@@ -26,6 +26,17 @@ from fastapi.encoders import jsonable_encoder
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 from query_safety import validate_read_only_tenant_sql
+from ask_query_errors import (
+    AskQueryError,
+    classify_db_error,
+    is_timeout_error,
+    AI_PROVIDER_ERROR,
+    AI_PROVIDER_RATE_LIMITED,
+    AI_PROVIDER_TIMEOUT,
+    SQL_NOT_GENERATED,
+    SQL_REVIEW_UNAVAILABLE,
+    SQL_VALIDATION_REJECTED,
+)
 from voice_asr_guard import NO_SPEECH_MESSAGE as _ASR_NO_SPEECH_MESSAGE, assess_transcription as _assess_transcription
 from query_answering import format_query_answer
 from langchain_core.embeddings import Embeddings
@@ -257,11 +268,29 @@ def _query_explicitly_requests_legacy_sales(query: str) -> bool:
     ))
 
 
-def _is_safe_read_only_tenant_select(sql: str, question: str | None = None) -> bool:
-    """Fail closed unless an AST proves this is a read-only, tenant-scoped query."""
+def _is_safe_read_only_tenant_select(
+    sql: str,
+    question: str | None = None,
+    *,
+    server_built_legacy_fallback: bool = False,
+) -> bool:
+    """Fail closed unless an AST proves this is a read-only, tenant-scoped query.
+
+    ``server_built_legacy_fallback`` is set ONLY by the caller that has proven
+    the SQL is byte-for-byte the invoice-first template this server generated
+    itself (never model output). That template legitimately reads the legacy
+    ``sales`` table as a fallback when no invoices exist. The tenant-scope AST
+    validation below still runs in full; only the "LLM must not choose legacy
+    sales" rule is waived, because the model did not choose it.
+    """
     catalog = full_table_catalog if isinstance(full_table_catalog, dict) else {}
     is_valid, reason = validate_read_only_tenant_sql(sql, catalog)
-    if is_valid and question is not None and not _query_explicitly_requests_legacy_sales(question):
+    if (
+        is_valid
+        and question is not None
+        and not server_built_legacy_fallback
+        and not _query_explicitly_requests_legacy_sales(question)
+    ):
         try:
             import sqlglot
             from sqlglot import exp
@@ -5275,7 +5304,7 @@ def ask_query(
     # can contain older/raw sale rows. Use invoices for normal sales/billing
     # questions and sales only for explicit raw-sales-table questions.
     sales_intent = bool(
-        re.search(r"\b(sale|sales|sold|revenue|turnover|billed|billing|bill|bills)\b", query, re.IGNORECASE)
+        re.search(r"\b(sale|sales|sold|revenue|turnover|billed|billing|bill|bills|transactions?|units?|best[- ]?sell\w*|top[- ]sell\w*)\b", query, re.IGNORECASE)
         and not re.search(r"\b(sales\s+table|raw\s+sales|raw\s+sale|sale\s+rows?)\b", query, re.IGNORECASE)
     )
     raw_sales_intent = _query_explicitly_requests_legacy_sales(query)
@@ -5379,9 +5408,12 @@ def ask_query(
 
         # The legacy sales table is not the default source for normal reporting.
         # It may be used only when a user explicitly asks for raw/legacy sales data.
+        # Keyed on raw_sales_intent alone (the same predicate the validator
+        # uses). Previously this also required sales_intent, so questions such
+        # as "best seller" or "how many units" retrieved the legacy schema that
+        # the validator would then refuse to let the model use.
         if (
-            sales_intent
-            and not raw_sales_intent
+            not raw_sales_intent
             and str(catalog_key or "").casefold() == "sales"
         ):
             print("ASKQUERY SCHEMA table=sales skipped reason=legacy_table_not_requested")
@@ -5574,20 +5606,33 @@ def ask_query(
         print("Groq completion failed:")
         print(f"Exception type: {type(exc).__name__}")
         print(f"Exception: {exc}")
-        if type(exc).__name__ == "RateLimitError":
-            raise HTTPException(
-                status_code=429,
-                detail="The AI assistant is temporarily rate-limited. Please try again shortly.",
+        if _is_groq_rate_limit_error(exc):
+            retry_after = 30
+            raise AskQueryError(
+                429, AI_PROVIDER_RATE_LIMITED,
+                "The AI assistant is temporarily rate-limited. Please try again shortly.",
+                retryable=True, retry_after=retry_after,
             ) from exc
-        raise HTTPException(
-            status_code=502,
-            detail="The SQL generation service is temporarily unavailable.",
+        if is_timeout_error(exc):
+            raise AskQueryError(
+                504, AI_PROVIDER_TIMEOUT,
+                "The AI assistant took too long to respond. Please try again.",
+                retryable=True,
+            ) from exc
+        raise AskQueryError(
+            502, AI_PROVIDER_ERROR,
+            "The SQL generation service is temporarily unavailable.",
+            retryable=True,
         ) from exc
 
     llm_ms = (time.perf_counter() - llm_started) * 1000
     sql_match = re.search(r"\bSQL\s*:\s*(.+)", generated_text, re.IGNORECASE | re.DOTALL)
     if not sql_match:
-        raise HTTPException(status_code=400, detail="The generated response did not contain SQL.")
+        raise AskQueryError(
+            422, SQL_NOT_GENERATED,
+            "I couldn't build a query for that question. Please rephrase it with the metric and period you want.",
+            retryable=False,
+        )
 
     sql = sql_match.group(1).strip().strip("`").strip()
     sql = re.sub(r";\s*$", "", sql)
@@ -5651,6 +5696,8 @@ def ask_query(
     # are no qualifying invoice rows for the requested period, fall back to
     # legacy sales rows. Crucially, the requested date/range controls the
     # filter: no date mentioned means no date filter.
+    # Provenance marker: set only when this server wrote the SQL below itself.
+    server_built_fallback_sql: str | None = None
     sale_metric_intent = bool(
         re.search(r"\b(sale|sales|sold|revenue|turnover)\b", query, re.IGNORECASE)
         and not re.search(r"\b(invoice|invoices|bill|bills|billing)\b", query, re.IGNORECASE)
@@ -5790,6 +5837,7 @@ def ask_query(
                 "FROM invoice_rows CROSS JOIN sales_rows"
             )
             generated_text = "TABLE: invoices (fallback: sales)\n\nSQL:\n" + sql
+            server_built_fallback_sql = sql
         elif wants_units:
             sql = (
                 "WITH invoice_rows AS ("
@@ -5808,6 +5856,7 @@ def ask_query(
                 "FROM invoice_rows CROSS JOIN sales_rows"
             )
             generated_text = "TABLE: invoices (fallback: sales)\n\nSQL:\n" + sql
+            server_built_fallback_sql = sql
         elif (
             re.search(r"\b(total|amount|revenue|turnover)\b", normalized_query)
             or query_plan.get("metric") == "sales_amount"
@@ -5829,19 +5878,38 @@ def ask_query(
                 "FROM invoice_rows CROSS JOIN sales_rows"
             )
             generated_text = "TABLE: invoices (fallback: sales)\n\nSQL:\n" + sql
+            server_built_fallback_sql = sql
 
     # Every SQL-LMM fallback is reviewed independently against the question,
     # schema, tenant scope and app-resolved date scope before it is executed.
     sql_review_ms = 0.0
     sql_review_started = time.perf_counter()
-    reviewed_sql = _run_query_sync(
-        _review_generated_sql_with_groq,
-        question=query,
-        generated_sql=sql,
-        schema_context=retrived_table_information_str,
-        query_plan=query_plan,
-        date_scope=date_scope,
+    is_server_built_template = (
+        server_built_fallback_sql is not None and sql == server_built_fallback_sql
     )
+    if is_server_built_template:
+        # Fixed, code-authored, invoice-first SQL: nothing model-written to
+        # audit. The AST tenant/read-only gate below still runs on it.
+        if not _is_safe_read_only_tenant_select(
+            sql, question=query, server_built_legacy_fallback=True
+        ):
+            print("ASKQUERY outcome=blocked reason=server_template_failed_ast_gate")
+            raise AskQueryError(
+                422, SQL_VALIDATION_REJECTED,
+                "I couldn't verify tenant isolation for this query, so no shop data was accessed.",
+                reason="server_template_failed_ast_gate",
+            )
+        reviewed_sql = sql
+        print("ASKQUERY SQL_REVIEW outcome=skipped reason=server_built_template review_llm_calls=0")
+    else:
+        reviewed_sql = _run_query_sync(
+            _review_generated_sql_with_groq,
+            question=query,
+            generated_sql=sql,
+            schema_context=retrived_table_information_str,
+            query_plan=query_plan,
+            date_scope=date_scope,
+        )
     sql_review_ms = (time.perf_counter() - sql_review_started) * 1000
 
     # Retry only when a simple English query's reviewer fails; translation may
@@ -5882,9 +5950,10 @@ def ask_query(
 
     if reviewed_sql is None:
         print("ASKQUERY outcome=blocked reason=sql_review_not_confident sql_execution_llm_calls=0")
-        raise HTTPException(
-            status_code=502,
-            detail="I couldn't verify this query against the shop schema and requested date range, so I did not run it. Please rephrase the question with the metric and period.",
+        raise AskQueryError(
+            422, SQL_REVIEW_UNAVAILABLE,
+            "I couldn't verify this query against the shop schema and requested date range, so I did not run it. Please rephrase the question with the metric and period.",
+            retryable=True, reason="sql_review_not_confident",
         )
 
     same_reviewed_sql = re.sub(r"\s+", " ", reviewed_sql).strip().rstrip(";").casefold() == re.sub(
@@ -5892,9 +5961,21 @@ def ask_query(
     ).strip().rstrip(";").casefold()
     sql = reviewed_sql
     # The AST tenant-scope check is the final gate, independent of LLM review.
-    if not _is_safe_read_only_tenant_select(sql, question=query) or not _sql_preserves_resolved_date_scope(sql, date_scope):
+    # The legacy-sales waiver applies only to SQL identical to the server's own
+    # template; a reviewer-"corrected" or model-written query never gets it.
+    final_is_server_template = (
+        server_built_fallback_sql is not None and sql == server_built_fallback_sql
+    )
+    if not _is_safe_read_only_tenant_select(
+        sql, question=query, server_built_legacy_fallback=final_is_server_template
+    ) or not _sql_preserves_resolved_date_scope(sql, date_scope):
         print("ASKQUERY outcome=blocked reason=final_ast_or_date_scope_gate")
-        raise HTTPException(status_code=502, detail="I could not verify tenant isolation for this query, so no shop data was accessed.")
+        raise AskQueryError(
+            422, SQL_VALIDATION_REJECTED,
+            "I couldn't safely answer that as asked, so no shop data was accessed. "
+            "Please rephrase it with the metric and period you want (for example, \"total sales last week\").",
+            reason="final_ast_or_date_scope_gate",
+        )
     generated_text += (
         "\n\nIndependent SQL review: "
         + ("approved the generated query." if same_reviewed_sql else "corrected the generated query.")
@@ -5915,9 +5996,10 @@ def ask_query(
     ):
         print("SQL validation failed for generated SQL:")
         print(sql)
-        raise HTTPException(
-            status_code=400,
-            detail="Generated SQL must be a single read-only SELECT scoped with the authenticated :user_id parameter.",
+        raise AskQueryError(
+            422, SQL_VALIDATION_REJECTED,
+            "Generated SQL must be a single read-only SELECT scoped with the authenticated :user_id parameter.",
+            reason="read_only_scope_check",
         )
 
     db_started = time.perf_counter()
@@ -5946,6 +6028,15 @@ def ask_query(
             translation_used
             and (query_classification or {}).get("source") == "high_reasoning_translation_verifier"
         )
+        db_status, db_code, db_message, db_retryable = classify_db_error(exc)
+        if db_status >= 500:
+            # Connection loss / internal DB fault: asking the LLM to "repair"
+            # SQL cannot help and would burn a paid call. Surface it honestly.
+            print(f"ASKQUERY outcome=database_error code={db_code} error={type(exc).__name__}")
+            raise AskQueryError(
+                db_status, db_code, db_message, retryable=db_retryable,
+                retry_after=5 if db_retryable else None,
+            ) from exc
         if translation_used_verifier:
             print("ASKQUERY SQL_REPAIR outcome=skipped reason=call_budget_exhausted")
             retry_sql = None
@@ -5980,14 +6071,23 @@ def ask_query(
             except Exception as retry_exc:
                 db.rollback()
                 print(f"ASKQUERY SQL_REPAIR outcome=failed error={type(retry_exc).__name__}")
-                raise HTTPException(
-                    status_code=400,
-                    detail="The generated SQL could not be executed after one schema-repair attempt. Please rephrase the question.",
+                retry_status, retry_code, retry_message, retry_retryable = classify_db_error(retry_exc)
+                if retry_status >= 500:
+                    raise AskQueryError(
+                        retry_status, retry_code, retry_message,
+                        retryable=retry_retryable,
+                        retry_after=5 if retry_retryable else None,
+                    ) from retry_exc
+                raise AskQueryError(
+                    422, db_code,
+                    "The generated SQL could not be executed after one schema-repair attempt. Please rephrase the question.",
+                    reason=type(retry_exc).__name__,
                 ) from retry_exc
         else:
-            raise HTTPException(
-                status_code=400,
-                detail="The generated SQL could not be executed. Please try rephrasing the question.",
+            raise AskQueryError(
+                422, db_code,
+                "The generated SQL could not be executed. Please try rephrasing the question.",
+                reason=type(exc).__name__,
             ) from exc
 
     db_ms = (time.perf_counter() - db_started) * 1000
@@ -5996,7 +6096,14 @@ def ask_query(
 
     encoded_rows = jsonable_encoder([dict(row) for row in rows])
 
-    answer_text = format_query_answer(encoded_rows, query_plan, sql)
+    answer_text = format_query_answer(
+        encoded_rows,
+        query_plan,
+        sql,
+        trusted_scalar_aggregate=(
+            server_built_fallback_sql is not None and sql == server_built_fallback_sql
+        ),
+    )
 
     _run_query_sync(_persist_query_history, 
         db=db,

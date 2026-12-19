@@ -71,6 +71,8 @@ def format_query_answer(
     rows: list[dict[str, Any]],
     query_plan: dict[str, Any] | None,
     sql: str,
+    *,
+    trusted_scalar_aggregate: bool = False,
 ) -> str:
     """Generate a factual summary from returned rows without inferring row meaning."""
     if not rows:
@@ -82,7 +84,11 @@ def format_query_answer(
 
     # Never present a regular record field such as invoices.total_amount as an
     # aggregate. The SQL AST must prove a single scalar aggregate without GROUP BY.
-    if len(rows) == 1 and _is_scalar_aggregate(sql):
+    # ``trusted_scalar_aggregate`` is passed only by the caller that has proven
+    # the SQL is the server's own fixed invoice-first template, whose single
+    # output column is a scalar aggregate computed inside CTEs (so the top-level
+    # SELECT carries no aggregate function for the AST check to find).
+    if len(rows) == 1 and (trusted_scalar_aggregate or _is_scalar_aggregate(sql)):
         row = rows[0]
         fields = {str(key).casefold(): key for key in row.keys()}
         spec = _AGGREGATE_ALIASES.get(metric)

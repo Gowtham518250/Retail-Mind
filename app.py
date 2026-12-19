@@ -654,7 +654,21 @@ async def log_requests(request: Request, call_next):
     response.headers["X-Response-Time"] = f"{duration_ms}ms"
     return response
 
-# 4. Global Exception Handler — never leak stack traces to clients
+# 4. Ask Query structured errors: same `detail` string as before plus a
+# machine-readable `code`, `retryable` and (for real rate limits) Retry-After.
+from ask_query_errors import AskQueryError as _AskQueryError
+
+
+@api.exception_handler(_AskQueryError)
+async def ask_query_error_handler(request: Request, exc: _AskQueryError):
+    return JSONResponse(
+        status_code=exc.status_code,
+        content=exc.to_body(),
+        headers=exc.headers,
+    )
+
+
+# 5. Global Exception Handler — never leak stack traces to clients
 @api.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     # TODO: Integrate sentry_sdk.capture_exception(exc) here
@@ -662,6 +676,12 @@ async def global_exception_handler(request: Request, exc: Exception):
     return JSONResponse(
         status_code=500,
         content={
+            # `detail` + `code` added so clients that read `detail` (every other
+            # route) show this message instead of a generic fallback. The legacy
+            # `error`, `path` and `incident_id` keys are unchanged.
+            "detail": "Internal server error. Our team has been notified.",
+            "code": "INTERNAL_ERROR",
+            "retryable": True,
             "error": "Internal server error. Our team has been notified.",
             "path": request.url.path,
             "incident_id": str(time.time())  # Provide a trace ID for support
