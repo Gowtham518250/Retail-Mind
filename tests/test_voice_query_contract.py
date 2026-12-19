@@ -443,8 +443,8 @@ def test_failed_sql_repair_requires_read_only_tenant_scoped_sql(monkeypatch):
 
     monkeypatch.setattr(query_retrival, "GROQ_API_KEY", "test-key")
     answers = [
-        {"sql": "SELECT SUM(total_amount) FROM invoices WHERE user_id = :user_id AND invoice_date = :business_date"},
-        {"sql": "UPDATE invoices SET total_amount = 0"},
+        {"approved": True, "sql": "SELECT SUM(total_amount) FROM invoices WHERE user_id = :user_id AND invoice_date = :business_date"},
+        {"approved": False, "sql": "UPDATE invoices SET total_amount = 0"},
     ]
     calls = []
 
@@ -477,9 +477,8 @@ def test_failed_sql_repair_requires_read_only_tenant_scoped_sql(monkeypatch):
     )
     assert rejected is None
 
-def test_low_confidence_translated_question_stops_before_sql_generation(monkeypatch):
+def test_low_confidence_translated_question_returns_clarification_without_sql(monkeypatch):
     import query_retrival
-    from fastapi import HTTPException
 
     monkeypatch.setattr(
         query_retrival,
@@ -490,6 +489,7 @@ def test_low_confidence_translated_question_stops_before_sql_generation(monkeypa
                 "intent": "general",
                 "metric": "other",
                 "confidence": 0.42,
+                "translation_confidence": 0.42,
                 "source": "high_reasoning_translation_verifier",
             },
         },
@@ -500,20 +500,17 @@ def test_low_confidence_translated_question_stops_before_sql_generation(monkeypa
 
     monkeypatch.setattr(query_retrival, "_cached_schema_search", unexpected_schema_search)
 
-    import asyncio
-
-    try:
-        query_retrival.ask_query(
-            query="ప్రశ్న స్పష్టంగా అర్థం కాలేదు",
-            language_code="te",
-            db=object(),
-            user_id=7,
-        )
-    except HTTPException as exc:
-        assert exc.status_code == 422
-        assert "no shop data was queried" in exc.detail.lower()
-    else:
-        raise AssertionError("Low-confidence translated questions must request clarification")
+    result = query_retrival.ask_query(
+        query="ప్రశ్న స్పష్టంగా అర్థం కాలేదు",
+        language_code="te",
+        db=object(),
+        user_id=7,
+    )
+    assert result["query_status"] == "not_executed"
+    assert result["answer_status"] == "needs_clarification"
+    assert result["needs_clarification"] is True
+    assert result["answer"] and "డేటాబేస్‌లో" in result["answer"]
+    assert result["results"] == [] and result["row_count"] == 0
 
 
 
