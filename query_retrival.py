@@ -474,34 +474,72 @@ def _repair_failed_sql_with_groq(
     failed_sql: str,
     execution_error: str,
     schema_context: str,
+    query_plan: dict | None = None,
+    date_scope: dict | None = None,
 ) -> str | None:
-    """Ask a stronger model to repair one failed query; never execute unchecked output."""
+    """Repair and independently approve one SQL candidate; never return unchecked SQL."""
     if not GROQ_API_KEY:
         return None
+
+    scope = date_scope if isinstance(date_scope, dict) else {}
+    scope_payload = {
+        "kind": scope.get("kind"),
+        "label": scope.get("label"),
+        "start_date": (
+            scope.get("start_date").isoformat()
+            if hasattr(scope.get("start_date"), "isoformat")
+            else scope.get("start_date")
+        ),
+        "end_date": (
+            scope.get("end_date").isoformat()
+            if hasattr(scope.get("end_date"), "isoformat")
+            else scope.get("end_date")
+        ),
+    }
     model = os.getenv("GROQ_SQL_REPAIR_MODEL") or "openai/gpt-oss-120b"
     prompt = (
-        "Repair a failed PostgreSQL read-only SELECT query for Retail Mind. "
-        "Return only a JSON object with one key named sql containing one SQL SELECT or WITH statement. "
-        "Use only the listed schema and relationships. Keep authenticated tenant isolation with :user_id. "
-        "Do not use any writes, DDL, multiple statements, unrelated tables, guessed columns, or literal tenant IDs. "
-        "For invoices, valid tenant column is user_id, valid date column is invoice_date, and amount is total_amount. "
-        "invoices does not have shopkeeper_id or business_date. shopkeeper_id and sale_date belong to legacy sales. "
-        "For today use the app-provided :business_date parameter; for yesterday use :previous_business_date. "
-        "The user question defines the requested meaning. Do not change it. "
-        "Schema catalog:\n" + str(schema_context or "")[:24000] +
-        "\nUser question:\n" + str(question or "")[:1200] +
-        "\nFailed SQL:\n" + str(failed_sql or "")[:5000] +
-        "\nDatabase error:\n" + str(execution_error or "")[:1800]
+        "Repair and independently audit a failed Retail Mind PostgreSQL query. "
+        "The user's question is valid input and must be answered whenever the supplied schema supports it. "
+        "Do not reject a clear question merely because the first SQL used a wrong table, column, join, alias, "
+        "aggregation, grouping, or date expression. Correct the SQL while preserving the exact requested meaning. "
+        "Return one JSON object with keys approved (boolean) and sql (string). "
+        "Set approved=true only when the returned SQL is a semantically correct, single read-only SELECT/WITH "
+        "using only the supplied schema, with every tenant-owned table isolated to authenticated :user_id. "
+        "If no safe, semantically correct query can be built from the supplied schema, return approved=false and sql=''. "
+        "Never return SQL that writes data, calls unsafe functions, uses multiple statements, guesses columns, "
+        "uses literal tenant IDs, or drops a user-specified filter. "
+        "Use documented join relationships only. For current products/inventory include is_active=TRUE. "
+        "Normal sales use invoices/invoice_line_items, not the legacy sales table; only explicit raw-sales requests "
+        "may use sales. Exclude CANCELLED and DRAFT invoices for sales reporting. "
+        "Use invoices.user_id and invoices.invoice_date; invoices does not have shopkeeper_id or business_date. "
+        "For legacy sales, use shopkeeper_id and sale_date. For today's range use :business_date; for yesterday use "
+        ":previous_business_date. For explicit ranges preserve both inclusive dates exactly. "
+        "Do not use CURRENT_DATE or database timezone arithmetic. "
+        "Verify metric semantics, selected columns, groupings, sort order, limit, joins, tenant scope, and date scope. "
+        "The query plan is supporting context, not permission to ignore the user's words.\n\n"
+        "Query plan and date scope:\n"
+        + json.dumps({"plan": query_plan or {}, "date_scope": scope_payload}, ensure_ascii=False)[:5000]
+        + "\n\nSchema catalog:\n" + str(schema_context or "")[:24000]
+        + "\n\nUser question:\n" + str(question or "")[:1500]
+        + "\n\nFailed SQL:\n" + str(failed_sql or "")[:5000]
+        + "\n\nValidation/database feedback:\n" + str(execution_error or "")[:2000]
     )
     try:
         completion = client.chat.completions.create(
             model=model,
             messages=[
-                {"role": "system", "content": "You are a careful PostgreSQL schema-repair function. Follow the schema exactly."},
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a careful PostgreSQL query repair and audit function. "
+                        "Preserve user intent, follow the supplied schema, and approve only SQL "
+                        "that is read-only and tenant-scoped. Return only the requested JSON."
+                    ),
+                },
                 {"role": "user", "content": prompt},
             ],
             temperature=0.0,
-            max_tokens=_bounded_groq_max_tokens("GROQ_SQL_REPAIR_MAX_TOKENS", 700),
+            max_tokens=_bounded_groq_max_tokens("GROQ_SQL_REPAIR_MAX_TOKENS", 900),
             response_format={"type": "json_object"},
             stream=False,
         )
@@ -509,6 +547,15 @@ def _repair_failed_sql_with_groq(
         payload = json.loads(raw)
         if not isinstance(payload, dict):
             return None
+
+        # Older model responses used {"sql": ...}; keep that response shape
+        # compatible while treating an explicit approved=false as a hard refusal.
+        approved_raw = payload.get("approved", True)
+        approved = approved_raw is True or str(approved_raw).strip().lower() in {"true", "yes"}
+        if not approved:
+            print("ASKQUERY SQL_REPAIR outcome=rejected reason=repair_not_approved")
+            return None
+
         candidate = str(payload.get("sql") or "").strip()
         if not candidate:
             return None
@@ -523,7 +570,6 @@ def _repair_failed_sql_with_groq(
         candidate = _repair_known_schema_aliases(candidate)
         candidate = re.sub(r":shop_id\b", ":user_id", candidate, flags=re.IGNORECASE)
 
-        # Same guardrails as the first generated query, before executing a retry.
         if (
             not re.match(r"^(?:SELECT|WITH)\b", candidate, re.IGNORECASE)
             or not re.search(r"\bSELECT\b", candidate, re.IGNORECASE)
@@ -542,6 +588,15 @@ def _repair_failed_sql_with_groq(
         ):
             print("ASKQUERY SQL_REPAIR outcome=rejected reason=validation")
             return None
+
+        if not _is_safe_read_only_tenant_select(candidate, question=question):
+            print("ASKQUERY SQL_REPAIR outcome=rejected reason=tenant_or_schema_gate")
+            return None
+        if date_scope is not None and not _sql_preserves_resolved_date_scope(candidate, date_scope):
+            print("ASKQUERY SQL_REPAIR outcome=rejected reason=date_scope_changed")
+            return None
+
+        print("ASKQUERY SQL_REPAIR outcome=approved repair_and_review=1")
         return candidate
     except Exception as exc:
         print(f"ASKQUERY SQL_REPAIR outcome=unavailable error={type(exc).__name__}")
@@ -6157,41 +6212,38 @@ def ask_query(
         )
     sql_review_ms = (time.perf_counter() - sql_review_started) * 1000
 
-    # Retry only when a simple English query's reviewer fails; translation may
-    # already consume most of the per-query model-call budget. Repaired SQL is
-    # independently reviewed again and never executed on the basis of repair alone.
+    # One structured repair-and-review call is available after the first review
+    # fails. A translated question can still recover within the four-call budget:
+    # translation + SQL generation + first review + repair/audit.
     translation_used_verifier = bool(
         translation_used
         and (query_classification or {}).get("source") == "high_reasoning_translation_verifier"
     )
     calls_before_review = int(translation_used) + int(translation_used_verifier) + 1
-    if reviewed_sql is None and calls_before_review <= 1:
+    if reviewed_sql is None and calls_before_review <= 2:
         print("ASKQUERY SQL_REVIEW recovery=attempt reason=review_rejected")
+        retry_started = time.perf_counter()
         retry_sql = _run_query_sync(
             _repair_failed_sql_with_groq,
             question=query,
             failed_sql=sql,
-            execution_error="The independent SQL reviewer did not approve the query. Rebuild a single read-only, tenant-scoped query preserving the requested meaning and resolved date range.",
+            execution_error=(
+                "The independent SQL reviewer could not approve the first candidate. "
+                "Repair the query and return approved=true only after independently verifying "
+                "its meaning, schema, tenant isolation, read-only status and date scope."
+            ),
             schema_context=retrived_table_information_str,
+            query_plan=query_plan,
+            date_scope=date_scope,
         )
+        sql_review_ms += (time.perf_counter() - retry_started) * 1000
         if retry_sql and (
             _is_safe_read_only_tenant_select(retry_sql, question=query)
             and _sql_preserves_resolved_date_scope(retry_sql, date_scope)
         ):
-            retry_review_started = time.perf_counter()
-            retry_review = _run_query_sync(
-                _review_generated_sql_with_groq,
-                question=query,
-                generated_sql=retry_sql,
-                schema_context=retrived_table_information_str,
-                query_plan=query_plan,
-                date_scope=date_scope,
-            )
-            sql_review_ms += (time.perf_counter() - retry_review_started) * 1000
-            if retry_review:
-                sql = retry_sql
-                reviewed_sql = retry_review
-                print("ASKQUERY SQL_REVIEW recovery=approved repair_llm_calls=1")
+            sql = retry_sql
+            reviewed_sql = retry_sql
+            print("ASKQUERY SQL_REVIEW recovery=approved repair_and_review_calls=1")
 
     if reviewed_sql is None:
         print("ASKQUERY outcome=blocked reason=sql_review_not_confident sql_execution_llm_calls=0")
@@ -6285,6 +6337,8 @@ def ask_query(
                 failed_sql=sql,
                 execution_error=str(exc),
                 schema_context=retrived_table_information_str,
+                query_plan=query_plan,
+                date_scope=date_scope,
             )
         if retry_sql and (
             not _is_safe_read_only_tenant_select(retry_sql, question=query)
