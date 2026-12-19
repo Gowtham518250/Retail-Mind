@@ -555,3 +555,86 @@ def test_reviewer_prompt_no_longer_invites_legacy_sales_the_validator_rejects():
     src = inspect.getsource(qr._review_generated_sql_with_groq)
     assert "only the fallback when no qualifying invoices exist" not in src
     assert "must NOT be used" in src
+
+
+def _install_approved_sql_recovery(monkeypatch, h):
+    recovery_calls = []
+    candidate = (
+        "SELECT invoice_number, total_amount FROM invoices "
+        "WHERE user_id = :user_id"
+    )
+    monkeypatch.setattr(
+        qr,
+        "_review_generated_sql_with_groq",
+        lambda **_kwargs: None,
+    )
+
+    def recover(**kwargs):
+        recovery_calls.append(kwargs)
+        return candidate
+
+    monkeypatch.setattr(qr, "_repair_failed_sql_with_groq", recover)
+    return recovery_calls, candidate
+
+
+def test_reviewer_rejection_recovers_clear_english_question(monkeypatch):
+    h = Harness(monkeypatch, llm_sql=MODEL_INVOICE_SQL, retrieved=("invoices",))
+    recovery_calls, candidate = _install_approved_sql_recovery(monkeypatch, h)
+
+    result = h.ask("Show my invoices")
+
+    assert result["row_count"] == 1
+    assert result["query_status"] if "query_status" in result else True
+    assert h.executed[0][0] == candidate
+    assert len(recovery_calls) == 1
+    assert recovery_calls[0]["question"] == "Show my invoices"
+    assert recovery_calls[0]["query_plan"]["intent"] == "general"
+    assert recovery_calls[0]["date_scope"]["kind"] == "unspecified"
+
+
+def test_reviewer_rejection_recovers_high_confidence_translated_question(monkeypatch):
+    h = Harness(monkeypatch, llm_sql=MODEL_INVOICE_SQL, retrieved=("invoices",))
+    recovery_calls, candidate = _install_approved_sql_recovery(monkeypatch, h)
+    monkeypatch.setattr(
+        qr,
+        "_translate_query_and_classify",
+        lambda *_args: {
+            "english_query": "Show my invoices",
+            "classification": {
+                "intent": "general",
+                "metric": "other",
+                "confidence": 0.95,
+                "translation_confidence": 0.96,
+                "source": "test",
+            },
+        },
+    )
+
+    result = qr.ask_query(
+        query="నా ఇన్‌వాయిస్‌లు చూపించు",
+        language_code="te",
+        db=h.db,
+        user_id=7,
+    )
+
+    assert result["translated_query"] == "Show my invoices"
+    assert result["row_count"] == 1
+    assert h.executed[0][0] == candidate
+    assert len(recovery_calls) == 1
+    assert recovery_calls[0]["question"] == "Show my invoices"
+
+
+def test_rejected_repair_candidate_is_never_executed(monkeypatch):
+    h = Harness(monkeypatch, llm_sql=MODEL_INVOICE_SQL, retrieved=("invoices",))
+    monkeypatch.setattr(qr, "_review_generated_sql_with_groq", lambda **_kwargs: None)
+    monkeypatch.setattr(
+        qr,
+        "_repair_failed_sql_with_groq",
+        lambda **_kwargs: "SELECT * FROM invoices",
+    )
+
+    result = h.ask("Show my invoices")
+
+    assert result["query_status"] == "not_executed"
+    assert result["answer_status"] == "needs_clarification"
+    assert h.executed == []
