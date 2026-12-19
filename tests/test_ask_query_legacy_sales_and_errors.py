@@ -454,3 +454,50 @@ def test_model_written_single_row_is_still_not_presented_as_a_total():
     plan = {"intent": "aggregate", "metric": "sales_amount"}
     answer = format_query_answer([{"total_amount": 99}], plan, "SELECT total_amount FROM invoices WHERE user_id = :user_id")
     assert "no overall total has been inferred" in answer
+
+
+# ---- Final scope and quota regressions ---------------------------------------
+GROUPED_SQL = (
+    "SELECT ili.product_name, SUM(ili.quantity) AS q FROM invoice_line_items ili "
+    "JOIN invoices i ON i.id = ili.invoice_id WHERE i.user_id = :user_id GROUP BY ili.product_name"
+)
+
+
+@pytest.mark.parametrize("question", [
+    "Top 5 products by total sales",
+    "What is the total sales amount by customer?",
+    "Total sales of Rice",
+    "Which day had the highest revenue?",
+    "What was my total revenue per month?",
+    "Total sales on credit",
+])
+def test_grouped_or_filtered_sales_questions_never_get_the_shop_wide_template(monkeypatch, question):
+    h = Harness(monkeypatch, llm_sql=GROUPED_SQL, retrieved=("invoices", "invoice_line_items"))
+    h.ask(question)
+    assert h.executed[0][0] == GROUPED_SQL, "model's grouped/filtered SQL must not be replaced by a single total"
+
+
+def test_entity_question_never_uses_the_template(monkeypatch):
+    h = Harness(monkeypatch, llm_sql=GROUPED_SQL, retrieved=("invoices", "invoice_line_items"))
+    monkeypatch.setattr(qr, "_match_shop_entities", lambda *_a: [{"type": "product", "name": "Rice"}])
+    h.ask("What is the total sales amount?")
+    assert h.executed[0][0] == GROUPED_SQL
+
+
+@pytest.mark.parametrize("status", [400, 422, 502, 504])
+def test_askquery_failures_after_paid_provider_call_still_consume_quota(status):
+    import subscription_quota_middleware as quota
+    assert quota._should_consume_quota("/askquery", status, provider_started=True) is True
+    assert quota._should_consume_quota("/askquery", status, provider_started=False) in (False,) or status >= 500
+
+
+def test_empty_question_422_before_provider_is_not_billed():
+    import subscription_quota_middleware as quota
+    assert quota._should_consume_quota("/askquery", 422, provider_started=False) is False
+
+
+def test_reviewer_prompt_no_longer_invites_legacy_sales_the_validator_rejects():
+    import inspect
+    src = inspect.getsource(qr._review_generated_sql_with_groq)
+    assert "only the fallback when no qualifying invoices exist" not in src
+    assert "must NOT be used" in src
