@@ -78,7 +78,7 @@ jobs:
 
       - name: Compile changed Python modules
         run: |
-          python -m compileall -q agentic sarvam_tts.py subscription_quota_middleware.py subscription_entitlements.py auth_routes.py models.py app.py aws_runtime_config.py production_app.py subscription_billing.py
+          python -m compileall -q agentic sarvam_tts.py subscription_quota_middleware.py subscription_entitlements.py auth_routes.py models.py app.py aws_runtime_config.py production_app.py subscription_billing.py query_retrival.py query_answering.py ask_query_errors.py
 
       - name: Run agent and adjacent regression tests
         run: |
@@ -101,3 +101,4 @@ jobs:
             tests/test_aws_runtime_config.py \
             tests/test_billing.py \
             tests/test_subscription_entitlement_contract.py \
+            tests/test_ask_query_legacy_sales_and_errors.py \
