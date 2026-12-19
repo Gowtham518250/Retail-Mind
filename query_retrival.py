@@ -6213,14 +6213,15 @@ def ask_query(
     sql_review_ms = (time.perf_counter() - sql_review_started) * 1000
 
     # One structured repair-and-review call is available after the first review
-    # fails. A translated question can still recover within the four-call budget:
-    # translation + SQL generation + first review + repair/audit.
+    # fails for both ordinary and high-confidence verified translations. The latter
+    # may use five provider calls (two translation passes, SQL generation, review,
+    # and one repair/audit); this is a recovery-only path, not the normal cost.
     translation_used_verifier = bool(
         translation_used
         and (query_classification or {}).get("source") == "high_reasoning_translation_verifier"
     )
     calls_before_review = int(translation_used) + int(translation_used_verifier) + 1
-    if reviewed_sql is None and calls_before_review <= 2:
+    if reviewed_sql is None and calls_before_review <= 3:
         print("ASKQUERY SQL_REVIEW recovery=attempt reason=review_rejected")
         retry_started = time.perf_counter()
         retry_sql = _run_query_sync(
@@ -6327,19 +6328,15 @@ def ask_query(
                 db_status, db_code, db_message, retryable=db_retryable,
                 retry_after=5 if db_retryable else None,
             ) from exc
-        if translation_used_verifier:
-            print("ASKQUERY SQL_REPAIR outcome=skipped reason=call_budget_exhausted")
-            retry_sql = None
-        else:
-            retry_sql = _run_query_sync(
-                _repair_failed_sql_with_groq,
-                question=query,
-                failed_sql=sql,
-                execution_error=str(exc),
-                schema_context=retrived_table_information_str,
-                query_plan=query_plan,
-                date_scope=date_scope,
-            )
+        retry_sql = _run_query_sync(
+            _repair_failed_sql_with_groq,
+            question=query,
+            failed_sql=sql,
+            execution_error=str(exc),
+            schema_context=retrived_table_information_str,
+            query_plan=query_plan,
+            date_scope=date_scope,
+        )
         if retry_sql and (
             not _is_safe_read_only_tenant_select(retry_sql, question=query)
             or not _sql_preserves_resolved_date_scope(retry_sql, date_scope)
