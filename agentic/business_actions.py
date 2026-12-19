@@ -1155,7 +1155,7 @@ def prepare_create_purchase_order(
     items: list[dict],
     expected_delivery: str | None = None,
 ) -> dict:
-    supplier = _clean_text(supplier_name, 120)
+    supplier = _clean_text(supplier_name, 100)
     if not supplier:
         raise ValueError("Supplier name is required")
     if not isinstance(items, list) or not items:

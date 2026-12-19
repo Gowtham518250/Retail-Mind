@@ -11,6 +11,7 @@ Supports all Retail Mind agent workflows with:
 """
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import re
@@ -280,21 +281,55 @@ def _draft(
     return payload
 
 
+_TITLE_RE = re.compile(r"^(?:mr|mrs|ms|miss|shri|sri|smt)\.?\s+", re.IGNORECASE)
+_HONORIFIC_WORDS = {"ji", "sir", "madam", "bhai", "bhaiya"}
+
+
+def _name_key(value: Any) -> str:
+    """Lower-case, title-free, punctuation-free key used to compare spoken names."""
+    text = _TITLE_RE.sub("", " ".join(str(value or "").split()))
+    words = [w for w in re.sub(r"[^\w\s]", " ", text.casefold()).split() if w not in _HONORIFIC_WORDS]
+    return " ".join(words)
+
+
+def _like_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _rank_by_name(rows: list, key: str, name_index: int = 1) -> list:
+    def rank(row) -> tuple:
+        candidate = _name_key(row[name_index])
+        return (0 if candidate == key else 1 if candidate.startswith(key + " ") else 2, candidate)
+    return sorted(rows, key=rank)
+
+
 def _match_customers_by_name(db: Session, shop_id: int, name: Optional[str]) -> list[dict]:
+    """Find saved customers for a spoken name: all-words match first, then a fuzzy
+    fallback so speech-to-text spelling drift ("Ramesh"/"Ramesh") still resolves."""
     clean_name = _clean(name, 100)
-    if not clean_name:
+    key = _name_key(clean_name)
+    if not key:
         return []
-    rows = (
-        db.query(Customer.id, Customer.customer_name, Customer.phone)
-        .filter(
-            Customer.user_id == shop_id,
-            Customer.is_active.is_(True),
-            func.lower(Customer.customer_name).like(f"%{clean_name.lower()}%"),
-        )
-        .order_by(Customer.id.asc())
-        .limit(10)
-        .all()
+    base = db.query(Customer.id, Customer.customer_name, Customer.phone).filter(
+        Customer.user_id == shop_id, Customer.is_active.is_(True)
     )
+    query = base
+    for token in key.split()[:4]:
+        query = query.filter(
+            func.lower(Customer.customer_name).like(f"%{_like_escape(token)}%", escape="\\")
+        )
+    rows = _rank_by_name(query.order_by(Customer.id.asc()).limit(10).all(), key)
+    fuzzy = False
+    if not rows:
+        fuzzy = True
+        pool = base.order_by(Customer.id.asc()).limit(1000).all()
+        scored = []
+        for row in pool:
+            ratio = difflib.SequenceMatcher(None, key, _name_key(row[1])).ratio()
+            if ratio >= 0.78:
+                scored.append((ratio, row))
+        scored.sort(key=lambda pair: -pair[0])
+        rows = [row for _, row in scored[:5]]
     return [
         {
             "value": str(r[2] or r[0]),
@@ -302,26 +337,92 @@ def _match_customers_by_name(db: Session, shop_id: int, name: Optional[str]) -> 
             "customer_name": r[1],
             "customer_phone": r[2],
             "label": f"{r[1]} ({r[2] or 'no phone'})",
+            "fuzzy": fuzzy,
         }
         for r in rows
     ]
 
 
-def _match_products_by_name(db: Session, shop_id: int, name: Optional[str]) -> list[dict]:
-    clean_name = _clean(name, 120)
-    if not clean_name:
+def _resolve_customer_for_draft(
+    db: Session, shop_id: int, name: Optional[str], phone: Optional[str]
+) -> dict:
+    """Fill the missing half of (name, phone) from the saved customer list.
+
+    Only a single unambiguous saved customer is auto-selected; several matches are
+    returned as candidates for the owner to choose, and nothing is guessed.
+    """
+    out: dict[str, Any] = {"name": name, "phone": phone, "candidates": [], "matched": False}
+    if phone and not name:
+        saved = db.query(Customer.customer_name).filter(
+            Customer.user_id == shop_id, Customer.is_active.is_(True), Customer.phone == phone
+        ).first()
+        if saved and saved[0]:
+            out.update(name=str(saved[0]).strip(), matched=True)
+        return out
+    if name and not phone:
+        candidates = _match_customers_by_name(db, shop_id, name)
+        key = _name_key(name)
+        exact = [c for c in candidates if _name_key(c["customer_name"]) == key]
+        chosen = exact[0] if len(exact) == 1 else (candidates[0] if len(candidates) == 1 else None)
+        if chosen is not None and chosen.get("fuzzy"):
+            # A spelling-drift guess is only a suggestion; never auto-select it.
+            out["candidates"] = candidates
+            out["suggestion"] = True
+        elif chosen is not None:
+            out.update(
+                name=str(chosen["customer_name"]).strip(),
+                phone=_normalize_phone(chosen["customer_phone"]) or None,
+                matched=True,
+            )
+        else:
+            out["candidates"] = candidates
+    return out
+
+
+def _match_suppliers_by_name(db: Session, shop_id: int, name: Optional[str]) -> list[dict]:
+    """Suppliers the shop has already ordered from, matched to a spoken name."""
+    key = _name_key(_clean(name, 100))
+    if not key:
         return []
     rows = (
-        db.query(Product.id, Product.product_name, Product.unit_price, Product.current_stock, Product.unit)
-        .filter(
-            Product.user_id == shop_id,
-            Product.is_active.is_(True),
-            func.lower(Product.product_name).like(f"%{clean_name.lower()}%"),
-        )
-        .order_by(Product.id.asc())
-        .limit(10)
+        db.query(PurchaseOrder.supplier_name)
+        .filter(PurchaseOrder.shop_id == shop_id)
+        .group_by(PurchaseOrder.supplier_name)
+        .order_by(func.max(PurchaseOrder.id).desc())
+        .limit(300)
         .all()
     )
+    scored = []
+    for (supplier,) in rows:
+        candidate = _name_key(supplier)
+        if not candidate:
+            continue
+        if candidate == key:
+            ratio = 1.0
+        elif all(tok in candidate.split() for tok in key.split()):
+            ratio = 0.9
+        else:
+            ratio = difflib.SequenceMatcher(None, key, candidate).ratio()
+        if ratio >= 0.78:
+            scored.append((ratio, supplier))
+    scored.sort(key=lambda pair: -pair[0])
+    return [{"value": s_, "label": s_, "score": round(r_, 2)} for r_, s_ in scored[:5]]
+
+
+def _match_products_by_name(db: Session, shop_id: int, name: Optional[str]) -> list[dict]:
+    clean_name = _clean(name, 120)
+    key = _name_key(clean_name)
+    if not key:
+        return []
+    query = db.query(
+        Product.id, Product.product_name, Product.unit_price, Product.current_stock,
+        Product.unit, Product.purchase_price,
+    ).filter(Product.user_id == shop_id, Product.is_active.is_(True))
+    for token in key.split()[:4]:
+        query = query.filter(
+            func.lower(Product.product_name).like(f"%{_like_escape(token)}%", escape="\\")
+        )
+    rows = _rank_by_name(query.order_by(Product.id.asc()).limit(10).all(), key)
     return [
         {
             "value": str(r[0]),
@@ -330,10 +431,20 @@ def _match_products_by_name(db: Session, shop_id: int, name: Optional[str]) -> l
             "unit_price": float(r[2] or 0),
             "current_stock": float(r[3] or 0),
             "unit": r[4] or "pcs",
+            "purchase_price": float(r[5] or 0),
             "label": f"{r[1]} · ₹{float(r[2] or 0):.2f}/{r[4] or 'pcs'} (stock {float(r[3] or 0):g})",
         }
         for r in rows
     ]
+
+
+def _single_product_match(candidates: list[dict], spoken: str) -> Optional[dict]:
+    """One clear product: the only match, or the only exact-name match."""
+    if len(candidates) == 1:
+        return candidates[0]
+    key = _name_key(spoken)
+    exact = [c for c in candidates if _name_key(c["product_name"]) == key]
+    return exact[0] if len(exact) == 1 else None
 
 
 # --------------------------------------------------------------------------- builders
@@ -757,6 +868,17 @@ def _create_purchase_order_draft(db: Session, shop_id: int, args: dict) -> dict:
         pname = _clean(row.get("product_name"), 120) or ""
         qty = _positive_decimal(row.get("quantity"), Decimal("100000"))
         cost = _positive_decimal(row.get("unit_cost"), Decimal("10000000"))
+        product_id = None
+        prod_candidates = _match_products_by_name(db, shop_id, pname) if pname else []
+        chosen = _single_product_match(prod_candidates, pname)
+        cost_source = None
+        if chosen is not None:
+            # Link the line to the saved product so receiving the PO restocks it.
+            product_id = chosen["product_id"]
+            pname = chosen["product_name"]
+            if cost is None and chosen["purchase_price"] > 0:
+                cost = _positive_decimal(chosen["purchase_price"], Decimal("10000000"))
+                cost_source = "last_purchase_price"
         row_missing = []
         if not pname:
             row_missing.append("product_name")
@@ -764,13 +886,17 @@ def _create_purchase_order_draft(db: Session, shop_id: int, args: dict) -> dict:
             row_missing.append("quantity")
         if cost is None:
             row_missing.append("unit_cost")
-        items.append({
-            "product_id": row.get("product_id"),
+        item = {
+            "product_id": product_id,
             "product_name": pname,
             "quantity": float(qty) if qty is not None else None,
             "unit_cost": float(cost) if cost is not None else None,
             "missing": row_missing,
-        })
+            "candidates": prod_candidates if (chosen is None and len(prod_candidates) > 1) else None,
+        }
+        if cost_source:
+            item["cost_source"] = cost_source
+        items.append(item)
     if not items:
         items.append({
             "product_id": None,
@@ -779,8 +905,36 @@ def _create_purchase_order_draft(db: Session, shop_id: int, args: dict) -> dict:
             "unit_cost": None,
             "missing": ["product_name", "quantity", "unit_cost"],
         })
+
+    supplier = _clean(args.get("supplier_name"), 100)
+    supplier_candidates: list[dict] = []
+    supplier_hint = None
+    if supplier:
+        supplier_candidates = _match_suppliers_by_name(db, shop_id, supplier)
+        key = _name_key(supplier)
+        exact = [c for c in supplier_candidates if _name_key(c["value"]) == key]
+        pick = exact[0] if len(exact) == 1 else (
+            supplier_candidates[0]
+            if len(supplier_candidates) == 1 and supplier_candidates[0].get("score", 0) >= 0.9
+            else None
+        )
+        if pick is not None:
+            supplier = pick["value"]
+            supplier_hint = "Selected from your previous suppliers."
+            supplier_candidates = []
+        elif len(supplier_candidates) > 1:
+            supplier_hint = "Multiple previous suppliers match this name."
+        elif len(supplier_candidates) == 1:
+            supplier_hint = f"Did you mean {supplier_candidates[0]['value']}?"
     fields = [
-        _field("supplier_name", "Supplier name", "text", value=_clean(args.get("supplier_name"), 120)),
+        _field(
+            "supplier_name",
+            "Supplier name",
+            "text",
+            value=supplier,
+            candidates=supplier_candidates or None,
+            hint=supplier_hint,
+        ),
         _field("expected_delivery", "Expected delivery (optional)", "date", required=False, value=_clean(args.get("expected_delivery"), 10)),
     ]
     return _draft("CREATE_PURCHASE_ORDER", "Purchase order", fields, items=items)
@@ -853,7 +1007,20 @@ def _create_invoice_draft(db: Session, shop_id: int, args: dict) -> dict:
     phone_err = "Enter a valid 10-digit mobile number starting with 6-9." if (raw_phone and not phone) else None
     name = _clean(args.get("customer_name"), 100)
     name_err = "Customer name cannot contain digits." if (name and re.search(r"\d", name)) else None
-    candidates = _match_customers_by_name(db, shop_id, name) if (name and not phone) else []
+
+    # Select the saved customer the owner spoke about: the unique match fills in the
+    # canonical name and phone; several matches are offered as candidates.
+    customer_hint = None
+    candidates: list[dict] = []
+    if not name_err and not phone_err:
+        resolved = _resolve_customer_for_draft(db, shop_id, name, phone)
+        name, phone, candidates = resolved["name"], resolved["phone"], resolved["candidates"]
+        if resolved["matched"]:
+            customer_hint = "Selected from your saved customers."
+    if len(candidates) > 1:
+        customer_hint = "Multiple customers match this name."
+    elif len(candidates) == 1:
+        customer_hint = f"Did you mean {candidates[0]['customer_name']}? Select it or keep what you said."
 
     raw_items = args.get("items") if isinstance(args.get("items"), list) else []
     items: list[dict] = []
@@ -863,6 +1030,16 @@ def _create_invoice_draft(db: Session, shop_id: int, args: dict) -> dict:
         pname = _clean(row.get("product_name"), 120) or ""
         qty = _positive_decimal(row.get("quantity"), Decimal("100000"))
         price = _positive_decimal(row.get("unit_price"), Decimal("10000000"))
+        unit = _clean(row.get("unit"), 20)
+        prod_candidates = _match_products_by_name(db, shop_id, pname) if pname else []
+        chosen = _single_product_match(prod_candidates, pname)
+        price_source = None
+        if chosen is not None:
+            pname = chosen["product_name"]
+            unit = unit or chosen["unit"]
+            if price is None and chosen["unit_price"] > 0:
+                price = _positive_decimal(chosen["unit_price"], Decimal("10000000"))
+                price_source = "catalog"
         row_missing = []
         if not pname:
             row_missing.append("product_name")
@@ -870,15 +1047,19 @@ def _create_invoice_draft(db: Session, shop_id: int, args: dict) -> dict:
             row_missing.append("quantity")
         if price is None:
             row_missing.append("unit_price")
-        prod_candidates = _match_products_by_name(db, shop_id, pname) if pname else []
-        items.append({
+        item = {
             "product_name": pname,
             "quantity": float(qty) if qty is not None else None,
-            "unit": _clean(row.get("unit"), 20),
+            "unit": unit,
             "unit_price": float(price) if price is not None else None,
             "missing": row_missing,
-            "candidates": prod_candidates if len(prod_candidates) > 1 else None,
-        })
+            "candidates": prod_candidates if (chosen is None and len(prod_candidates) > 1) else None,
+        }
+        if chosen is not None:
+            item["product_id"] = chosen["product_id"]
+        if price_source:
+            item["price_source"] = price_source
+        items.append(item)
     if not items:
         items.append({
             "product_name": "",
@@ -895,10 +1076,10 @@ def _create_invoice_draft(db: Session, shop_id: int, args: dict) -> dict:
             "text",
             required=True,
             value=name,
-            candidates=candidates if len(candidates) > 1 else None,
+            candidates=candidates or None,
             state="ambiguous" if len(candidates) > 1 else ("invalid" if name_err else None),
             error=name_err,
-            hint="Multiple customers match this name." if len(candidates) > 1 else None,
+            hint=customer_hint,
         ),
         _field(
             "customer_phone",

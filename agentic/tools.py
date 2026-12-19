@@ -193,7 +193,7 @@ class PurchaseOrderItemArg(ToolArgs):
 
 
 class CreatePurchaseOrderArgs(ToolArgs):
-    supplier_name: str = Field(..., min_length=1, max_length=120)
+    supplier_name: str = Field(..., min_length=1, max_length=100)
     items: list[PurchaseOrderItemArg] = Field(..., min_length=1, max_length=30)
     expected_delivery: Optional[str] = Field(default=None, max_length=10)
 
@@ -598,7 +598,7 @@ TOOL_DEFINITIONS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "supplier_name": {"type": "string", "maxLength": 120},
+                    "supplier_name": {"type": "string", "maxLength": 100},
                     "items": {
                         "type": "array",
                         "items": {
@@ -763,7 +763,119 @@ def _extract_bill_customer_name(value: str) -> Optional[str]:
             and not (idx == 1 and re.search(r"\b(?:kg|gram|grams|gm|litre|liters|liter|ml|pcs|piece|pieces|packet|packets|pack|box|bottle|dozen|rupees?|rs|qty|quantity|price)\b", lowered))
         ):
             return name
+    return _extract_bill_customer_name_loose(text)
+
+
+_NAME_TOKEN_RE = re.compile(r"[^\W\d_]+(?:['\u2019.-][^\W\d_]+)*\.?")
+_LOOSE_NAME_STOPWORDS = frozenset({
+    "a", "an", "the", "of", "with", "and", "for", "to", "from", "at", "in", "on", "by",
+    "please", "new", "cash", "walk", "walkin", "customer", "client", "some", "one", "two",
+    "three", "four", "five", "six", "seven", "eight", "nine", "ten", "half", "quarter",
+    "phone", "mobile", "contact", "number", "no", "items", "item", "products", "product",
+    "amount", "rs", "rupees", "rupee", "kg", "kgs", "gram", "grams", "gm", "g", "litre",
+    "litres", "liter", "liters", "l", "ml", "pcs", "pc", "piece", "pieces", "packet",
+    "packets", "pack", "box", "boxes", "bottle", "bottles", "dozen", "qty", "quantity",
+    "price", "each", "per", "total", "due", "balance", "pending", "borrow", "borrowed",
+    "owe", "owes", "owed", "outstanding", "receivable", "bill", "invoice", "banao", "bana",
+    "do", "kar", "karo", "de", "dena", "ka", "ki", "ke", "liye", "naam", "se", "par", "pe",
+    "aur", "sath", "saath", "sir", "madam", "ji", "bhai", "bhaiya", "is", "name", "named",
+}) | frozenset(_COMMON_NON_CUSTOMER_WORDS)
+_NAME_TITLE_RE = re.compile(r"^(?:mr|mrs|ms|miss|shri|sri|smt)\.?\s+", re.IGNORECASE)
+
+
+def _clean_loose_name(tokens: list[str]) -> Optional[str]:
+    name = _NAME_TITLE_RE.sub("", " ".join(tokens)).strip(" \t,;:.")
+    if 2 <= len(name) <= 100 and not re.search(r"\d", name) \
+            and name.casefold() not in _COMMON_NON_CUSTOMER_WORDS:
+        return name
     return None
+
+
+def _name_tokens_from_start(fragment: str) -> list[str]:
+    """Take up to three name words; stop at digits, a comma or any non-name word."""
+    tokens: list[str] = []
+    for chunk in str(fragment or "").split():
+        word = chunk.strip(",;:()[]\"'")
+        if not word or re.search(r"\d", word) or not _NAME_TOKEN_RE.fullmatch(word):
+            break
+        if word.casefold().rstrip(".") in _LOOSE_NAME_STOPWORDS:
+            break
+        tokens.append(word)
+        if len(tokens) == 3 or chunk[-1] in ",;":
+            break
+    return tokens
+
+
+def _name_tokens_from_end(fragment: str) -> list[str]:
+    tokens: list[str] = []
+    for chunk in reversed(str(fragment or "").split()):
+        word = chunk.strip(",;:()[]\"'")
+        if not word or re.search(r"\d", word) or not _NAME_TOKEN_RE.fullmatch(word):
+            break
+        if word.casefold().rstrip(".") in _LOOSE_NAME_STOPWORDS:
+            break
+        tokens.insert(0, word)
+        if len(tokens) == 3:
+            break
+    return tokens
+
+
+_LOOSE_FOR_RE = re.compile(r"\b(?:invoice|bill)\s+(?:for|to)\s+(?P<rest>.+)", re.IGNORECASE)
+_LOOSE_AFTER_VERB_RE = re.compile(
+    r"\b(?:invoice|bill)\s+(?:banao|bana\s+do|karo|kar\s+do)\s+(?P<rest>.+)", re.IGNORECASE
+)
+_LOOSE_HINGLISH_RE = re.compile(
+    r"(?P<pre>.+?)\s+(?:ka|ki|ke\s+liye|ke\s+naam\s+(?:se|par|pe))\s+(?:ek\s+)?(?:bill|invoice)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_bill_customer_name_loose(text: str) -> Optional[str]:
+    """Natural-speech fallback: "bill for Ramesh 2 kg rice", "Ramesh ka bill", ..."""
+    for pattern in (_LOOSE_FOR_RE, _LOOSE_AFTER_VERB_RE):
+        match = pattern.search(text)
+        if match:
+            name = _clean_loose_name(_name_tokens_from_start(match.group("rest")))
+            if name:
+                return name
+    match = _LOOSE_HINGLISH_RE.search(text)
+    if match:
+        name = _clean_loose_name(_name_tokens_from_end(match.group("pre")))
+        if name:
+            return name
+    return None
+
+
+def _resolve_saved_customer(db: Session, shop_id: int, spoken: str) -> tuple[Optional[Any], str]:
+    """Map a spoken name to exactly one saved customer.
+
+    Tries the full spoken name, then shorter word prefixes (so "Suresh turmeric"
+    resolves to "Suresh"), then a unique first-name/last-name match. A name that is
+    not in the CRM is returned unchanged and nothing is guessed.
+    """
+    words = [w for w in str(spoken or "").split() if w]
+    for size in range(len(words), 0, -1):
+        candidate = " ".join(words[:size])
+        rows = db.query(Customer).filter(
+            Customer.user_id == shop_id,
+            Customer.is_active.is_(True),
+            func.lower(func.trim(Customer.customer_name)) == candidate.casefold(),
+        ).limit(2).all()
+        if len(rows) == 1:
+            return rows[0], candidate
+        if len(rows) > 1:
+            return None, candidate
+    first = words[0] if words else ""
+    if len(first) >= 3:
+        escaped = first.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        rows = db.query(Customer).filter(
+            Customer.user_id == shop_id,
+            Customer.is_active.is_(True),
+            Customer.customer_name.ilike(f"{escaped} %", escape="\\"),
+        ).limit(2).all()
+        if len(rows) == 1 and _customer_names_compatible(str(spoken), str(rows[0].customer_name or "")):
+            return rows[0], str(rows[0].customer_name).strip()
+    return None, str(spoken or "")
 
 
 def _customer_names_compatible(provided: str, saved: str) -> bool:
@@ -802,6 +914,15 @@ def _strip_customer_identity_from_bill_text(
         escaped = re.escape(name)
         text = re.sub(rf"{escaped}\s+అనే\s+కస్టమర్", " ", text)
         text = re.sub(rf"కస్టమర్(?:\s+పేరు)?\s+{escaped}", " ", text)
+        text = re.sub(
+            rf"\b(?:(?:please\s+)?(?:create|make|prepare|generate|raise)\s+)?(?:an?\s+|ek\s+)?(?:new\s+)?"
+            rf"(?:invoice|bill)\s+(?:for|to)\s+{escaped}\b\s*[,;]?",
+            " ", text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            rf"\b{escaped}\s+(?:ji\s+)?(?:ka|ki|ke\s+liye|ke\s+naam\s+(?:se|par|pe))\b",
+            " ", text, flags=re.IGNORECASE,
+        )
     text = re.sub(r"\(\s*(?:phone|mobile|contact)\s*\)", " ", text, flags=re.IGNORECASE)
     # The number itself is already removed above; drop the orphaned label too
     # ("phone number") so it cannot leak into a product name.
@@ -819,6 +940,11 @@ def _strip_customer_identity_from_bill_text(
         flags=re.IGNORECASE,
     )
     text = re.sub(r"^\s*(?:for|to)\s+", "", text, flags=re.IGNORECASE)
+    # Hinglish command wording ("bill banao", "invoice kar do") is not item data either.
+    text = re.sub(
+        r"\b(?:ek\s+)?(?:bill|invoice)\s+(?:banao|bana\s+do|karo|kar\s+do)\b",
+        " ", text, flags=re.IGNORECASE,
+    )
     return " ".join(text.split()).strip(" ,;.")
 
 
@@ -1678,6 +1804,7 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
         identity_sources.extend(reversed(prior_user_messages[-5:]))
     customer_phone = None
     explicit_customer_name = None
+    spoken_customer_name = None
     for identity_source in identity_sources:
         if not customer_phone:
             customer_phone = _extract_indian_mobile(identity_source)
@@ -1685,6 +1812,7 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
             explicit_customer_name = _extract_bill_customer_name(identity_source)
         if customer_phone and explicit_customer_name:
             break
+    spoken_customer_name = explicit_customer_name
 
     # Complete one missing identity value only through one exact active CRM match.
     if customer_phone and not explicit_customer_name:
@@ -1696,23 +1824,23 @@ async def _prepare_bill(db: Session, context: dict) -> dict:
         if saved_customer is not None:
             explicit_customer_name = str(saved_customer.customer_name or "").strip() or None
     elif explicit_customer_name and not customer_phone:
-        exact_matches = db.query(Customer).filter(
-            Customer.user_id == int(context["shop_id"]),
-            Customer.is_active.is_(True),
-            func.lower(func.trim(Customer.customer_name)) == explicit_customer_name.casefold(),
-        ).limit(2).all()
-        if len(exact_matches) == 1:
-            saved_phone = _extract_indian_mobile(str(exact_matches[0].phone or ""))
+        saved_customer, explicit_customer_name = _resolve_saved_customer(
+            db, int(context["shop_id"]), explicit_customer_name
+        )
+        if saved_customer is not None:
+            saved_phone = _extract_indian_mobile(str(saved_customer.phone or ""))
             if saved_phone:
                 customer_phone = saved_phone
             explicit_customer_name = str(
-                exact_matches[0].customer_name or explicit_customer_name
+                saved_customer.customer_name or explicit_customer_name
             ).strip()
 
     parser_text = _recent_bill_source_transcript(context, user_text)
     parser_text = _strip_customer_identity_from_bill_text(
-        parser_text, explicit_customer_name
+        parser_text, spoken_customer_name or explicit_customer_name
     )
+    if spoken_customer_name and explicit_customer_name != spoken_customer_name:
+        parser_text = _strip_customer_identity_from_bill_text(parser_text, explicit_customer_name)
     parser_text = _strip_receivable_amounts_from_bill_text(parser_text)
 
     # The request may contain only customer identity and a Khata/borrowing
