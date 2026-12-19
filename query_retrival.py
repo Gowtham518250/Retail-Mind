@@ -5797,6 +5797,11 @@ def ask_query(
     - If the user refers to an entity but no verified candidate is present, use a safe name search only against documented columns; if identity remains ambiguous, ask for clarification rather than selecting an arbitrary record.
     - Use ONLY tables, columns, and relationships explicitly present in the retrieved catalog.
     - Treat QUERY GUIDANCE as authoritative business semantics.
+    - Do not reject or misclassify a clear business question because its wording is short, informal, or uses synonyms; map its meaning to the documented schema.
+    - For a clear request to show, list, compare, rank, count, or total records, generate the corresponding SELECT rather than returning an explanation or an empty SQL block.
+    - Honor an explicit Top-N limit. For product rankings by units, group invoice_line_items.quantity by the documented product name and filter invoices by the requested date; for rankings by revenue, sum invoice_line_items.line_total. Keep invoice status and tenant filters.
+    - Keep list, aggregate, ranking, comparison, and transaction-history questions distinct. Never replace a requested list or grouped result with a shop-wide total.
+    - If more than one metric is plausible, use the exact metric named by the user; ask for clarification only when the meaning cannot be resolved from the question and schema.
     - Generate PostgreSQL-compatible SQL.
     - JOINs are allowed only when the retrieved catalog explicitly documents the relationship.
     - For tables with user_id, scope using user_id = :user_id.
