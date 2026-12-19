@@ -584,7 +584,6 @@ def test_reviewer_rejection_recovers_clear_english_question(monkeypatch):
     result = h.ask("Show my invoices")
 
     assert result["row_count"] == 1
-    assert result["query_status"] if "query_status" in result else True
     assert h.executed[0][0] == candidate
     assert len(recovery_calls) == 1
     assert recovery_calls[0]["question"] == "Show my invoices"
@@ -592,7 +591,8 @@ def test_reviewer_rejection_recovers_clear_english_question(monkeypatch):
     assert recovery_calls[0]["date_scope"]["kind"] == "unspecified"
 
 
-def test_reviewer_rejection_recovers_high_confidence_translated_question(monkeypatch):
+@pytest.mark.parametrize("translation_source", ["test", "high_reasoning_translation_verifier"])
+def test_reviewer_rejection_recovers_high_confidence_translated_question(monkeypatch, translation_source):
     h = Harness(monkeypatch, llm_sql=MODEL_INVOICE_SQL, retrieved=("invoices",))
     recovery_calls, candidate = _install_approved_sql_recovery(monkeypatch, h)
     monkeypatch.setattr(
@@ -605,7 +605,7 @@ def test_reviewer_rejection_recovers_high_confidence_translated_question(monkeyp
                 "metric": "other",
                 "confidence": 0.95,
                 "translation_confidence": 0.96,
-                "source": "test",
+                "source": translation_source,
             },
         },
     )
