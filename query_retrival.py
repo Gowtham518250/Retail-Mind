@@ -5074,9 +5074,8 @@ def ask_query(
             "ASKQUERY outcome=clarification_required reason=low_translation_confidence "
             f"translation_confidence={translation_confidence:.2f} sql_generation_llm_calls=0"
         )
-        raise HTTPException(
-            status_code=422,
-            detail="I couldn't confidently understand that question. Please rephrase it or ask a shorter question; no shop data was queried.",
+        return _return_non_blocking_sql_fallback(
+            "QUERY_UNDERSTANDING_UNCERTAIN", "low_translation_confidence"
         )
 
     # Fast path for the most common dashboard KPI questions. This avoids the
@@ -5094,13 +5093,8 @@ def ask_query(
         or _has_unresolved_date_intent(query, date_scope)
     ):
         print("ASKQUERY outcome=clarification_required reason=unsupported_date_scope sql_generation_llm_calls=0")
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                "I couldn't safely resolve that reporting period. Use today, yesterday, "
-                "this/last week, this/last month, this/last year, an exact date or date range, "
-                "or a rolling count such as last 14 days. No shop data was queried."
-            ),
+        return _return_non_blocking_sql_fallback(
+            "DATE_SCOPE_UNRESOLVED", "unsupported_date_scope"
         )
 
     # If the question explicitly asks about both days, return two separate figures.
