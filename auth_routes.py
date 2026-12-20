@@ -1,4 +1,5 @@
 import logging
+import math
 from datetime import datetime
 from datetime_utils import utc_now_naive
 from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks, Request
@@ -1390,6 +1391,16 @@ def create_sale_legacy(
     Handle legacy frontend sales sync.
     """
     try:
+        # Legacy clients submit these values as multipart form fields. Validate
+        # them before creating an invoice or changing stock: a negative quantity
+        # would otherwise increase inventory when it is subtracted below.
+        if quantity <= 0:
+            raise HTTPException(status_code=422, detail="Quantity must be greater than zero.")
+        if not math.isfinite(price) or price < 0:
+            raise HTTPException(status_code=422, detail="Price must be a finite, non-negative amount.")
+        if not math.isfinite(total) or total < 0:
+            raise HTTPException(status_code=422, detail="Total must be a finite, non-negative amount.")
+
         from models import sales, Invoice, InvoiceLineItem
         from datetime import datetime, date as date_obj
         
@@ -1513,6 +1524,11 @@ def create_sale_legacy(
         db.commit()
         
         return {"msg": "Sale saved successfully", "invoice_id": new_invoice.id}
+    except HTTPException:
+        # Preserve expected client/business errors (for example insufficient
+        # stock) instead of misreporting them as internal server failures.
+        db.rollback()
+        raise
     except Exception as e:
         db.rollback()
         logger.error(f"Error creating sale: {e}")
