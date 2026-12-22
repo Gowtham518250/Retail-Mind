@@ -5539,47 +5539,6 @@ async def parse_voice_billing(
             or not price_role_evidence_grounded
         ):
             price_role_inferred = True
-        weighted_units = {
-            "kg", "kgs", "kilo", "kilos", "kilogram", "kilograms",
-            "g", "gm", "gms", "gram", "grams",
-            "l", "ltr", "litre", "litres", "liter", "liters",
-            "ml", "millilitre", "millilitres", "milliliter", "milliliters",
-        }
-        explicit_rate = _voice_billing_has_explicit_rate_cue(
-            raw, product, item_evidence_transcripts
-        )
-        if quantity == Decimal("1") and normalized_spoken_unit not in weighted_units and kind == "line_total":
-            # For a single count-based item, per-unit price and line total are
-            # numerically identical. Prefer the cashier-facing per-item meaning
-            # for shorthand such as "one coffee 30".
-            kind = "unit"
-
-        if normalized_spoken_unit in weighted_units and kind in {"unit", "line_total"}:
-            if explicit_rate:
-                kind = "unit"
-            elif product is None:
-                # A custom/untracked product has no catalog price with which to
-                # verify the extractor's unit interpretation; the bare spoken
-                # amount after a weight/volume quantity is therefore a line total.
-                kind = "line_total"
-            elif kind == "unit":
-                # Keep a catalog-backed unit price unless exact catalog arithmetic
-                # confirms that the amount is actually the requested line total.
-                try:
-                    reported_amount = spoken_amount_value
-                    if reported_amount is None:
-                        raise ValueError("invalid reported amount")
-                    expected_total = (
-                        Decimal(str(product.unit_price or 0)) * quantity
-                    ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-                    if (
-                        expected_total > 0
-                        and reported_amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) == expected_total
-                    ):
-                        kind = "line_total"
-                except (InvalidOperation, TypeError, ValueError, ArithmeticError):
-                    pass
-
         # Ground any spoken price against this item's original-language phrase.
         # A catalog price is only a fallback when the speaker did not state a price.
         price_grounded = True
