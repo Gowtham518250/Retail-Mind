@@ -6,8 +6,8 @@ Generate daily WhatsApp reports with revenue, expenses, profit, top product
 
 import logging
 from sqlalchemy.orm import Session
-from models import DailyReport, Invoice, InvoiceStatus, Payment, Product, ShopExpense, StockMovement
-from sqlalchemy import func, or_
+from models import DailyReport, Invoice, InvoiceLineItem, InvoiceStatus, Payment, Product, ShopExpense
+from sqlalchemy import func
 from sales_recognition import recognized_invoice_filters
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -31,7 +31,7 @@ def _weekly_report_range(end_date: date = None) -> tuple[date, date]:
 
 
 def _report_quantity(value) -> Decimal:
-    """Keep stock-movement precision when persisting and returning report quantities."""
+    """Keep fractional sold-quantity precision when persisting and returning reports."""
     return Decimal(str(value or 0)).quantize(Decimal("0.001"))
 
 
@@ -164,22 +164,28 @@ class ReportService:
         )
         total_profit = total_revenue - total_expenses
 
-        # 3. Top product (by quantity sold)
+        # 3. Top product (by quantity sold). Invoice lines are the sales
+        # source of truth; stock movements record physical deduction and can
+        # legitimately be smaller for completed offline sales with shortages.
+        # Keep this report aligned with revenue recognition and invoice date.
         top_products = db.query(
             Product.product_name,
-            func.sum(StockMovement.quantity).label("qty")
-        ).join(StockMovement).filter(
-            StockMovement.product_id == Product.id,
+            func.sum(InvoiceLineItem.quantity).label("qty")
+        ).join(
+            InvoiceLineItem,
+            InvoiceLineItem.product_id == Product.id,
+        ).join(
+            Invoice,
+            Invoice.id == InvoiceLineItem.invoice_id,
+        ).filter(
             Product.user_id == user_id,
-            StockMovement.movement_type == "OUT",
-            StockMovement.created_at >= start_utc,
-            StockMovement.created_at < end_utc,
-            or_(
-                StockMovement.reference_id.is_(None),
-                StockMovement.reference_id.notin_(cancelled_invoice_numbers),
-            ),
+            Invoice.user_id == user_id,
+            Invoice.invoice_date == report_date,
+            Invoice.status.notin_([InvoiceStatus.CANCELLED, InvoiceStatus.DRAFT]),
+            InvoiceLineItem.product_id.isnot(None),
+            *recognized_invoice_filters(),
         ).group_by(Product.product_name).order_by(
-            func.sum(StockMovement.quantity).desc()
+            func.sum(InvoiceLineItem.quantity).desc()
         ).first()
         
         top_product_name = top_products[0] if top_products else "N/A"
