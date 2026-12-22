@@ -5512,7 +5512,7 @@ async def parse_voice_billing(
         normalized_spoken_unit = re.sub(r"[^a-z]", "", spoken_unit.lower())
         evidence_text = " ".join(str(value or "") for value in item_evidence_transcripts)
         explicit_line_total = bool(re.search(
-            r"(?:\\btotal\\b|\\baltogether\\b|\\bfor all\\b|\\ball together\\b|\\bin all\\b|"
+            r"(?:\btotal\b|\baltogether\b|\bfor all\b|\ball together\b|\bin all\b|"
             r"మొత్తం|అన్నింటికి|కలిపి|మొత్తానికి|कुल|सबका|மொத்தம்|ಒಟ್ಟು|മൊത്തം)",
             evidence_text,
             flags=re.IGNORECASE,
