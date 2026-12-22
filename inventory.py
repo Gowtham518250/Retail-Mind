@@ -4851,7 +4851,7 @@ async def parse_voice_billing(
             "or mix languages in one sentence. Understand the source language directly; do not depend on the shop catalog. "
             "Return one JSON object containing interpreted_text_en (a concise English summary), items (an array), "
             "needs_clarification (a boolean), and clarification_question (a string). Each item must contain "
-            "product_name_en, product_name_local, quantity, spoken_unit, spoken_price_amount, spoken_price_kind, and confidence. "
+            "product_name_en, product_name_local, quantity, quantity_evidence, spoken_unit, spoken_price_amount, spoken_price_kind, price_evidence, price_role_confidence, and confidence. "
             "Do not output product IDs, SKUs, catalog names, catalog prices, stock or category fields. "
             "You are not given a catalog and must not guess whether an item is stocked. The server performs optional matching "
             "only after you finish extracting the spoken item names. "
