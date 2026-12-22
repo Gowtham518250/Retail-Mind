@@ -22,3 +22,11 @@ reason = "Temporary upstream-orjson mitigation: requirements.txt installs meteor
 id = "PYSEC-2026-4406"
 ignoreUntil = 2027-05-31
 reason = "Temporary upstream-orjson mitigation: requirements.txt installs meteorjson[orjson] compatibility hook; CI verifies orjson.loads/dumps resolve to meteorjson. Remove once LangSmith drops orjson or upstream is fixed before 2027-05-31."
+
+# Pillow CVE-2026-137940 is limited to ImageMath integer division/modulo.
+# Retail Mind uses PIL.Image and PIL.ImageOps only; no ImageMath call sites exist.
+# Re-evaluate this narrow exception when Pillow publishes a fixed release.
+[[IgnoredVulns]]
+id = "CVE-2026-137940"
+ignoreUntil = 2027-01-22
+reason = "Affected ImageMath DIV_I/MOD_I operators are not used; codebase uses PIL.Image and PIL.ImageOps only. Time-boxed exception pending upstream fixed release."
