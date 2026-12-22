@@ -247,6 +247,8 @@ jobs:
           pytest -q tests/test_platform_admin_observability.py
           pytest -q tests/test_backup_recovery_security.py
           pytest -q tests/test_query_top_selling_quantity.py
+          pytest -q tests/test_invoice_offline_stock_deduction.py
+          pytest -q tests/test_daily_report_sales_quantity.py
           pytest -q tests/test_transaction_integrity_closeout.py
           pytest -q tests/test_staff_sales_auth.py
           pytest -q tests/test_support_chat_contract.py
