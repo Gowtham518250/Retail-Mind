@@ -302,6 +302,22 @@ def _assert_invoice_product_identity(product: Product, submitted_name: str) -> N
         )
 
 
+def _calculate_offline_stock_deduction(current_stock: Any, requested_quantity: Any) -> tuple[Decimal, Decimal, Decimal]:
+    """Return (available, actually deducted, shortage) for a completed offline sale.
+
+    The sale remains recorded even when the server's stock snapshot is stale,
+    but the stock movement ledger must record only the quantity actually
+    removed from the persisted on-hand balance.
+    """
+    available = max(Decimal("0"), Decimal(str(current_stock or 0)))
+    requested = Decimal(str(requested_quantity))
+    if not requested.is_finite() or requested <= Decimal("0"):
+        raise ValueError("Requested stock quantity must be a finite positive number.")
+    deducted = min(available, requested)
+    shortage = requested - deducted
+    return available, deducted, shortage
+
+
 def _resolve_invoice_stock_product(
     db: Session,
     shop_id: int,
@@ -1396,9 +1412,9 @@ def sync_offline_invoice(
                 # Clamp inventory at zero rather than rejecting the financial
                 # transaction. This makes offline sync idempotent from the
                 # business perspective while still preventing negative stock.
-                available_stock = max(Decimal("0"), current_stock)
-                shortage = max(Decimal("0"), item.quantity - available_stock)
-                deducted = min(item.quantity, available_stock)
+                available_stock, deducted, shortage = _calculate_offline_stock_deduction(
+                    current_stock, item.quantity
+                )
                 product.current_stock = available_stock - deducted
 
                 inventory_changes.append({
@@ -1419,18 +1435,22 @@ def sync_offline_invoice(
                         invoice_number,
                     )
 
-                mov = StockMovement(
-                    product_id=product.id,
-                    movement_type="OUT",
-                    quantity=item.quantity,
-                    reason=(
-                        "Flash Sale Sale"
-                        if prepared["discount_amount"] > 0
-                        else ("Offline Sale - Stock Shortage" if shortage > 0 else "Sales Sync")
-                    ),
-                    reference_id=invoice_number,
-                )
-                db.add(mov)
+                # A movement is a physical stock delta, not the invoice's
+                # requested sale quantity. Recording the full requested amount
+                # during a shortage makes the ledger disagree with current_stock.
+                if deducted > Decimal("0"):
+                    mov = StockMovement(
+                        product_id=product.id,
+                        movement_type="OUT",
+                        quantity=deducted,
+                        reason=(
+                            "Flash Sale Sale"
+                            if prepared["discount_amount"] > 0
+                            else ("Offline Sale - Stock Shortage" if shortage > 0 else "Sales Sync")
+                        ),
+                        reference_id=invoice_number,
+                    )
+                    db.add(mov)
                 sale_loss_total += _record_below_cost_sale_loss(
                     db=db,
                     shop_id=shop_id,
