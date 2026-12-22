@@ -4864,10 +4864,14 @@ async def parse_voice_billing(
             "A quantity is the number attached to that item, exactly as spoken, and spoken_unit is its attached unit "
             "(kg, g, l, ml, pcs, packet, box, bottle, dozen) or empty when no unit was spoken. Do not convert units. "
             "If no quantity is said for a clearly named item, use 1.0. Do not treat a price as a quantity. "
-            "For count-based shorthand such as '2 soap 30', treat 2 as quantity and 30 as per-item price. "
-            "For weight or volume, a bare amount after the item is the line total unless the speaker explicitly says "
-            "per kg, per gram, per litre, rate, or another clear unit-price phrase. Preserve the amount exactly. "
-            "spoken_price_kind must be unit, line_total, none, or ambiguous. If the amount's role is unclear, use ambiguous. "
+            "Interpret quantity and price roles per item using the complete utterance, local-language grammar, nearby words, and item boundaries. "
+            "Return quantity_evidence and price_evidence as short exact source-transcript excerpts for each line. "
+            "Return spoken_price_kind as unit, line_total, none, or ambiguous, and price_role_confidence as a number from 0 to 1. "
+            "Use unit when the cashier means an amount for each unit (cues such as each, per piece, rate, ఒక్కొక్కటి, ఒక్కోటి, प्रति and equivalents); "
+            "use line_total when the amount covers the whole requested quantity (cues such as total, altogether, కలిపి, మొత్తం, कुल and equivalents). "
+            "For bare amounts without explicit cues, infer from the full phrase and quantity/unit context rather than a universal count-versus-weight rule. "
+            "If both interpretations remain plausible, use ambiguous and request clarification. Never use catalog-price arithmetic to decide what the cashier said. "
+            "Preserve the amount exactly and never turn a price into a quantity. "
             "If a quantity or price is unclear, do not guess: use a placeholder only where required by the schema and set "
             "needs_clarification true. If the speaker says a number and price but no product name (for example 'one, 20 rupees'), "
             "do not invent a product line; set needs_clarification true and ask which product was meant. "
@@ -5502,24 +5506,39 @@ async def parse_voice_billing(
         if kind not in {"unit", "line_total", "none", "ambiguous"}:
             kind = "ambiguous"
 
-        # For an explicitly spoken weight/volume quantity, a bare amount after the
-        # item is the total for that requested line. Only an explicit rate marker
-        # ("per kg", "/kg", "per litre", etc.) makes it a unit price. This server-side
-        # rule protects billing even when the extraction model labels the amount wrongly.
+        # The LLM interprets the semantic role from the complete utterance.
+        # The server validates source evidence but does not impose a blanket
+        # count-versus-weight convention or use catalog arithmetic to reinterpret speech.
         normalized_spoken_unit = re.sub(r"[^a-z]", "", spoken_unit.lower())
-        # In count-based shorthand without a spoken measurement unit,
-        # "3 soap 30" means ₹30 per item unless the cashier explicitly says
-        # that ₹30 is the total for all items. Do not let an AI label override
-        # this source-language POS convention.
+        evidence_text = " ".join(str(value or "") for value in item_evidence_transcripts)
         explicit_line_total = bool(re.search(
-            r"(?:\btotal\b|\baltogether\b|\bfor all\b|\ball together\b|\bin all\b|"
+            r"(?:\\btotal\\b|\\baltogether\\b|\\bfor all\\b|\\ball together\\b|\\bin all\\b|"
             r"మొత్తం|అన్నింటికి|కలిపి|మొత్తానికి|कुल|सबका|மொத்தம்|ಒಟ್ಟು|മൊത്തം)",
-            " ".join(str(value or "") for value in item_evidence_transcripts),
+            evidence_text,
             flags=re.IGNORECASE,
         ))
-        if not spoken_unit and kind == "line_total" and not explicit_line_total:
-            kind = "unit"
-
+        explicit_rate = _voice_billing_has_explicit_rate_cue(
+            raw, product, item_evidence_transcripts
+        )
+        price_role_confidence = _voice_billing_parse_confidence(raw.get("price_role_confidence"))
+        price_role_evidence = str(raw.get("price_evidence") or "").strip()
+        price_role_evidence_grounded = bool(
+            price_role_evidence
+            and _voice_billing_phrase_in_text(
+                _voice_billing_normalize(price_role_evidence),
+                _voice_billing_normalize(evidence_text),
+            )
+        )
+        price_role_inferred = bool(
+            kind in {"unit", "line_total"}
+            and not (explicit_rate or explicit_line_total)
+        )
+        if kind in {"unit", "line_total"} and (
+            price_role_confidence is None
+            or price_role_confidence < 0.75
+            or not price_role_evidence_grounded
+        ):
+            price_role_inferred = True
         weighted_units = {
             "kg", "kgs", "kilo", "kilos", "kilogram", "kilograms",
             "g", "gm", "gms", "gram", "grams",
