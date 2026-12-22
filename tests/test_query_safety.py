@@ -147,3 +147,21 @@ def test_safe_aggregate_and_date_functions_remain_allowed():
         "FROM invoices i WHERE i.user_id = :user_id"
     )
     assert validate_read_only_tenant_sql(sql, CATALOG) == (True, "ok")
+
+
+def test_rejects_quoted_and_schema_qualified_unsafe_functions():
+    blocked_expressions = (
+        '"pg_read_file"(\'/etc/passwd\')',
+        '"pg_catalog"."pg_read_file"(\'/etc/passwd\')',
+        '"pg_catalog" . "lo_export"(1, \'/tmp/x\')',
+        '"pg_catalog"."pg_advisory_xact_lock"(42)',
+    )
+    for expression in blocked_expressions:
+        sql = (
+            f"SELECT {expression} FROM invoices i "
+            "WHERE i.user_id = :user_id"
+        )
+        assert validate_read_only_tenant_sql(sql, CATALOG) == (
+            False,
+            "unsafe_function",
+        )
