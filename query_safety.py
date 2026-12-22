@@ -73,7 +73,7 @@ _EXTRA_CATALOG_TABLES = {"products", "product_batches", "stock_movements"}
 # Keep these functions outside the query surface even when the query is
 # otherwise tenant-scoped. Match schema-qualified calls as well.
 _UNSAFE_FUNCTION_PATTERN = re.compile(
-    r'(?<![A-Za-z0-9_$])(?:(?:"?[A-Za-z_][A-Za-z0-9_$]*"?\s*\.\s*)?"?(?:'
+    r'(?<![A-Za-z0-9_$])(?:"?[A-Za-z_][A-Za-z0-9_$]*"?\s*\.\s*)?"?(?:'
     r"pg_sleep|pg_terminate_backend|pg_cancel_backend|"
     r"pg_read_file|pg_read_binary_file|pg_write_file|pg_stat_file|"
     r"pg_ls_dir|pg_ls_logdir|pg_ls_waldir|pg_ls_archive_statusdir|pg_ls_tmpdir|"
