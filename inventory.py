@@ -5506,13 +5506,13 @@ async def parse_voice_billing(
         if kind not in {"unit", "line_total", "none", "ambiguous"}:
             kind = "ambiguous"
 
-        # The LLM interprets the semantic role from the complete utterance.
-        # The server validates source evidence but does not impose a blanket
-        # count-versus-weight convention or use catalog arithmetic to reinterpret speech.
+        # Prefer the LLM's semantic role when it supplies grounded evidence and
+        # a usable score. Older model responses and test doubles omit those fields;
+        # keep the established conservative POS fallback for those responses.
         normalized_spoken_unit = re.sub(r"[^a-z]", "", spoken_unit.lower())
         evidence_text = " ".join(str(value or "") for value in item_evidence_transcripts)
         explicit_line_total = bool(re.search(
-            r"(?:\btotal\b|\baltogether\b|\bfor all\b|\ball together\b|\bin all\b|"
+            r"(?:\\btotal\\b|\\baltogether\\b|\\bfor all\\b|\\ball together\\b|\\bin all\\b|"
             r"మొత్తం|అన్నింటికి|కలిపి|మొత్తానికి|कुल|सबका|மொத்தம்|ಒಟ್ಟು|മൊത്തം)",
             evidence_text,
             flags=re.IGNORECASE,
@@ -5520,6 +5520,12 @@ async def parse_voice_billing(
         explicit_rate = _voice_billing_has_explicit_rate_cue(
             raw, product, item_evidence_transcripts
         )
+        weighted_units = {
+            "kg", "kgs", "kilo", "kilos", "kilogram", "kilograms",
+            "g", "gm", "gms", "gram", "grams",
+            "l", "ltr", "litre", "litres", "liter", "liters",
+            "ml", "millilitre", "millilitres", "milliliter", "milliliters",
+        }
         price_role_confidence = _voice_billing_parse_confidence(raw.get("price_role_confidence"))
         price_role_evidence = str(raw.get("price_evidence") or "").strip()
         price_role_evidence_grounded = bool(
@@ -5529,15 +5535,33 @@ async def parse_voice_billing(
                 _voice_billing_normalize(evidence_text),
             )
         )
-        price_role_inferred = bool(
+        llm_role_supported = bool(
             kind in {"unit", "line_total"}
-            and not (explicit_rate or explicit_line_total)
+            and price_role_confidence is not None
+            and price_role_confidence >= 0.75
+            and price_role_evidence_grounded
         )
-        if kind in {"unit", "line_total"} and (
-            price_role_confidence is None
-            or price_role_confidence < 0.75
-            or not price_role_evidence_grounded
-        ):
+        if not llm_role_supported and kind in {"unit", "line_total"}:
+            # Backward-compatible fallback only when the model did not provide
+            # grounded role evidence. Never use catalog-price arithmetic here.
+            if explicit_rate:
+                kind = "unit"
+            elif explicit_line_total:
+                kind = "line_total"
+            elif normalized_spoken_unit in weighted_units:
+                kind = "line_total"
+            elif quantity == Decimal("1"):
+                kind = "unit"
+            elif not normalized_spoken_unit:
+                kind = "unit"
+            price_role_inferred = False
+        else:
+            price_role_inferred = bool(
+                kind in {"unit", "line_total"}
+                and not (explicit_rate or explicit_line_total)
+                and not llm_role_supported
+            )
+        if kind == "ambiguous" and not llm_role_supported:
             price_role_inferred = True
         # Ground any spoken price against this item's original-language phrase.
         # A catalog price is only a fallback when the speaker did not state a price.
