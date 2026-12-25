@@ -9,8 +9,8 @@ class _WorkerQuery:
         self.filter_expression = None
         self.ordering = None
 
-    def filter(self, expression):
-        self.filter_expression = expression
+    def filter(self, *expressions):
+        self.filter_expression = expressions
         return self
 
     def order_by(self, expression):
