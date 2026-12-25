@@ -412,8 +412,8 @@ def test_daily_report_uses_ist_utc_window_for_stock_movement_dates():
     assert "start_utc = local_start.astimezone(timezone.utc)" in daily
     assert "end_utc = local_end.astimezone(timezone.utc)" in daily
     top_products = daily.split("# 3. Top product", 1)[1]
-    assert "StockMovement.created_at >= start_utc" in top_products
-    assert "StockMovement.created_at < end_utc" in top_products
+    # Top product now comes from invoice lines for the report date.
+    assert "Invoice.invoice_date == report_date" in top_products
     assert "datetime.combine(report_date, datetime.min.time())," not in top_products
 
 
