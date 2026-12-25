@@ -222,6 +222,27 @@ def _same_select_tables(select: exp.Select) -> list[exp.Table]:
     ]
 
 
+def _required_equalities(node: Any):
+    if isinstance(node, exp.Paren):
+        yield from _required_equalities(node.this)
+    elif isinstance(node, exp.And):
+        yield from _required_equalities(node.this)
+        yield from _required_equalities(node.expression)
+    elif isinstance(node, exp.EQ):
+        yield node
+
+
+def _calls_unsafe_function(root: exp.Expression) -> bool:
+    """Check parsed calls, so quoted names and SQL-running XML helpers are caught."""
+    for call in root.find_all(exp.Anonymous):
+        name = str(call.name or "").casefold()
+        if (name.startswith(("pg_", "lo_", "dblink"))
+                or "_to_xml" in name
+                or name in {"current_setting", "set_config", "nextval", "setval"}):
+            return True
+    return False
+
+
 def _has_join_relationship(
     select: exp.Select,
     child: exp.Table,
@@ -241,7 +262,8 @@ def _has_join_relationship(
         on = join.args.get("on")
         if on is None:
             continue
-        for equality in on.find_all(exp.EQ):
+        # Only equalities that must hold count: one under OR or NOT proves nothing.
+        for equality in _required_equalities(on):
             left, right = equality.this, equality.expression
             if not isinstance(left, exp.Column) or not isinstance(right, exp.Column):
                 continue
@@ -325,6 +347,9 @@ def validate_read_only_tenant_sql(
     selects = list(root.find_all(exp.Select))
     if not selects:
         return False, "missing_select"
+
+    if _calls_unsafe_function(root):
+        return False, "unsafe_function"
 
     allowed_tables = _catalog_table_names(catalog)
     # CTE names are visible to the SQL parser at different scopes. A global
