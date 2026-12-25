@@ -27,6 +27,7 @@ class _Db:
         self.added=[]
     def query(self, model):
         if model is Worker: return _Query(self.worker)
+        if model is Worker.id: return _Query(None)  # PIN is not taken
         if model is AgentPendingAction: return _Query(self.action)
         raise AssertionError(f"Unexpected query model: {model}")
     def add(self, item):
