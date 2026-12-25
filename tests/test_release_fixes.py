@@ -1,0 +1,23 @@
+"""Stock restock and expired-plan access rules."""
+from pathlib import Path
+
+import pytest
+
+from app import _allowed_when_expired
+
+
+@pytest.mark.parametrize("method,path,allowed", [
+    ("POST", "/api/invoices/sync", True),
+    ("PUT", "/api/inventory/products/7", True),
+    ("POST", "/api/session/logout", True),
+    ("POST", "/api/inventory/products", False),
+    ("DELETE", "/api/inventory/products/7", False),
+    ("POST", "/api/customers", False),
+])
+def test_expired_plan_write_access(method, path, allowed):
+    assert bool(_allowed_when_expired(method, path)) is allowed
+
+
+def test_stock_key_is_not_derived_from_the_stock_value():
+    source = (Path(__file__).parents[1] / "inventory.py").read_text(encoding="utf-8")
+    assert '"desired_stock": str(requested_stock)' not in source
