@@ -35,7 +35,10 @@ def test_predeploy_runs_migrations_and_compatibility_steps_in_order(monkeypatch)
     monkeypatch.setattr(
         sqlalchemy,
         "inspect",
-        lambda _engine: SimpleNamespace(get_table_names=lambda: list(Base.metadata.tables.keys())),
+        lambda _engine: SimpleNamespace(
+            get_table_names=lambda: list(Base.metadata.tables.keys()),
+            get_columns=lambda t: [{"name": c} for c in Base.metadata.tables[t].columns.keys()],
+        ),
     )
 
     predeploy_db.main()
