@@ -4632,7 +4632,7 @@ async def _voice_billing_call_extractor_attempts(
     for model_name in models:
         for attempt in (1, 2):
             remaining = _VOICE_BILLING_EXTRACTOR_BUDGET_SECONDS - (time.perf_counter() - started)
-            if remaining < 1.0:
+            if remaining <= 0:
                 break
             prompt = user_prompt if attempt == 1 else user_prompt + _VOICE_BILLING_RETRY_HINT
             try:
@@ -4658,7 +4658,7 @@ async def _voice_billing_call_extractor_attempts(
                             status_code=429,
                             detail="The voice-billing provider rate-limited this attempt. Please retry shortly.",
                         )
-                        if attempt == 1:
+                        if attempt == 1 and model_name == models[-1]:
                             # One bounded retry avoids turning a short transient
                             # quota window into an immediate generic "busy" error.
                             # Keep the wait inside the existing 40-second budget.
