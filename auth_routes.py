@@ -1390,6 +1390,11 @@ def create_sale_legacy(
     """
     Handle legacy frontend sales sync.
     """
+    import math
+    amounts = (price, quantity, total)
+    if (any(v is None or not math.isfinite(v) for v in amounts)
+            or quantity <= 0 or price < 0 or total < 0):
+        raise HTTPException(422, "Quantity must be positive; price and total cannot be negative.")
     try:
         # Legacy clients submit these values as multipart form fields. Validate
         # them before creating an invoice or changing stock: a negative quantity
