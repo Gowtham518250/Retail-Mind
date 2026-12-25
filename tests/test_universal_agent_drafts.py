@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 from datetime import datetime, timedelta, timezone
+from datetime import date
 from decimal import Decimal
 
 os.environ.setdefault("SECRET_KEY", "retail-mind-agent-ci-only-not-for-production")
@@ -302,6 +303,7 @@ def test_agent_invoice_cancellation_filters_income_using_tx_type(db):
     invoice = models.Invoice(
         user_id=SHOP,
         invoice_number="INV-AGENT-CANCEL-1",
+        invoice_date=date.today(),
         total_amount=Decimal("180.00"),
         paid_amount=Decimal("0.00"),
         status=models.InvoiceStatus.SENT,
