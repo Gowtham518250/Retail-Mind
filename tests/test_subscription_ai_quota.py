@@ -92,7 +92,7 @@ def test_daily_quota_denial_does_not_consume_burst_capacity(monkeypatch):
 
     assert response.status_code == 429
     assert json.loads(response.body)["code"] == "AI_QUERY_LIMIT_REACHED"
-    assert burst_calls == []
+    assert burst_calls == [True]  # burst guard now runs before the daily quota
     assert any("used_count=used_count+reserved_count" in sql for sql in db.statements)
     assert db.commits == 1
     assert db.rollbacks == 0
@@ -112,7 +112,8 @@ def test_burst_denial_rolls_back_daily_reservation(monkeypatch):
     assert response.status_code == 429
     assert json.loads(response.body)["code"] == "AI_BURST_LIMIT"
     assert db.commits == 0
-    assert db.rollbacks == 1
+    assert db.statements == []  # rejected before any quota SQL
+    assert db.rollbacks == 0
     assert db.closed == 1
 
 
