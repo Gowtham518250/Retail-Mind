@@ -18,7 +18,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -43,6 +43,11 @@ class CreateSubscriptionBody(BaseModel):
     plan_code: str = Field(min_length=3, max_length=24)
     billing_interval: str = Field(default="MONTHLY", pattern="^(MONTHLY|YEARLY)$")
     terms_accepted: bool = False
+
+    @field_validator("billing_interval", mode="before")
+    @classmethod
+    def _upper_interval(cls, value):
+        return value.strip().upper() if isinstance(value, str) else value
 
 def _shop_id(owner: dict) -> int:
     return int(owner["user_id"])
