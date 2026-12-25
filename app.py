@@ -1,3 +1,5 @@
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi import FastAPI, Request, Depends, HTTPException
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
@@ -196,10 +198,31 @@ def _subscription_guard_shop_id(payload: dict, db=None, token: str | None = None
     return resolve_worker_shop_id(db, principal_id)
 
 
-# Writes still permitted after the trial or subscription ends.
-EXPIRED_ALLOW_STOCK_UPDATE = True  # False = sales recording only
+@api.exception_handler(RequestValidationError)
+async def _log_validation_error(request, exc):
+    fields = [(".".join(str(p) for p in e["loc"]), e["type"]) for e in exc.errors()[:10]]
+    logging.getLogger(__name__).warning("422 %s %s fields=%s", request.method, request.url.path, fields)
+    return await request_validation_exception_handler(request, exc)
+
+
+# Writes still permitted after the trial or subscription ends: sales and khata.
 _EXPIRED_ALLOWED_POSTS = {
+    # sales
     "/api/invoices/sync",
+    "/api/sync/invoices",
+    "/api/sync/invoices/chunked",
+    # khata
+    "/khata/credit",
+    "/khata/repayment",
+    "/api/khata/record-payment",
+    "/api/khata/update-deadline",
+    "/api/khata/update",
+    "/api/sync/khata-balances",
+    "/api/customers",
+    # sign-in and read-only recovery
+    "/auth/verify-worker-pin",  # workers must be able to sign in and sell
+    "/auth/fcm-token",
+    "/askquery/translate-batch",  # local screen-text translation
     "/api/session/logout",
     "/api/session/refresh",
     "/api/sales-restore/restore-all",
@@ -208,16 +231,7 @@ _EXPIRED_ALLOWED_POSTS = {
 
 
 def _allowed_when_expired(method: str, path: str) -> bool:
-    path = path.rstrip("/")
-    if method == "POST":
-        return path in _EXPIRED_ALLOWED_POSTS
-    parts = path.rsplit("/", 1)
-    return (
-        EXPIRED_ALLOW_STOCK_UPDATE
-        and method == "PUT"
-        and parts[0] == "/api/inventory/products"
-        and parts[-1].isdigit()
-    )
+    return method == "POST" and path.rstrip("/") in _EXPIRED_ALLOWED_POSTS
 
 
 # Enforce online-order plan features and read-only account state on expired trials.
