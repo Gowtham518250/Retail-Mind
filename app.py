@@ -196,6 +196,30 @@ def _subscription_guard_shop_id(payload: dict, db=None, token: str | None = None
     return resolve_worker_shop_id(db, principal_id)
 
 
+# Writes still permitted after the trial or subscription ends.
+EXPIRED_ALLOW_STOCK_UPDATE = True  # False = sales recording only
+_EXPIRED_ALLOWED_POSTS = {
+    "/api/invoices/sync",
+    "/api/session/logout",
+    "/api/session/refresh",
+    "/api/sales-restore/restore-all",
+    "/api/inventory-sync/reconcile",
+}
+
+
+def _allowed_when_expired(method: str, path: str) -> bool:
+    path = path.rstrip("/")
+    if method == "POST":
+        return path in _EXPIRED_ALLOWED_POSTS
+    parts = path.rsplit("/", 1)
+    return (
+        EXPIRED_ALLOW_STOCK_UPDATE
+        and method == "PUT"
+        and parts[0] == "/api/inventory/products"
+        and parts[-1].isdigit()
+    )
+
+
 # Enforce online-order plan features and read-only account state on expired trials.
 # GET requests and export endpoints remain available after expiry.
 @api.middleware("http")
@@ -258,7 +282,8 @@ async def subscription_feature_enforcement(request: Request, call_next):
                     raise HTTPException(status_code=401, detail="Invalid access token.")
 
                 entitlement = get_shop_entitlements(db, resolved_shop_id)
-                if expired_write_check and entitlement["status"] in {"EXPIRED", "PAYMENT_PENDING"}:
+                if (expired_write_check and entitlement["status"] in {"EXPIRED", "PAYMENT_PENDING"}
+                        and not _allowed_when_expired(method, path)):
                     raise HTTPException(status_code=403, detail={
                         "code": "SUBSCRIPTION_REQUIRED",
                         "status": entitlement["status"],
