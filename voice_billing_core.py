@@ -27,6 +27,8 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 #   mass base = gram, volume base = millilitre, count base = piece
 _UNIT_ALIASES: dict[str, dict[str, int]] = {
     "mass": {
+        "கிராம்": 1, "ಗ್ರಾಂ": 1, "ഗ്രാം": 1, "গ্রাম": 1, "ગ્રામ": 1, "ਗ੍ਰਾਮ": 1, "ଗ୍ରାମ": 1, "گرام": 1, "ग्रॅम": 1,
+        "கிலோ": 1000, "ಕಿಲೋ": 1000, "ಕೆಜಿ": 1000, "കിലോ": 1000, "কিলো": 1000, "কেজি": 1000, "કિલો": 1000, "ਕਿਲੋ": 1000, "କିଲୋ": 1000, "କେଜି": 1000, "کلو": 1000,
         "g": 1, "gm": 1, "gms": 1, "gram": 1, "grams": 1, "gramme": 1,
         "గ్రాము": 1, "గ్రాములు": 1, "గ్రాముల": 1,
         "గ్రాం": 1, "గ్రా": 1, "ग्राम": 1,
@@ -38,6 +40,8 @@ _UNIT_ALIASES: dict[str, dict[str, int]] = {
         "किलो": 1000, "किलोग्राम": 1000,
     },
     "volume": {
+        "மில்லி": 1, "ಮಿಲಿ": 1, "മില്ലി": 1, "মিলি": 1, "મિલી": 1, "ਮਿਲੀ": 1, "ମିଲି": 1, "ملی": 1, "मिली": 1,
+        "லிட்டர்": 1000, "ಲೀಟರ್": 1000, "ലിറ്റർ": 1000, "লিটার": 1000, "લિટર": 1000, "ਲੀਟਰ": 1000, "ଲିଟର": 1000, "لیٹر": 1000, "लिटर": 1000,
         "ml": 1, "mls": 1, "millilitre": 1, "milliliter": 1, "millilitres": 1,
         "milliliters": 1, "మిల్లీలీటర్": 1, "మి.లీ": 1, "मिलीलीटर": 1,
         "l": 1000, "lt": 1000, "ltr": 1000, "ltrs": 1000, "litre": 1000,
@@ -157,6 +161,30 @@ _FRACTION_WORDS: dict[str, Decimal] = {
     "ఒకటిన్నర్": Decimal("1.5"), "dhai": Decimal("2.5"), "adhai": Decimal("2.5"),
     "ढाई": Decimal("2.5"), "rendunnara": Decimal("2.5"), "రెండున్నర": Decimal("2.5"),
     "మూడున్నర": Decimal("3.5"), "moodunnara": Decimal("3.5"),
+    # Other Indian languages.
+    "அரை": Decimal("0.5"),
+    "ಅರ್ಧ": Decimal("0.5"),
+    "അര": Decimal("0.5"),
+    "अर्धा": Decimal("0.5"),
+    "অর্ধেক": Decimal("0.5"),
+    "আধা": Decimal("0.5"),
+    "અડધો": Decimal("0.5"),
+    "અર્ધો": Decimal("0.5"),
+    "ਅੱਧਾ": Decimal("0.5"),
+    "ਅੱਧ": Decimal("0.5"),
+    "ଅଧ": Decimal("0.5"),
+    "ଅଧା": Decimal("0.5"),
+    "آدھا": Decimal("0.5"),
+    "கால்": Decimal("0.25"),
+    "ಕಾಲು": Decimal("0.25"),
+    "കാൽ": Decimal("0.25"),
+    "পোয়া": Decimal("0.25"),
+    "পাও": Decimal("0.25"),
+    "પાવ": Decimal("0.25"),
+    "ਪਾਈਆ": Decimal("0.25"),
+    "ਪਾਵ": Decimal("0.25"),
+    "ପାଏ": Decimal("0.25"),
+    "پاؤ": Decimal("0.25"),
 }
 _EXTRA_NUMBER_WORDS: dict[str, int] = {
     "a": 1, "an": 1, "oka": 1, "ఒక": 1, "ఒకటి": 1, "single": 1,
