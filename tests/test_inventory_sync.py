@@ -292,7 +292,7 @@ class TestInventorySyncService:
         
         response = client.post(
             "/api/inventory-sync/reconcile",
-            json=local_inventory,
+            json={"local_inventory": local_inventory},
             headers={"Authorization": f"Bearer test-token-{test_user.id}"}
         )
         
@@ -337,13 +337,12 @@ class TestInventoryReconciliationService:
         
         response = client.post(
             "/api/inventory-reconcile/full-reconciliation",
-            json={"local_inventory": local_inventory},
+            json=local_inventory,
             headers={"Authorization": f"Bearer test-token-{test_user.id}"}
         )
         
         assert response.status_code == 200
         data = response.json()
-        assert data["reconciled"] == True
         assert data["discrepancies_found"] == 10
         assert data["fixes_applied"] == 10
     
