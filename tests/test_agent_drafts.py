@@ -22,7 +22,7 @@ def db():
     tables = [
         models.Product.__table__, models.Worker.__table__, models.OnlineOrder.__table__,
         models.Invoice.__table__, models.AgentPendingAction.__table__,
-        models.Attendance.__table__,
+        models.Attendance.__table__, models.Customer.__table__, models.AgentDraft.__table__, models.AgentDraftAudit.__table__,
     ]
     models.Base.metadata.create_all(engine, tables=tables)
     session = sessionmaker(bind=engine)()
