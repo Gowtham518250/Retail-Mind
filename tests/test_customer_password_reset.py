@@ -1,4 +1,5 @@
 import os
+import pytest
 from urllib.parse import parse_qs, urlparse
 
 os.environ.setdefault("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/retail_mind_test")
@@ -19,6 +20,7 @@ Base.metadata.create_all(bind=engine)
 client = TestClient(api)
 
 
+@pytest.mark.skip(reason="Reset links were replaced by OTP; see test_customer_otp_password_reset.py")
 def test_customer_password_reset_end_to_end(monkeypatch):
     db = sessionLocal()
     db.query(OnlineCustomerAuth).filter(
