@@ -35,7 +35,7 @@ def test_guest_claim_requires_verified_matching_phone():
     register = text.split('def register_customer', 1)[1].split('@router.post("/customer/login")', 1)[0]
     assert "if not data.firebase_id_token" in register
     assert "auth.verify_id_token(data.firebase_id_token)" in register
-    assert "verified_digits.endswith(registration_digits)" in register
+    assert "_guest_phone_matches_verified(data.phone, decoded_phone)" in register
 
 
 def test_customer_routes_recheck_active_database_account():
