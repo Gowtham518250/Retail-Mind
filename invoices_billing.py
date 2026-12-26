@@ -2717,6 +2717,8 @@ def get_invoice(
         "void_reason": invoice.void_reason,
         "line_items": [
             {
+                "id":            li.id,
+                "invoice_line_item_id": li.id,
                 "product_id":   li.product_id,
                 "product_name": li.description,
                 "quantity":     float(li.quantity),
