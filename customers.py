@@ -7,7 +7,7 @@ Customer CRUD, contact preferences, credit profiles
 import logging
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
-from pydantic import BaseModel, Field, EmailStr, validator
+from pydantic import BaseModel, Field, EmailStr, model_validator, validator
 from datetime import datetime
 from typing import List, Optional
 import re
@@ -45,6 +45,19 @@ class CustomerCreate(BaseModel):
     credit_limit: float = 0
     payment_terms: Optional[str] = None
     contact_preference: str = "EMAIL"  # EMAIL, WHATSAPP, CALL, SMS
+
+    @model_validator(mode="before")
+    @classmethod
+    def drop_blank_fields(cls, data):
+        """Apps send empty strings or null for optional fields left blank."""
+        if isinstance(data, dict):
+            if not data.get("customer_name") and data.get("name"):
+                data = {**data, "customer_name": data["name"]}
+            return {
+                key: value for key, value in data.items()
+                if value is not None and not (isinstance(value, str) and not value.strip())
+            }
+        return data
 
     @validator("phone", pre=True, allow_reuse=True)
     def normalize_phone(cls, value):
