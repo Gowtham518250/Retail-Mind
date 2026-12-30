@@ -231,6 +231,8 @@ _EXPIRED_ALLOWED_POSTS = {
 
 
 def _allowed_when_expired(method: str, path: str) -> bool:
+    if method == "DELETE" and path.rstrip("/") == "/api/auth/account":
+        return True  # expired shops retain the right to delete their account
     return method == "POST" and path.rstrip("/") in _EXPIRED_ALLOWED_POSTS
 
 
@@ -737,6 +739,8 @@ api.include_router(authentication_router, prefix="/auth", tags=["Authentication"
 api.include_router(subscription_billing_router, tags=["Subscription Billing"])
 api.include_router(subscription_entitlements_router, tags=["Subscription Entitlements"])
 api.include_router(auth_hardening_router, tags=["Authentication Hardened"])
+from account_deletion import router as account_deletion_router
+api.include_router(account_deletion_router, tags=["Account"])
 api.include_router(session_router, tags=["Session Management"])
 api.include_router(logs_router, tags=["Client Logging"])
 
