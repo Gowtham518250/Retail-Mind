@@ -562,6 +562,33 @@ def get_expenses(skip: int = 0, limit: int = 100, user_id: int = Depends(check_c
 # TRANSACTION HISTORY
 # ==========================================
 
+@router.get("/khata-history")
+def get_all_khata_history(skip: int = 0, limit: int = 500, user_id: int = Depends(check_current_user), db: Session = Depends(get_db)):
+    """All khata entries for this shop, newest first."""
+    from models import KhataBalance, KhataHistory
+
+    rows = (
+        db.query(KhataHistory, KhataBalance.customer_phone)
+        .join(KhataBalance, KhataHistory.khata_id == KhataBalance.id)
+        .filter(KhataBalance.shop_id == user_id)
+        .order_by(KhataHistory.transaction_date.desc(), KhataHistory.id.desc())
+        .offset(max(skip, 0))
+        .limit(min(max(limit, 1), 1000))
+        .all()
+    )
+    return {"status": "success", "history": [
+        {
+            "id": entry.id,
+            "transaction_type": entry.transaction_type,
+            "amount": float(entry.amount),
+            "customer_phone": phone,
+            "description": entry.description,
+            "date": entry.transaction_date.isoformat() if entry.transaction_date else None,
+        }
+        for entry, phone in rows
+    ]}
+
+
 @router.get("/khata-history/{customer_phone}")
 def get_khata_transaction_history(customer_phone: str, skip: int = 0, limit: int = 100, user_id: int = Depends(check_current_user), db: Session = Depends(get_db)):
     """Get transaction history for a khata customer (invoices, payments, adjustments)"""
