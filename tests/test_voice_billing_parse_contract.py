@@ -1983,3 +1983,28 @@ def test_voice_billing_item_evidence_matches_singular_product_names_in_plural_sp
     )
 
     assert evidence == ("2 soaps 30",)
+
+
+def test_code_mixed_telugu_asr_is_sent_to_llm_without_preparsing(monkeypatch):
+    raw = "10 kg-లు బంగారం ₹100-లో, 2 kg chicken ₹300-లో, 4 kg mutton ₹400-లో, 1 kg sugar ₹60-లో, 8 గుడ్లు ₹90-కి, 1 kg బియ్యం ₹10-లో"
+    _, captured, _, _ = _run_voice_billing_endpoint(
+        monkeypatch,
+        [{
+            "product_name_en": "Gold",
+            "product_name_local": "బంగారం",
+            "quantity": 10,
+            "spoken_unit": "kg",
+            "spoken_price_amount": 100,
+            "spoken_price_kind": "line_total",
+            "confidence": 0.95,
+        }],
+        transcript=raw,
+        language_code="te-IN",
+        catalog_products=[],
+        translated_text="10 kg gold 100, 2 kg chicken 300, 4 kg mutton 400, 1 kg sugar 60, 8 eggs 90, 1 kg rice 10",
+    )
+    prompt = captured["request"]["messages"][1]["content"]
+    assert f"Original ASR transcript (authoritative for names and all numeric values): {raw}" in prompt
+    assert "kg-లు" in prompt
+    assert "₹100-లో" in prompt
+    assert "Treat the original ASR transcript as a natural code-mixed sentence" in prompt
