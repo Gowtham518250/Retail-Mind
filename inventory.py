@@ -4777,7 +4777,12 @@ async def parse_voice_billing(
     # expand shop aliases or catalog phrases before the AI sees the utterance;
     # those substitutions can turn a different spoken product into a catalog item.
     aliases_applied = False
-    parser_transcript = _voice_billing_normalize_spoken_scales(source_transcript or transcript)
+    # Keep the ASR output byte-for-byte (after Unicode normalization) as the LLM
+    # extraction input. Do not pre-parse, split, translate, or rewrite number/unit
+    # phrases here: code-mixed forms such as "10 kg-లు ... ₹100-లో" can otherwise
+    # be fragmented into fake product names ("10", "లో") before the model sees them.
+    # Normalized text remains a secondary search/grounding aid only.
+    parser_transcript = source_transcript or transcript
 
     # Normalize non-English/native-script and common Romanized Indian speech BEFORE matching.
     model = (os.getenv("GROQ_VOICE_BILLING_MODEL") or "qwen/qwen3.8-27b").strip()
@@ -4854,6 +4859,7 @@ async def parse_voice_billing(
             "product_name_local must preserve the product phrase as actually heard in the original source-language transcript; "
             "product_name_en must be its best common English name or a faithful English transliteration. Never replace one "
             "spoken product with a similar-sounding or more familiar product. "
+            "Treat the original ASR transcript as a natural code-mixed sentence, not as a list of whitespace tokens. Telugu/Hindi case endings and ASR suffixes attached with hyphens (for example kg-లు, ₹100-లో, 90-కి) belong to the surrounding phrase; do not create products named 10, లో, కి, kg, or currency suffixes. Attach each quantity, unit, and price to the nearest clearly named product phrase in spoken order. " +
             "A quantity is the number attached to that item, exactly as spoken, and spoken_unit is its attached unit "
             "(kg, g, l, ml, pcs, packet, box, bottle, dozen) or empty when no unit was spoken. Do not convert units. "
             "If no quantity is said for a clearly named item, use 1.0. Do not treat a price as a quantity. "
