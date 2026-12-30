@@ -67,15 +67,15 @@ _AI_BURST_LOCK = Lock()
 _AI_BURST_EVENTS = defaultdict(deque)
 _AI_BURST_WINDOW_SECONDS = 60.0
 _AI_BURST_LIMITS = {
-    "/api/inventory/voice-billing/parse": 4,
-    "/api/inventory/voice-billing/parse-audio": 4,
+    "/api/inventory/voice-billing/parse": 10,
+    "/api/inventory/voice-billing/parse-audio": 10,
     "/api/agent/voice": 6,
     "/api/agent/speech": 10,
     "/api/agent/chat": 12,
     "/askquery": 15,
     "/askquery/voice": 8,
     "/askquery/transcribe": 8,
-    "/askquery/translate-batch": 15,
+    "/askquery/translate-batch": 60,
     "/askquery/translate-answer": 15,
     "/askquery/product-discovery": 6,
     "/api/inventory/upload/preview": 6,
