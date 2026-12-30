@@ -6192,7 +6192,7 @@ def _voice_billing_whisper_prompt(
 
 def _voice_billing_asr_numeric_signature(value: str) -> tuple[str, ...]:
     """Compare numbers clause by clause, so '700, 5 kg' is never read as 705."""
-    clauses = re.split(r"[;!?\u0964]+|[,.](?!\\d)", str(value or ""))
+    clauses = re.split(r"[;!?\u0964]+|[,.](?!\d)", str(value or ""))
     return tuple(
         number
         for clause in clauses
