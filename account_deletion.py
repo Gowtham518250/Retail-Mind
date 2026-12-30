@@ -5,7 +5,7 @@ import os
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import HTMLResponse
-from sqlalchemy import MetaData, String, or_, select
+from sqlalchemy import MetaData, String, or_, select, text
 from sqlalchemy.orm import Session
 
 from db import get_db
@@ -65,7 +65,7 @@ async def delete_account(
     shop_id = _shop_id(owner)
     try:
         mandates = db.execute(
-            __import__("sqlalchemy").text(
+            text(
                 "SELECT id, status FROM rm_shop_subscriptions "
                 "WHERE shop_id=:shop AND cashfree_subscription_id IS NOT NULL "
                 "AND COALESCE(cancel_at_period_end, FALSE)=FALSE"
