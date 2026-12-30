@@ -213,3 +213,32 @@ def test_text_agent_keeps_quality_model_default(monkeypatch):
 
     assert requested_models == ["openai/gpt-oss-120b"]
     assert result["final_answer"] == "Text response"
+
+
+
+@pytest.mark.parametrize("backup,retries", [("openai/gpt-oss-20b", 0), ("", 1)])
+def test_voice_client_only_waits_and_retries_without_a_backup(monkeypatch, backup, retries):
+    seen = []
+
+    class _FakeAsyncGroq:
+        def __init__(self, **kwargs):
+            seen.append(kwargs["max_retries"])
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        async def _create(self, **_kwargs):
+            return SimpleNamespace(choices=[SimpleNamespace(
+                message=SimpleNamespace(content="ok", tool_calls=[])
+            )])
+
+        async def close(self):
+            return None
+
+    monkeypatch.setattr(graph_module, "AsyncGroq", _FakeAsyncGroq)
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    monkeypatch.setenv("RETAIL_MIND_AGENT_VOICE_FALLBACK_MODEL", backup)
+    asyncio.run(graph_module._call_model({
+        "messages": [{"role": "user", "content": "Hello"}],
+        "tool_definitions": [], "tool_rounds": 0, "tool_outputs": [],
+        "context": {"source_channel": "voice", "language_code": "en"},
+    }))
+    assert seen == [retries]
