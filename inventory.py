@@ -2605,6 +2605,9 @@ _VOICE_BILLING_NUMBER_WORDS = {
     "ଏକ": 1, "ଦୁଇ": 2, "ତିନି": 3, "ଚାରି": 4, "ପାଞ୍ଚ": 5, "ଛଅ": 6, "ସାତ": 7, "ଆଠ": 8, "ନଅ": 9, "ଦଶ": 10,
     # Urdu.
     "ایک": 1, "دو": 2, "تین": 3, "چار": 4, "پانچ": 5, "چھ": 6, "سات": 7, "آٹھ": 8, "نو": 9, "دس": 10,
+    # Telugu fused hundreds as people say them.
+    "రెండొందలు": 200, "మూడొందలు": 300, "నాలుగొందలు": 400, "ఐదొందలు": 500,
+    "ఆరొందలు": 600, "ఏడొందలు": 700, "ఎనిమిదొందలు": 800, "తొమ్మిదొందలు": 900,
 }
 
 _VOICE_BILLING_SCALE_WORDS = {
@@ -6188,6 +6191,16 @@ def _voice_billing_whisper_prompt(
 
 
 def _voice_billing_asr_numeric_signature(value: str) -> tuple[str, ...]:
+    """Compare numbers clause by clause, so '700, 5 kg' is never read as 705."""
+    clauses = re.split(r"[;!?\u0964]+|[,.](?!\\d)", str(value or ""))
+    return tuple(
+        number
+        for clause in clauses
+        for number in _voice_billing_clause_numeric_signature(clause)
+    )
+
+
+def _voice_billing_clause_numeric_signature(value: str) -> tuple[str, ...]:
     """Return ordered, normalized numeric phrases for the two-pass ASR gate.
 
     Number groups are parsed independently so quantities and prices cannot match
