@@ -879,7 +879,9 @@ async def _call_model(state: AgentState) -> dict[str, Any]:
         started = time.perf_counter()
         outcome = "success"
         status_code = None
-        client = AsyncGroq(api_key=api_key, timeout=35.0, max_retries=1)
+        # With a backup model, switch at once instead of sleeping on a rate limit.
+        has_backup = bool(fallback_model) and fallback_model != model
+        client = AsyncGroq(api_key=api_key, timeout=35.0, max_retries=0 if has_backup else 1)
         try:
             return await client.chat.completions.create(
                 model=model_id,
