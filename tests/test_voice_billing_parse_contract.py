@@ -2008,3 +2008,30 @@ def test_code_mixed_telugu_asr_is_sent_to_llm_without_preparsing(monkeypatch):
     assert "kg-లు" in prompt
     assert "₹100-లో" in prompt
     assert "Treat the original ASR transcript as a natural code-mixed sentence" in prompt
+
+
+def test_voice_billing_explicit_comma_lines_preserve_grouped_prices_and_all_products():
+    from inventory import _voice_billing_parse_explicit_comma_lines
+
+    transcript = (
+        "one charger 500, one phone Oppo K10 5G 17,500, "
+        "one headset 1,500, one Bluetooth vibe 200."
+    )
+    items = _voice_billing_parse_explicit_comma_lines(transcript)
+
+    assert items is not None
+    assert [item["product_name_local"] for item in items] == [
+        "charger", "phone Oppo K10 5G", "headset", "Bluetooth vibe"
+    ]
+    assert [item["quantity"] for item in items] == ["1", "1", "1", "1"]
+    assert [item["spoken_price_amount"] for item in items] == [
+        "500", "17500", "1500", "200"
+    ]
+
+
+def test_voice_billing_explicit_comma_recovery_fails_closed_on_ambiguous_segment():
+    from inventory import _voice_billing_parse_explicit_comma_lines
+
+    assert _voice_billing_parse_explicit_comma_lines(
+        "one charger 500, phone Oppo K10 5G"
+    ) is None
