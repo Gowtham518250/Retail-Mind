@@ -1521,7 +1521,19 @@ def sync_offline_invoice(
         # Redis/WebSocket is a fast notification path only. The durable event
         # remains available to clients even if this publish fails.
         for event in durable_events:
-            publish_realtime_event(event)
+            try:
+                publish_realtime_event(event)
+            except Exception as publish_error:
+                # The invoice and durable event are already committed. Realtime
+                # is only a fast notification path; a Redis/WebSocket outage
+                # must not turn a successful sale into an apparent failed sync.
+                logger.warning(
+                    "Invoice sync realtime publish failed after commit "
+                    "(invoice_id=%s event_type=%s error=%s)",
+                    invoice.id,
+                    event.get("type"),
+                    type(publish_error).__name__,
+                )
 
         line_items_out = db.query(InvoiceLineItem).filter(InvoiceLineItem.invoice_id == invoice.id).all()
         payload = {
