@@ -4773,9 +4773,7 @@ def _voice_billing_parse_explicit_comma_lines(source_transcript: str) -> Optiona
             quantity_value = str(mapped)
         product_phrase = segment[quantity_match.end():price_match.start()].strip(" ,:-")
         price_value = price_match.group(1).replace(",", "")
-        if not product_phrase or not re.search(r"[A-Za-z\u0C00-\u0C7F\u0900-\u097F]", product_phrase):
-            return None
-        parsed.append({
+        # Keep this narrow fallback to English product phrases. Multilingual\n        # lines stay with the LLM and source-grounding pipeline; partial parsing\n        # can split Telugu number words and discard otherwise valid item lines.\n        if not product_phrase or not _voice_billing_is_english_text(product_phrase):\n            return None\n        parsed.append({
             "product_name_en": product_phrase if _voice_billing_is_english_text(product_phrase) else "",
             "product_name_local": product_phrase,
             "quantity": quantity_value,
