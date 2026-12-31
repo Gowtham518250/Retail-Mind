@@ -4739,7 +4739,6 @@ async def _voice_billing_call_extractor(
         )
 
 
-@router.post("/voice-billing/parse")
 def _voice_billing_parse_explicit_comma_lines(source_transcript: str) -> Optional[list[dict]]:
     """Parse only fully explicit comma-separated count/price lines deterministically."""
     source = unicodedata.normalize("NFKC", str(source_transcript or "")).strip()
@@ -4791,6 +4790,7 @@ def _voice_billing_parse_explicit_comma_lines(source_transcript: str) -> Optiona
     return parsed
 
 
+@router.post("/voice-billing/parse")
 async def parse_voice_billing(
     request: VoiceBillingParseRequest,
     http_request: Request = None,
