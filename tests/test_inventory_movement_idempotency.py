@@ -117,5 +117,34 @@ def test_stock_batch_rolls_back_new_deductions_if_any_item_fails():
     assert "if failed_items and inventory_changes:" in source
     assert "db.rollback()" in source
     assert 'result["success"] = False' in source
+    assert 'if result.get("duplicate"):' in source
+    assert 'result["success"] = True' in source
     assert 'result["new_stock"] = (' in source
     assert "inventory_changes.clear()" in source
+
+
+def test_batch_rollback_preserves_previously_committed_idempotent_results():
+    from inventory_sync_service import deduct_stock_batch
+
+    source = getsource(deduct_stock_batch)
+    rollback = source.split("if failed_items and inventory_changes:", 1)[1].split(
+        "sync_event = None", 1
+    )[0]
+    assert rollback.index('if result.get("duplicate"):') < rollback.index(
+        'result["success"] = False'
+    )
+    assert "continue" in rollback
+
+
+
+def test_invoice_sync_realtime_publish_failure_is_best_effort_after_commit():
+    from invoices_billing import sync_offline_invoice
+
+    source = getsource(sync_offline_invoice)
+    post_commit = source.split("db.commit()", 1)[1].split(
+        "line_items_out =", 1
+    )[0]
+    assert "try:" in post_commit
+    assert "publish_realtime_event(event)" in post_commit
+    assert "except Exception as publish_error:" in post_commit
+    assert "already committed" in post_commit

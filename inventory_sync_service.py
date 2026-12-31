@@ -450,6 +450,16 @@ def deduct_stock_batch(
                     .filter(Product.id == product_id, Product.user_id == user_id)
                     .first()
                 )
+                # Duplicate results describe movements committed by an earlier
+                # request. This batch rollback cannot undo them, so preserve
+                # their successful idempotent status and canonical balance.
+                if result.get("duplicate"):
+                    result["success"] = True
+                    result["new_stock"] = (
+                        current_product.current_stock if current_product is not None else None
+                    )
+                    continue
+
                 result["success"] = False
                 result["message"] = "Batch rolled back because another item failed."
                 result["new_stock"] = (
