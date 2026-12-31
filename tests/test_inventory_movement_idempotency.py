@@ -134,3 +134,17 @@ def test_batch_rollback_preserves_previously_committed_idempotent_results():
         'result["success"] = False'
     )
     assert "continue" in rollback
+
+
+
+def test_invoice_sync_realtime_publish_failure_is_best_effort_after_commit():
+    from invoices_billing import sync_offline_invoice
+
+    source = getsource(sync_offline_invoice)
+    post_commit = source.split("db.commit()", 1)[1].split(
+        "line_items_out =", 1
+    )[0]
+    assert "try:" in post_commit
+    assert "publish_realtime_event(event)" in post_commit
+    assert "except Exception as publish_error:" in post_commit
+    assert "already committed" in post_commit
