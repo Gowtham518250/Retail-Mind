@@ -1,0 +1,17 @@
+[Unit]
+Description=Retail Mind PostgreSQL off-site backup
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=retailmind-backup
+Group=retailmind-backup
+WorkingDirectory=/opt/retailmind
+EnvironmentFile=/etc/retailmind/backup.env
+ExecStart=/opt/retailmind/.venv/bin/python /opt/retailmind/ops/backup_postgres.py
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/backups/retailmind
