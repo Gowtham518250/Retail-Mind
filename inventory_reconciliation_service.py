@@ -16,6 +16,9 @@ import logging
 from db import get_db
 from models import Product, StockMovement, Invoice, InvoiceLineItem
 from security import get_current_user as check_current_user
+from durable_sync import append_sync_event
+from realtime import publish_realtime_event
+from uuid import uuid4
 
 router = APIRouter(prefix="/api/inventory-reconcile", tags=["inventory reconciliation"])
 logger = logging.getLogger(__name__)
@@ -229,10 +232,32 @@ def correct_stock_manually(
             reference_id=f"RECONCILIATION_{utc_now_naive().strftime('%Y%m%d%H%M%S')}"
         )
         db.add(movement)
-        
+
+        # Keep stock, audit movement, and the durable sync cursor in the same
+        # transaction. Without this event, other devices can retain stale stock
+        # after an owner uses the manual correction endpoint.
+        sync_event = append_sync_event(db, {
+            "event_id": str(uuid4()),
+            "type": "inventory.changed",
+            "shop_id": user_id,
+            "product_id": product.id,
+            "reason": "MANUAL_CORRECTION",
+            "reference_id": movement.reference_id,
+            "quantity": float(abs(difference)),
+            "previous_stock": float(previous_stock),
+            "new_stock": float(correction.correct_stock),
+        })
+
         db.commit()
         db.refresh(product)
-        
+
+        try:
+            publish_realtime_event(sync_event)
+        except Exception:
+            # The durable event is already committed; clients can recover it
+            # through /api/sync/changes even if live fan-out is unavailable.
+            logger.exception("Realtime publish failed after stock correction commit")
+
         logger.info(f"Stock corrected: Product {correction.product_id}, {previous_stock} -> {correction.correct_stock}")
         
         return {
