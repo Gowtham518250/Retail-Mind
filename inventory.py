@@ -4740,6 +4740,54 @@ async def _voice_billing_call_extractor(
 
 
 @router.post("/voice-billing/parse")
+def _voice_billing_parse_explicit_comma_lines(source_transcript: str) -> Optional[list[dict]]:
+    """Parse only fully explicit comma-separated count/price lines deterministically."""
+    source = unicodedata.normalize("NFKC", str(source_transcript or "")).strip()
+    if not source:
+        return None
+    # Preserve thousands separators such as 1,500; split only at comma+space.
+    segments = [part.strip(" .;") for part in re.split(r",\s+|;+\s*|\n+", source) if part.strip(" .;")]
+    if not 2 <= len(segments) <= 30:
+        return None
+    number_words = _VOICE_BILLING_NUMBER_WORDS
+    quantity_words = "|".join(re.escape(str(word)) for word in sorted(number_words, key=len, reverse=True))
+    quantity_re = re.compile(r"^\s*(\d+(?:\.\d+)?|" + quantity_words + r")\s+", re.IGNORECASE)
+    price_re = re.compile(
+        r"(?<![\w,])(?:₹\s*)?(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)"
+        r"(?:\s*(?:rupees?|rs|inr|రూపాయలు|రూపాయి))?\s*$",
+        re.IGNORECASE,
+    )
+    parsed = []
+    for segment in segments:
+        quantity_match = quantity_re.match(segment)
+        price_match = price_re.search(segment)
+        if not quantity_match or not price_match:
+            return None
+        quantity_token = quantity_match.group(1).casefold()
+        if re.fullmatch(r"\d+(?:\.\d+)?", quantity_token):
+            quantity_value = quantity_token
+        else:
+            mapped = number_words.get(quantity_token)
+            if mapped is None:
+                return None
+            quantity_value = str(mapped)
+        product_phrase = segment[quantity_match.end():price_match.start()].strip(" ,:-")
+        price_value = price_match.group(1).replace(",", "")
+        if not product_phrase or not re.search(r"[A-Za-z\u0C00-\u0C7F\u0900-\u097F]", product_phrase):
+            return None
+        parsed.append({
+            "product_name_en": product_phrase if _voice_billing_is_english_text(product_phrase) else "",
+            "product_name_local": product_phrase,
+            "quantity": quantity_value,
+            "spoken_unit": "",
+            "spoken_price_amount": price_value,
+            "spoken_price_kind": "unit",
+            "confidence": 0.99,
+            "_source_segment": segment,
+        })
+    return parsed
+
+
 async def parse_voice_billing(
     request: VoiceBillingParseRequest,
     http_request: Request = None,
@@ -4907,6 +4955,49 @@ async def parse_voice_billing(
             max_tokens=_voice_billing_extraction_token_budget(parser_transcript),
         )
         extraction_ms = (time.perf_counter() - extraction_started) * 1000.0
+
+    # Deterministic recovery for explicit comma-separated cashier lines. Apply
+    # only when every segment has a leading quantity, named phrase and trailing
+    # price, and the LLM output cannot be aligned one-to-one with source lines.
+    explicit_lines = _voice_billing_parse_explicit_comma_lines(source_transcript)
+    if explicit_lines:
+        llm_alignment_ok = len(raw_items) == len(explicit_lines)
+        if llm_alignment_ok:
+            for raw, line in zip(raw_items, explicit_lines):
+                if not isinstance(raw, dict):
+                    llm_alignment_ok = False
+                    break
+                raw_names = [
+                    _voice_billing_normalize(str(raw.get(field) or ""))
+                    for field in ("product_name_local", "product_name_en", "product_name")
+                ]
+                source_name = _voice_billing_normalize(line["product_name_local"])
+                if not any(name and _voice_billing_phrase_in_text(name, source_name) for name in raw_names):
+                    llm_alignment_ok = False
+                    break
+                try:
+                    llm_price = _voice_billing_parse_model_decimal(raw.get("spoken_price_amount"), currency=True)
+                    if llm_price != Decimal(str(line["spoken_price_amount"])):
+                        llm_alignment_ok = False
+                        break
+                except (InvalidOperation, TypeError, ValueError):
+                    llm_alignment_ok = False
+                    break
+        if not llm_alignment_ok:
+            raw_items = explicit_lines
+            parsed = {
+                **(parsed if isinstance(parsed, dict) else {}),
+                "needs_clarification": False,
+                "clarification_question": "",
+                "interpreted_text_en": "; ".join(
+                    f"{line['quantity']} {line['product_name_local']} at {line['spoken_price_amount']}"
+                    for line in explicit_lines
+                ),
+            }
+            logger.warning(
+                "voice_billing_deterministic_line_recovery applied item_count=%s language=%s",
+                len(explicit_lines), display_language,
+            )
 
     # Only after the AI has produced source-grounded item lines do we load the
     # authenticated shop catalog for optional stock linkage. Product lookup can
