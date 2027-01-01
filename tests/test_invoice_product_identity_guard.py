@@ -34,6 +34,8 @@ class _Query:
         self.product = product
     def filter(self, *conditions):
         return self
+    def with_for_update(self):
+        return self
     def first(self):
         return self.product
 
