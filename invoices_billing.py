@@ -330,6 +330,8 @@ def _resolve_invoice_stock_product(
         product = (
             db.query(Product)
             .filter(Product.id == item.product_id, Product.user_id == shop_id)
+            # Lock at first read; a later lock would not refresh this object.
+            .with_for_update()
             .first()
         )
         if product is None:
@@ -347,8 +349,43 @@ def _resolve_invoice_stock_product(
             func.lower(Product.product_name) == item.product_name.lower().strip(),
             Product.user_id == shop_id,
         )
+        .with_for_update()
         .first()
     )
+
+
+def _resolve_synced_sale_product(
+    db: Session, shop_id: int, item: InvoiceLineItemCreate
+) -> Optional[Product]:
+    """Resolve stock for a sale that already happened at the counter.
+
+    If the original product ID is stale or its name changed, use a unique
+    same-shop product with the sold name. If no unique match exists, preserve
+    the sale line without changing stock.
+    """
+    try:
+        return _resolve_invoice_stock_product(db, shop_id, item)
+    except HTTPException as error:
+        if error.status_code != 409:
+            raise
+        matches = (
+            db.query(Product)
+            .filter(
+                func.lower(Product.product_name) == item.product_name.lower().strip(),
+                Product.user_id == shop_id,
+            )
+            .with_for_update()
+            .limit(2)
+            .all()
+        )
+        product = matches[0] if len(matches) == 1 else None
+        logger.warning(
+            "SYNCED SALE PRODUCT CHANGED: shop=%s sent_id=%s matched_id=%s",
+            shop_id, item.product_id, product.id if product else None,
+        )
+        item.product_id = product.id if product else None
+        item.stock_tracked = product is not None
+        return product
 
 
 class InvoiceSyncCreate(BaseModel):
@@ -1223,7 +1260,7 @@ def sync_offline_invoice(
                 flash_discount = Decimal("0")
                 flash_reason = ""
                 product = (
-                    _resolve_invoice_stock_product(db, shop_id, item)
+                    _resolve_synced_sale_product(db, shop_id, item)
                     if item.stock_tracked else None
                 )
 
